@@ -229,7 +229,7 @@ pub struct VerifiedAttestation {
 #[derive(Debug)]
 pub enum Admission {
     /// By the orchestrator's attestation.
-    Attested(VerifiedAttestation),
+    Attested(Box<VerifiedAttestation>),
     /// It carries a bearer token and no attestation: the IAM path decides.
     Bearer,
 }
@@ -291,11 +291,11 @@ pub async fn admit(
             issued_to: issued_to.to_string(),
         });
     }
-    Ok(Admission::Attested(VerifiedAttestation {
+    Ok(Admission::Attested(Box::new(VerifiedAttestation {
         node_id: token.node_id,
         tenant,
         claims,
-    }))
+    })))
 }
 
 #[cfg(test)]
