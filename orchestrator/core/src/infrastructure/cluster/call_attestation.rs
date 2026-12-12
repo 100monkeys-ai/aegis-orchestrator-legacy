@@ -713,6 +713,47 @@ mod tests {
             .is_err());
     }
 
+    /// Regression (2026-12-12): a person enrolling a host names it, and the
+    /// name is what the token is issued to; the attestation was refused
+    /// unless the person and the name were one value.
+    #[tokio::test]
+    async fn a_person_attested_for_a_host_name_is_admitted_for_that_name_only() {
+        use crate::application::edge::issue_enrollment_token::EnrollmentCaller;
+        let (f, _, _) = fixture();
+        let issuer = relay_issuer().with_attestor(Arc::new(f.orchestrator));
+        let a = CallAttestation::new(
+            "alice",
+            "seal_session",
+            "exec-1",
+            &tenant(),
+            ISSUE_ENROLLMENT_TOKEN_METHOD,
+            "web-1",
+        );
+        let request = issuer
+            .request(&tenant(), "web-1", EnrollmentCaller::Attested(&a))
+            .await
+            .expect("the attestation names the host the request issues to");
+        assert!(issuer
+            .request(&tenant(), "web-2", EnrollmentCaller::Attested(&a))
+            .await
+            .is_err());
+        let f = Fixture {
+            orchestrator: attestor(
+                NodeId(uuid::Uuid::new_v4()),
+                &SigningKey::from_bytes(&[1u8; 32]),
+            ),
+            ..f
+        };
+        let metadata = request.metadata();
+        match admit(&f.verifier, &f.keys, metadata, ISSUE_ENROLLMENT_TOKEN_METHOD, "web-1").await {
+            Ok(Admission::Attested(v)) => {
+                assert_eq!(v.claims.principal, "alice");
+                assert_eq!(v.claims.issued_to, "web-1");
+            }
+            other => panic!("expected admission, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn a_garbled_attestation_is_refused() {
         let (f, _, _) = fixture();
