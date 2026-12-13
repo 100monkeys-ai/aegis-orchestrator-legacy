@@ -125,7 +125,7 @@ async fn login(env: &str, non_interactive: bool, realm: auth::Realm) -> Result<(
 fn keep_session(mut session: auth::AegisProfile) -> Result<()> {
     let mut store = auth::load_store().unwrap_or_default();
     if let Some(previous) = store.profiles.get(&session.name) {
-        session.chosen_profile = previous.chosen_profile.clone();
+        session.chosen_profiles = previous.chosen_profiles.clone();
     }
     let name = session.name.clone();
     store.profiles.insert(name.clone(), session);
@@ -197,7 +197,7 @@ async fn login_with_api_key(env: &str) -> Result<()> {
         roles: vec![],
         scopes: vec![],
         login: auth::LoginKind::ApiKey,
-        chosen_profile: None,
+        chosen_profiles: Default::default(),
     })?;
     println!(
         "{} Signed in to {} with an API key. The key's profile: {}.",
@@ -304,7 +304,7 @@ async fn status(output_format: OutputFormat) -> Result<()> {
     let output = StatusOutput {
         session: profile.name.clone(),
         login: profile.login,
-        profile: profile.chosen_profile.clone(),
+        profile: auth::profile_in(profile, auth::selected_workspace()?.as_deref()),
         env: profile.env.clone(),
         realm: profile.realm.clone(),
         workspace: profile

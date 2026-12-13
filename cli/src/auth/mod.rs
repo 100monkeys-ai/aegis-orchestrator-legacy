@@ -230,21 +230,81 @@ pub(crate) fn resolve_profile(named: &str, profiles: &[ListedProfile]) -> Result
         })
 }
 
-/// The profile the active session's calls name, chosen with `aegis profile
-/// use`.
-pub fn selected_profile() -> Result<Option<ChosenProfile>> {
-    Ok(active_profile()?.and_then(|p| p.chosen_profile))
+/// The key a workspace's chosen profile is stored under: the team's tenant
+/// id, or `personal` for the person's own workspace.
+fn workspace_key(workspace: Option<&str>) -> String {
+    workspace.unwrap_or("personal").to_string()
 }
 
-/// Store `profile` as the active session's choice; `None` clears it.
+/// The profile chosen in `workspace` (`None` is the person's own), and only
+/// that workspace's: a workspace with no choice names none.
+pub(crate) fn profile_in(session: &AegisProfile, workspace: Option<&str>) -> Option<ChosenProfile> {
+    session
+        .chosen_profiles
+        .get(&workspace_key(workspace))
+        .cloned()
+}
+
+/// Choose `profile` in `workspace`; `None` clears that workspace's choice
+/// and no other.
+pub(crate) fn set_profile_in(
+    session: &mut AegisProfile,
+    workspace: Option<&str>,
+    profile: Option<ChosenProfile>,
+) {
+    let key = workspace_key(workspace);
+    match profile {
+        Some(profile) => {
+            session.chosen_profiles.insert(key, profile);
+        }
+        None => {
+            session.chosen_profiles.remove(&key);
+        }
+    }
+}
+
+/// The one line shown on switching to a workspace, `label` as a sentence
+/// reads it, with no profile chosen.
+pub(crate) fn no_profile_notice(label: &str) -> String {
+    format!(
+        "No profile chosen for {label}; the account's defaults apply. Choose one with `aegis profile use`."
+    )
+}
+
+/// What switching to `workspace` says about its profile: the notice when
+/// none is chosen there, else nothing.
+pub(crate) fn switch_notice(
+    session: &AegisProfile,
+    workspace: Option<&str>,
+    label: &str,
+) -> Option<String> {
+    profile_in(session, workspace)
+        .is_none()
+        .then(|| no_profile_notice(label))
+}
+
+/// The profile the active session's calls in `workspace` name.
+pub fn profile_for(workspace: Option<&str>) -> Result<Option<ChosenProfile>> {
+    Ok(active_profile()?.and_then(|p| profile_in(&p, workspace)))
+}
+
+/// The profile the active session's calls name in the workspace it acts
+/// in, chosen there with `aegis profile use`.
+pub fn selected_profile() -> Result<Option<ChosenProfile>> {
+    profile_for(selected_workspace()?.as_deref())
+}
+
+/// Store `profile` as the choice of the workspace the CLI acts in; `None`
+/// clears that workspace's choice only.
 pub fn set_profile(profile: Option<ChosenProfile>) -> Result<()> {
+    let workspace = selected_workspace()?;
     let mut store = load_store()?;
     let name = store.active_profile.clone();
     let session = store
         .profiles
         .get_mut(&name)
         .ok_or_else(|| anyhow::anyhow!("Not authenticated. Run 'aegis auth login'."))?;
-    session.chosen_profile = profile;
+    set_profile_in(session, workspace.as_deref(), profile);
     save_store(&store)
 }
 

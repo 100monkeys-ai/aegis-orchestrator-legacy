@@ -137,10 +137,14 @@ async fn session_status(api: (&str, u16)) -> Option<SessionStatus> {
             }
         }
     };
+    // The profile chosen in the workspace the CLI acts in, and only there.
+    let profile = crate::auth::selected_workspace()
+        .ok()
+        .and_then(|w| crate::auth::profile_in(&session, w.as_deref()));
     Some(SessionStatus {
         env: session.env,
         login: session.login,
-        profile: session.chosen_profile,
+        profile,
         key_profile,
     })
 }

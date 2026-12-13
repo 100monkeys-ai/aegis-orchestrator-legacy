@@ -258,12 +258,16 @@ pub(crate) fn refusal_sentence(body: &Value) -> String {
 /// refusal's profile page), that page under the Zaru web origin `origin`.
 pub(crate) fn refusal_text(body: &Value, origin: Option<&str>) -> String {
     let sentence = refusal_sentence(body);
-    match body.pointer("/error/needs/page").and_then(Value::as_str) {
-        Some(page) => format!(
-            "{sentence}\nGrant it at {}{page}",
-            origin.unwrap_or_default()
+    let needs = body.pointer("/error/needs");
+    let page = needs.and_then(|n| n.get("page")).and_then(Value::as_str);
+    let family = needs.and_then(|n| n.get("family")).and_then(Value::as_str);
+    let origin = origin.unwrap_or_default();
+    match (page, family) {
+        (Some(page), Some("profile")) => format!(
+            "{sentence}\nGrant it at {origin}{page}, or choose another profile with `aegis profile use`."
         ),
-        None => sentence,
+        (Some(page), _) => format!("{sentence}\nSee {origin}{page}"),
+        (None, _) => sentence,
     }
 }
 
@@ -278,7 +282,8 @@ pub async fn person_session(
     let key = crate::auth::require_key().await?;
     let client = DaemonClient::new(host, port)?.with_auth(key.clone());
     let context = security_context_for(&client, &key).await?;
-    let profile = crate::auth::selected_profile()?.map(|p| p.id);
+    // The profile chosen in this workspace, and no other's.
+    let profile = crate::auth::profile_for(workspace.as_deref())?.map(|p| p.id);
     SealSession::attest(client.with_tenant(workspace), &context)
         .await
         .map(|session| {

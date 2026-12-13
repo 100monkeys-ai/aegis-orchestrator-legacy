@@ -33,11 +33,12 @@ pub struct AegisProfile {
     /// `access_key` and never refreshed.
     #[serde(default, skip_serializing_if = "LoginKind::is_device")]
     pub login: LoginKind,
-    /// The profile chosen with `aegis profile use`, named in every tool
-    /// call's `_meta.profile`; `None` names none, and the account's defaults
-    /// (or an API key's own profile) apply.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chosen_profile: Option<ChosenProfile>,
+    /// The profile chosen with `aegis profile use` in each workspace, keyed
+    /// by the team's tenant id or `personal`, named in every tool call made
+    /// in that workspace as `_meta.profile`. A workspace with no entry names
+    /// none, and the account's defaults (or an API key's own profile) apply.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub chosen_profiles: std::collections::BTreeMap<String, ChosenProfile>,
 }
 
 /// How a session signed in.
