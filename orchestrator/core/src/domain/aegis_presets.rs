@@ -11,7 +11,9 @@
 //! person's security context does not admit is simply not offered. No
 //! preset holds a tool that reveals a secret, deletes or removes anything,
 //! lands or pushes, runs a schedule out of turn, or reads the node's system
-//! state: such a tool is granted only by name, never in one click.
+//! state: such a tool is granted only by name, never in one click. The
+//! `secrets` preset is named in a refusal of its members, but neither
+//! offered nor granted in one click either.
 //!
 //! When a profile refuses an `aegis.` tool, the refusal carries an
 //! [`AegisAccess`] beside its sentence, in `error.needs` (Zaru ADR-0070's
@@ -181,6 +183,24 @@ pub fn preset_of(tool: &str) -> Option<&'static str> {
         .map(|preset| preset.key)
 }
 
+/// The preset whose members are named in a refusal but never granted in
+/// one click.
+pub const SECRETS_PRESET: &str = "secrets";
+
+/// Whether `tool` is granted only by name, never in one click: a member of
+/// the `secrets` preset, a reveal, a delete or removal, the land or push
+/// tools, a schedule's out-of-turn run, or a system tool.
+pub fn granted_by_name_only(tool: &str) -> bool {
+    preset_of(tool) == Some(SECRETS_PRESET)
+        || tool == "aegis.secret.reveal"
+        || tool.ends_with(".delete")
+        || tool.ends_with(".remove")
+        || tool == "aegis.schedule.run_now"
+        || tool == "aegis.git.land"
+        || tool == "aegis.git.push"
+        || tool.starts_with("aegis.system.")
+}
+
 /// Whether `tool` is of the `aegis` family.
 pub fn is_aegis_tool(tool: &str) -> bool {
     tool.strip_prefix("aegis.")
@@ -205,7 +225,8 @@ pub struct AegisAccess {
     /// The preset's key, `null` for a tool no preset holds.
     pub preset: Option<String>,
     /// Whether granting the preset grants the tool: false when `preset` is
-    /// null (a reveal, a destructive or an operator tool).
+    /// null, and for a tool granted only by name (a `secrets` member, a
+    /// reveal, a delete or removal, or a system tool).
     pub one_click: bool,
     /// Present, `true`, when the profile has no `aegis` entry at all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -219,11 +240,12 @@ impl AegisAccess {
     /// offers; `first_time` when its list has no `aegis` entry.
     pub fn new(tool: &str, id: Uuid, name: Option<String>, first_time: bool) -> Self {
         let preset = preset_of(tool);
+        let one_click = preset.is_some() && !granted_by_name_only(tool);
         let mut suggested: Vec<String> = Vec::new();
         if first_time {
             suggested.extend(FIRST_TIME_PRESETS.iter().map(|key| key.to_string()));
         }
-        if let Some(key) = preset {
+        if let Some(key) = preset.filter(|_| one_click) {
             if !suggested.iter().any(|have| have == key) {
                 suggested.push(key.to_string());
             }
@@ -233,7 +255,7 @@ impl AegisAccess {
             tool: tool.to_string(),
             profile: AegisAccessProfile { id, name },
             preset: preset.map(str::to_string),
-            one_click: preset.is_some(),
+            one_click,
             first_time,
             suggested_presets: suggested,
         }
