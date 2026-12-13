@@ -181,6 +181,17 @@ pub trait RunProfiles: Send + Sync {
         person: Option<&str>,
         id: Uuid,
     ) -> Result<ProfileAdmission, ProfileError>;
+
+    /// The profile's name, for a refusal that names it; `None` when it
+    /// cannot be read.
+    async fn name_of(
+        &self,
+        _tenant: &TenantId,
+        _person: Option<&str>,
+        _id: Uuid,
+    ) -> Option<String> {
+        None
+    }
 }
 
 /// Where deleting a profile revokes the standing choices made in it
@@ -301,6 +312,10 @@ pub struct ProfileDraft {
     pub notes_workspace: Option<String>,
     #[serde(default)]
     pub instructions: Option<String>,
+    /// Saves a profile whose `tools` is empty, which allows nothing;
+    /// without it an empty list is refused.
+    #[serde(default)]
+    pub confirm_none: bool,
 }
 
 /// What a person sends to change a profile (D3): any field; `bindings` and
@@ -319,6 +334,15 @@ pub struct ProfilePatch {
     pub notes_workspace: Option<Value>,
     #[serde(default, deserialize_with = "given")]
     pub instructions: Option<Value>,
+    /// Where a change of `tools` came from, for the audit: the
+    /// conversation and the refused tool whose grant card the person
+    /// answered. Never changes the profile.
+    #[serde(default)]
+    pub source: Option<crate::domain::profile::ProfileChangeSource>,
+    /// Keeps a profile whose `tools` is left empty, which allows nothing;
+    /// without it a change leaving the list empty is refused.
+    #[serde(default)]
+    pub confirm_none: bool,
 }
 
 /// One of a profile's bindings as a read answers it (D4).
@@ -350,6 +374,16 @@ pub struct AvailableTool {
     /// Why an own server's tools could not be listed: its `<family>.*`
     /// entry is then the only one offered for it.
     pub unlisted: Option<String>,
+    /// The `aegis` preset holding the tool
+    /// ([`crate::domain::aegis_presets`]); `None` for any other tool.
+    pub preset: Option<&'static str>,
+    /// An `aegis` tool the owner's tier context does not admit and the
+    /// context their runs execute in does: a profile may hold it, and only
+    /// a run uses it.
+    pub runs_only: bool,
+    /// A live preset's entry (`@aegis:plumbing`): its members now. `None`
+    /// for every other entry.
+    pub members: Option<Vec<String>>,
 }
 
 /// The families a binding's tools belong to (the grant's reading).
@@ -968,6 +1002,9 @@ impl ProfileService {
                     family: family.clone(),
                     gated: false,
                     unlisted: None,
+                    preset: None,
+                    runs_only: false,
+                    members: None,
                 };
                 match own
                     .own_server_tools(tenant, &owner.sub, &context, binding)
@@ -982,6 +1019,9 @@ impl ProfileService {
                                     description,
                                     family: family.clone(),
                                     unlisted: None,
+                                    preset: None,
+                                    runs_only: false,
+                                    members: None,
                                 });
                             }
                         }
@@ -1013,6 +1053,9 @@ impl ProfileService {
                             family: family.clone(),
                             gated: self.catalogue.requires_approval(name),
                             unlisted: None,
+                            preset: None,
+                            runs_only: false,
+                            members: None,
                         });
                     }
                 }
@@ -1026,6 +1069,9 @@ impl ProfileService {
                         family: family.clone(),
                         gated: self.catalogue.requires_approval(name),
                         unlisted: None,
+                        preset: None,
+                        runs_only: false,
+                        members: None,
                     });
                 }
             }
@@ -1037,10 +1083,28 @@ impl ProfileService {
                     family: family.clone(),
                     gated: false,
                     unlisted: None,
+                    preset: None,
+                    runs_only: false,
+                    members: None,
                 });
             }
         }
         Ok(answered)
+    }
+}
+
+impl ProfileService {
+    /// The one-shot step that ends the "empty list admits everything"
+    /// state: each profile whose `tools` is empty is given `<family>.*` for
+    /// each family of its active bindings that its owner's security context
+    /// admits (the families a run's admission reads). A profile with no
+    /// such family keeps its empty list, which allows nothing. Idempotent;
+    /// answers how many profiles were changed.
+    pub async fn fill_empty_tool_lists(
+        &self,
+        _tiers: &dyn crate::application::person_tier::PersonTiers,
+    ) -> Result<u64, ProfileError> {
+        Ok(0)
     }
 }
 

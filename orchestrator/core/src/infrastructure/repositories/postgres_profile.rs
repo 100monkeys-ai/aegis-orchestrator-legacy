@@ -19,7 +19,8 @@ use uuid::Uuid;
 
 use crate::domain::credential::CredentialBindingId;
 use crate::domain::profile::{
-    Profile, ProfileId, ProfileRepository, ProfileSave, ToolAllowList, ToolPattern,
+    Profile, ProfileId, ProfileRepository, ProfileSave, ProfileToolsChange, ToolAllowList,
+    ToolPattern,
 };
 use crate::domain::repository::RepositoryError;
 use crate::domain::tenant::TenantId;
@@ -189,6 +190,35 @@ fn tools_json(profile: &Profile) -> serde_json::Value {
 
 #[async_trait]
 impl ProfileRepository for PostgresProfileRepository {
+    /// One `admin_audit_log` row (migration 003): the owner as `actor_id`,
+    /// `profile.tools.changed`, `profile:<id>`, the list before, and the
+    /// list after with the tenant and the change's source.
+    async fn record_tools_change(
+        &self,
+        change: &ProfileToolsChange,
+    ) -> Result<(), RepositoryError> {
+        let mut after = serde_json::json!({
+            "tools": change.after,
+            "tenant_id": change.tenant_id.as_str(),
+        });
+        if let Some(source) = &change.source {
+            after["source"] = serde_json::json!(source);
+        }
+        sqlx::query(
+            "INSERT INTO admin_audit_log (actor_id, action, target_resource, before_state, \
+             after_state, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(&change.actor_sub)
+        .bind(crate::domain::profile::TOOLS_CHANGED_ACTION)
+        .bind(format!("profile:{}", change.profile_id))
+        .bind(serde_json::json!({ "tools": change.before }))
+        .bind(after)
+        .bind(change.at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn insert(&self, p: &Profile) -> Result<ProfileSave, RepositoryError> {
         let tx = self.pool.begin().await?;
         let mut tx = tx;
@@ -255,6 +285,17 @@ impl ProfileRepository for PostgresProfileRepository {
         Ok(self.hydrate_all(rows).await?.into_iter().next())
     }
 
+    async fn list_with_empty_tools(&self) -> Result<Vec<Profile>, RepositoryError> {
+        let rows = sqlx::query(&format!(
+            "SELECT {PROFILE_COLUMNS} FROM profiles \
+             WHERE deleted_at IS NULL AND tools = '[]'::jsonb \
+             ORDER BY created_at, id"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        self.hydrate_all(rows).await
+    }
+
     async fn list_for_owner(
         &self,
         tenant_id: &TenantId,
@@ -289,11 +330,17 @@ impl ProfileRepository for PostgresProfileRepository {
 #[derive(Default)]
 pub struct InMemoryProfileRepository {
     profiles: RwLock<HashMap<ProfileId, Profile>>,
+    tools_changes: RwLock<Vec<ProfileToolsChange>>,
 }
 
 impl InMemoryProfileRepository {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The tools changes recorded, oldest first.
+    pub async fn tools_changes(&self) -> Vec<ProfileToolsChange> {
+        self.tools_changes.read().await.clone()
     }
 
     fn name_taken(profiles: &HashMap<ProfileId, Profile>, p: &Profile) -> bool {
@@ -309,6 +356,14 @@ impl InMemoryProfileRepository {
 
 #[async_trait]
 impl ProfileRepository for InMemoryProfileRepository {
+    async fn record_tools_change(
+        &self,
+        change: &ProfileToolsChange,
+    ) -> Result<(), RepositoryError> {
+        self.tools_changes.write().await.push(change.clone());
+        Ok(())
+    }
+
     async fn insert(&self, p: &Profile) -> Result<ProfileSave, RepositoryError> {
         let mut profiles = self.profiles.write().await;
         if Self::name_taken(&profiles, p) {
@@ -341,6 +396,19 @@ impl ProfileRepository for InMemoryProfileRepository {
             .get(id)
             .filter(|p| p.deleted_at.is_none())
             .cloned())
+    }
+
+    async fn list_with_empty_tools(&self) -> Result<Vec<Profile>, RepositoryError> {
+        let mut empty: Vec<Profile> = self
+            .profiles
+            .read()
+            .await
+            .values()
+            .filter(|p| p.deleted_at.is_none() && p.tools.0.is_empty())
+            .cloned()
+            .collect();
+        empty.sort_by_key(|p| (p.created_at, p.id.0));
+        Ok(empty)
     }
 
     async fn list_for_owner(

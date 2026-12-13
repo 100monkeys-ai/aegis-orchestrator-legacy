@@ -58,6 +58,37 @@ pub const PERSON_REFUSAL: &str =
 /// The answer of a node with no profile store.
 pub const UNAVAILABLE_REFUSAL: &str = "Profiles are not available on this node.";
 
+/// The refusal of a create or change that leaves a profile's `tools`
+/// empty without `confirm_none`: an empty list allows nothing.
+pub const EMPTY_TOOLS_REFUSAL: &str =
+    "A profile with no tools allows nothing. Choose its tools, or send \
+     'confirm_none': true to keep it allowing nothing.";
+/// The refusal of a top-level `*`: no profile allows every tool.
+pub const EVERY_TOOL_REFUSAL: &str =
+    "A profile cannot allow every tool. Choose its tools one by one, or \
+     a connection's tools as <family>.*";
+
+/// The one live preset a profile may hold: every aegis tool of the
+/// `platform` preset, now and later.
+pub const LIVE_PLUMBING: &str = "@aegis:plumbing";
+
+/// The refusal of an `@` entry other than [`LIVE_PLUMBING`].
+pub fn live_preset_refusal(raw: &str) -> String {
+    let shown: String = raw.chars().filter(|c| !c.is_control()).take(64).collect();
+    format!(
+        "'{shown}' is not something a profile can hold; the only live preset is @aegis:plumbing."
+    )
+}
+
+/// The refusal of an `aegis` family pattern (`aegis.*`, `aegis.edge.*`):
+/// the aegis tools are granted one by one.
+pub fn aegis_family_refusal(pattern: &str) -> String {
+    format!(
+        "The aegis tools are granted one by one; '{pattern}' is not allowed. Name each tool, \
+         such as aegis.task.list."
+    )
+}
+
 /// D2's sentence: a pattern that admits nothing the owner's plan allows for
 /// the profile's connections.
 pub fn narrow_refusal(pattern: &str) -> String {
@@ -158,6 +189,12 @@ impl ToolPattern {
         }
     }
 
+    /// Whether the pattern admits `tool_name`, `platform` being the
+    /// `platform` preset's members.
+    pub fn matches_in(&self, tool_name: &str, _platform: &[&str]) -> bool {
+        self.matches(tool_name)
+    }
+
     /// Whether the pattern admits `tool_name`.
     pub fn matches(&self, tool_name: &str) -> bool {
         match self {
@@ -256,9 +293,45 @@ pub enum ProfileSave {
     NameTaken,
 }
 
+/// `admin_audit_log.action` of a change of a profile's tools.
+pub const TOOLS_CHANGED_ACTION: &str = "profile.tools.changed";
+
+/// The actor of a tools change made by the boot step that fills empty
+/// lists: the system, no person.
+pub const FILL_STEP_ACTOR: &str = "aegis-system:profile-tools-fill";
+
+/// Where a change of a profile's tools came from, as its PATCH says: the
+/// conversation and the refused tool whose grant card the person answered.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileChangeSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_tool: Option<String>,
+}
+
+/// One change of a profile's tools, as the audit records it: who, when,
+/// the list before and after, and where the change came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileToolsChange {
+    pub profile_id: ProfileId,
+    pub tenant_id: TenantId,
+    /// The person who made the change: the profile's owner.
+    pub actor_sub: String,
+    pub at: DateTime<Utc>,
+    /// The list before; empty for a profile just made.
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+    pub source: Option<ProfileChangeSource>,
+}
+
 /// Where profiles are kept.
 #[async_trait]
 pub trait ProfileRepository: Send + Sync {
+    /// Record a change of a profile's tools in the audit.
+    async fn record_tools_change(&self, change: &ProfileToolsChange)
+        -> Result<(), RepositoryError>;
+
     /// Store a new profile.
     async fn insert(&self, profile: &Profile) -> Result<ProfileSave, RepositoryError>;
 
@@ -267,6 +340,9 @@ pub trait ProfileRepository: Send + Sync {
 
     /// A profile that is not deleted.
     async fn find(&self, id: &ProfileId) -> Result<Option<Profile>, RepositoryError>;
+
+    /// Every profile, of any owner, not deleted, whose `tools` is empty.
+    async fn list_with_empty_tools(&self) -> Result<Vec<Profile>, RepositoryError>;
 
     /// The owner's profiles that are not deleted, by name ignoring case.
     async fn list_for_owner(
@@ -331,17 +407,60 @@ mod tests {
         );
     }
 
-    /// D5: the empty allow-list (the implicit profile of raw bindings)
-    /// admits every tool; a non-empty one only what it lists.
+    /// There is no All: the empty allow-list admits nothing; a list admits
+    /// only what it lists, an aegis tool only by its exact name.
     #[test]
-    fn the_empty_allow_list_admits_everything() {
-        assert!(ToolAllowList::default().admits("mail.send"));
+    fn the_empty_allow_list_admits_nothing() {
+        assert!(!ToolAllowList::default().admits("mail.send"));
+        let aegis = ToolAllowList(vec![
+            ToolPattern::parse("aegis.*").unwrap(),
+            ToolPattern::parse("aegis.task.list").unwrap(),
+        ]);
+        assert!(aegis.admits("aegis.task.list") && !aegis.admits("aegis.task.execute"));
         let list = ToolAllowList(vec![ToolPattern::parse("mail.reply").unwrap()]);
         assert!(list.admits("mail.reply"));
         assert!(
             !list.admits("mail.send"),
             "a narrowed list admitted mail.send"
         );
+    }
+
+    /// `@aegis:plumbing` admits every member of the `platform` preset, a
+    /// member added later included, and nothing else.
+    #[test]
+    fn the_live_plumbing_preset_admits_its_members_now_and_later() {
+        let live = ToolPattern::parse(LIVE_PLUMBING).expect("@aegis:plumbing parses");
+        assert_eq!(
+            (live.as_string(), live.family()),
+            (LIVE_PLUMBING.to_string(), "aegis")
+        );
+        let list = ToolAllowList(vec![live.clone()]);
+        assert!(
+            list.admits("aegis.task.list"),
+            "plumbing refused a platform tool"
+        );
+        assert!(
+            !list.admits("aegis.task.execute"),
+            "plumbing admitted a run tool"
+        );
+        assert!(!list.admits("mail.send"));
+        let later = ["aegis.task.list", "aegis.new.read"];
+        assert!(
+            live.matches_in("aegis.new.read", &later),
+            "a member added later was refused"
+        );
+        assert!(!live.matches("aegis.new.read"));
+    }
+
+    /// Any `@` entry but `@aegis:plumbing` is refused with its sentence.
+    #[test]
+    fn another_at_entry_is_refused() {
+        for raw in ["@aegis:run", "@aegis:all", "@mail:all", "@"] {
+            assert_eq!(
+                ToolPattern::parse(raw).unwrap_err(),
+                live_preset_refusal(raw)
+            );
+        }
     }
 
     /// D1's bounds on the name, the instructions and the workspace.

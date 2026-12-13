@@ -84,6 +84,9 @@ pub(crate) struct BuiltinToolDefinition {
     edge_executor: bool,
     fleet_capable: bool,
     requires_approval: bool,
+    /// The tool only reads: no call of it changes anything (P1: only such
+    /// a tool may be in the `platform` preset).
+    read_only: bool,
 }
 
 impl BuiltinToolDefinition {
@@ -95,7 +98,15 @@ impl BuiltinToolDefinition {
             edge_executor: false,
             fleet_capable: false,
             requires_approval: false,
+            read_only: false,
         }
+    }
+
+    /// Mark a tool that only reads (P1).
+    #[allow(dead_code)]
+    const fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     const fn skip_judge(mut self) -> Self {
@@ -3007,6 +3018,12 @@ impl ToolRouter {
     /// capability entry of the node configuration (a builtin dispatcher's, or
     /// a `spec.tool_capabilities` entry whose pattern matches) carries
     /// `requires_approval: true`. Any mark gates; none can clear another.
+    /// Whether `tool_name` is a built-in tool marked read-only on its
+    /// definition (P1).
+    pub fn builtin_is_read_only(tool_name: &str) -> bool {
+        BuiltinToolDefinition::lookup(tool_name).is_some_and(|d| d.read_only)
+    }
+
     pub fn requires_approval(&self, tool_name: &str) -> bool {
         if BuiltinToolDefinition::lookup(tool_name).is_some_and(|d| d.requires_approval) {
             return true;
