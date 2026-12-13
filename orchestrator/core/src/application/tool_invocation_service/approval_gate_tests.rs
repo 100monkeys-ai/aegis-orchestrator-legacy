@@ -1848,9 +1848,11 @@ mod profiles {
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
     }
 
-    /// D6 (the reading R5): a starting tool called in a run on a profile,
-    /// choosing nothing itself, starts its run on the same profile; one that
-    /// names its own contexts starts on those.
+    /// D6: a starting tool called in a run on a profile, choosing nothing
+    /// itself, starts its run on the same profile. One that names its own
+    /// contexts (the reading R5's escape) is refused, nothing started, since
+    /// the started run would leave the profile behind (ADR-140 Updates,
+    /// 2026-12-13, the coordinator's interim refusal).
     #[tokio::test]
     async fn a_start_inside_a_run_on_a_profile_starts_on_the_same_profile() {
         let h = profile_harness(&["aegis.task.execute"]).await;
@@ -1864,13 +1866,17 @@ mod profiles {
         h.call(h.on_profile, "aegis.task.execute", start(json!({})))
             .await
             .expect("the start runs");
-        h.call(
-            h.on_profile,
-            "aegis.task.execute",
-            start(json!({ "contexts": { "imap": MAILBOX } })),
-        )
-        .await
-        .expect("the start runs");
+        let own = h
+            .call(
+                h.on_profile,
+                "aegis.task.execute",
+                start(json!({ "contexts": { "imap": MAILBOX } })),
+            )
+            .await;
+        assert!(
+            matches!(&own, Err(e) if e.to_string().contains("names its own connections")),
+            "a start naming its own contexts in a run on a profile was not refused: {own:?}"
+        );
         let started: Vec<Value> = h
             .started
             .lock()
@@ -1880,8 +1886,9 @@ mod profiles {
             .collect();
         assert_eq!(
             started,
-            vec![json!(h.profiles.id.to_string()), Value::Null],
-            "the run's profile was not given to the start choosing nothing, or was given beside contexts"
+            vec![json!(h.profiles.id.to_string())],
+            "the run's profile was not given to the start choosing nothing, or a start naming its \
+             own contexts started"
         );
     }
 

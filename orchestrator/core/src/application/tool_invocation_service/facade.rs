@@ -1723,11 +1723,12 @@ impl ToolInvocationService {
             }
         }
         // A call that starts a run or stores a profile may not name a
-        // profile other than the one it runs under: the key's or
-        // connection's, and the run's when made in a profiled run. A run or
-        // schedule keeps one profile, so naming another would replace the
-        // governing one instead of narrowing it. Refused before anything is
-        // stored, held or asked.
+        // profile other than the one it runs under (the key's or
+        // connection's, and the run's when made in a profiled run), nor its
+        // own connections. A run or schedule keeps one profile or its own
+        // connections, so naming either would replace the governing profile
+        // instead of narrowing it. Refused before anything is stored, held
+        // or asked.
         if PROFILE_STORING_TOOLS.contains(&tool_name.as_str()) {
             let governing: Vec<uuid::Uuid> = key_profile
                 .into_iter()
@@ -1739,7 +1740,7 @@ impl ToolInvocationService {
                 )
                 .collect();
             if let Some(sentence) = self
-                .another_profile_named(tenant_id, caller_identity, &governing, call_profile, &args)
+                .another_choice_named(tenant_id, caller_identity, &governing, call_profile, &args)
                 .await
             {
                 self.publish_invocation_failed(
@@ -2683,9 +2684,11 @@ impl ToolInvocationService {
 
     /// The refusal of a call naming a profile other than one it runs under
     /// (`governing`): its `_meta.profile`, or its `profile` argument (a
-    /// value that is not one profile id names none); `None` when it names
-    /// none, or only governing ones, or nothing governs it.
-    async fn another_profile_named(
+    /// value that is not one profile id names none); else of a call naming
+    /// its own non-empty `contexts`, which would leave the profile behind;
+    /// `None` when it names neither, or only governing profiles, or nothing
+    /// governs it.
+    async fn another_choice_named(
         &self,
         tenant_id: &TenantId,
         caller_identity: Option<&crate::domain::iam::UserIdentity>,
@@ -2698,12 +2701,22 @@ impl ToolInvocationService {
             .map(|value| crate::domain::execution::read_profile_value(value).ok());
         let named: Vec<Option<uuid::Uuid>> =
             call_profile.map(Some).into_iter().chain(argument).collect();
-        let (named, runs_under) = governing.iter().find_map(|runs_under| {
+        let runs_under = *governing.first()?;
+        let other = governing.iter().find_map(|runs_under| {
             named
                 .iter()
                 .find(|named| **named != Some(*runs_under))
                 .map(|named| (*named, *runs_under))
-        })?;
+        });
+        // A run or schedule keeps a profile or its own connections, never
+        // both (ADR-140 D10), so any connections the call names would leave
+        // the profile behind.
+        let own_connections = crate::domain::execution::contexts_chosen(
+            args.get(crate::domain::execution::CONTEXTS_INPUT_KEY),
+        );
+        if other.is_none() && !own_connections {
+            return None;
+        }
         let person = crate::application::execution::person_sub(caller_identity);
         let name = |id: uuid::Uuid| {
             let person = person.clone();
@@ -2714,6 +2727,15 @@ impl ToolInvocationService {
                 };
                 name.unwrap_or_else(|| id.to_string())
             }
+        };
+        let Some((named, runs_under)) = other else {
+            let runs_under = name(runs_under).await;
+            return Some(format!(
+                "This call names its own connections, but it runs under profile \
+                 '{runs_under}'; a run or schedule it starts would leave that profile \
+                 behind. Leave 'contexts' out to use the connections of profile \
+                 '{runs_under}'."
+            ));
         };
         let runs_under = name(runs_under).await;
         let named = match named {
