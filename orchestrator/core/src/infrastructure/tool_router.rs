@@ -87,6 +87,8 @@ pub(crate) struct BuiltinToolDefinition {
     /// The tool only reads: no call of it changes anything (P1: only such
     /// a tool may be in the `platform` preset).
     read_only: bool,
+    /// Only an operator may use the tool: never granted in one click.
+    operator_only: bool,
 }
 
 impl BuiltinToolDefinition {
@@ -99,6 +101,7 @@ impl BuiltinToolDefinition {
             fleet_capable: false,
             requires_approval: false,
             read_only: false,
+            operator_only: false,
         }
     }
 
@@ -3023,6 +3026,12 @@ impl ToolRouter {
         BuiltinToolDefinition::lookup(tool_name).is_some_and(|d| d.read_only)
     }
 
+    /// Whether `tool_name` is a built-in tool marked operator-only on its
+    /// definition: a refusal of it is never one click.
+    pub fn builtin_is_operator_only(tool_name: &str) -> bool {
+        BuiltinToolDefinition::lookup(tool_name).is_some_and(|d| d.operator_only)
+    }
+
     pub fn requires_approval(&self, tool_name: &str) -> bool {
         if BuiltinToolDefinition::lookup(tool_name).is_some_and(|d| d.requires_approval) {
             return true;
@@ -3730,6 +3739,32 @@ mod tests {
                     def.name,
                 );
             }
+        }
+    }
+
+    /// The operator-only tools, pinned by hand: no code path yet refuses a
+    /// non-operator caller per tool, so there is no gate to derive this set
+    /// from. When the per-tool operator gate exists (a separate change),
+    /// derive the set from it and drop this hand list.
+    const PINNED_OPERATOR_ONLY_TOOLS: &[&str] = &["aegis.system.config", "aegis.system.info"];
+
+    /// The operator-only marker is on exactly the pinned set (pinned by
+    /// hand until the per-tool operator gate exists).
+    #[test]
+    fn operator_only_set_is_pinned_by_hand_until_the_operator_gate_exists() {
+        let mut marked: Vec<&str> = BUILTIN_TOOL_DEFINITIONS
+            .iter()
+            .filter(|def| def.operator_only)
+            .map(|def| def.name)
+            .collect();
+        marked.sort_unstable();
+        assert_eq!(
+            marked, PINNED_OPERATOR_ONLY_TOOLS,
+            "the operator-only tools differ from the set pinned by hand until \
+             the per-tool operator gate exists"
+        );
+        for tool in PINNED_OPERATOR_ONLY_TOOLS {
+            assert!(ToolRouter::builtin_is_operator_only(tool), "{tool}");
         }
     }
 
