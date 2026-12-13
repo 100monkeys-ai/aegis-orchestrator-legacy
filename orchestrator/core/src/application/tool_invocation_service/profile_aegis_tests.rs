@@ -10,7 +10,7 @@
 
 use super::approval_gate_tests::{harness, Harness, USER};
 use super::*;
-use crate::api::rest::sealed::{route_action, RouteGroup, Routed};
+use crate::api::rest::sealed::route_action;
 use crate::application::profile_service::{ProfileAdmission, ProfileError, RunProfiles};
 use crate::domain::execution::ExecutionId;
 use crate::domain::profile::{ToolAllowList, ToolPattern};
@@ -178,17 +178,13 @@ async fn a_profile_with_no_aegis_pattern_refuses_an_aegis_tool_over_a_rest_actio
             "payload": payload,
             "timestamp": timestamp,
         });
-        let routed = route_action(
+        let response = route_action(
             Some(&h.service),
-            RouteGroup::States,
             APPLY,
             &[("name", "web")],
             body.to_string().as_bytes(),
         )
         .await;
-        let Routed::Answered(response) = routed else {
-            panic!("{tools:?}: the envelope took the bearer path");
-        };
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
