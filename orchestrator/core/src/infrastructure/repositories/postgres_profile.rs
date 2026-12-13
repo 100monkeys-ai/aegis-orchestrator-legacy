@@ -285,17 +285,6 @@ impl ProfileRepository for PostgresProfileRepository {
         Ok(self.hydrate_all(rows).await?.into_iter().next())
     }
 
-    async fn list_with_empty_tools(&self) -> Result<Vec<Profile>, RepositoryError> {
-        let rows = sqlx::query(&format!(
-            "SELECT {PROFILE_COLUMNS} FROM profiles \
-             WHERE deleted_at IS NULL AND tools = '[]'::jsonb \
-             ORDER BY created_at, id"
-        ))
-        .fetch_all(&self.pool)
-        .await?;
-        self.hydrate_all(rows).await
-    }
-
     async fn list_for_owner(
         &self,
         tenant_id: &TenantId,
@@ -396,19 +385,6 @@ impl ProfileRepository for InMemoryProfileRepository {
             .get(id)
             .filter(|p| p.deleted_at.is_none())
             .cloned())
-    }
-
-    async fn list_with_empty_tools(&self) -> Result<Vec<Profile>, RepositoryError> {
-        let mut empty: Vec<Profile> = self
-            .profiles
-            .read()
-            .await
-            .values()
-            .filter(|p| p.deleted_at.is_none() && p.tools.0.is_empty())
-            .cloned()
-            .collect();
-        empty.sort_by_key(|p| (p.created_at, p.id.0));
-        Ok(empty)
     }
 
     async fn list_for_owner(

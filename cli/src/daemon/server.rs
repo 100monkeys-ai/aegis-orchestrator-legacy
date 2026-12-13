@@ -3253,23 +3253,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     if let Some(profiles) = &profile_service {
         profiles.set_own_servers(tool_invocation_service.clone());
     }
-    // P1, least permissions: an empty profile tool list allows nothing.
-    // Each one is given its bindings' families here, once own servers are
-    // read and before any listener (gRPC, HTTP) accepts a request, so no
-    // request meets a list emptied of its connections. A failure stops
-    // startup, as a failed migration does.
-    if let (Some(profiles), Some(tiers)) = (&profile_service, &person_tiers) {
-        match profiles.fill_empty_tool_lists(tiers.as_ref()).await {
-            Ok(filled) => info!(
-                filled,
-                "Filled empty profile tool lists with their bindings' families"
-            ),
-            Err(e) => {
-                error!(error = %e, "Filling empty profile tool lists failed; refusing to start");
-                std::process::exit(1);
-            }
-        }
-    }
 
     // A remote server's token is grounded through the SEAL gateway when it is
     // stored, rotated or introspected (AEGIS ADR-132 (7a) S2): the credential

@@ -237,8 +237,8 @@ async fn audit_rows(pool: &PgPool) -> Vec<(String, String, Value, Value)> {
 /// `null` give nothing; the person's own personal binding counts in a team
 /// profile. A profile with no active binding stays empty, an explicit list
 /// is untouched, and so is a deleted profile. Every `aegis.` pattern is
-/// stripped, and a list the strip empties is not filled. Each fill is
-/// audited as the system.
+/// stripped first, so a list the strip empties is filled too, and a second
+/// run changes nothing. Each fill is audited as the system.
 #[tokio::test]
 async fn migration_084_gives_empty_lists_their_families_and_strips_aegis() {
     let Some(db) = TestDb::create(true).await else {
@@ -383,6 +383,7 @@ async fn migration_084_gives_empty_lists_their_families_and_strips_aegis() {
         "microsoft.*",
     ]);
     let expected_team = json!(["mail.*", "calendar.*", "google.*", "notion.*"]);
+    let expected_google = json!(["mail.*", "calendar.*", "google.*"]);
     let mut answers = Vec::new();
     for (name, id, expected) in [
         ("All", all, expected_all.clone()),
@@ -391,7 +392,7 @@ async fn migration_084_gives_empty_lists_their_families_and_strips_aegis() {
         ("Revoked", revoked_only, json!([])),
         ("Explicit", explicit, json!(["mail.reply"])),
         ("Mixed", mixed, json!(["mail.*", "github.*"])),
-        ("Only aegis", only_aegis, json!([])),
+        ("Only aegis", only_aegis, expected_google.clone()),
         ("Deleted", deleted, json!([])),
     ] {
         let got = tools_of(pool, id).await;
@@ -414,6 +415,12 @@ async fn migration_084_gives_empty_lists_their_families_and_strips_aegis() {
             json!({ "tools": [] }),
             json!({ "tools": expected_team, "tenant_id": TEAM }),
         ),
+        (
+            format!("profile:{only_aegis}"),
+            FILL_ACTOR.to_string(),
+            json!({ "tools": [] }),
+            json!({ "tools": expected_google, "tenant_id": OWNER_TENANT }),
+        ),
     ];
     expected_audit.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(
@@ -426,7 +433,7 @@ async fn migration_084_gives_empty_lists_their_families_and_strips_aegis() {
     // nothing and audits nothing more.
     db.migrate_from_084().await;
     assert_eq!(tools_of(pool, all).await, expected_all);
-    assert_eq!(audit_rows(pool).await.len(), 2);
+    assert_eq!(audit_rows(pool).await.len(), 3);
     db.remove().await;
 }
 

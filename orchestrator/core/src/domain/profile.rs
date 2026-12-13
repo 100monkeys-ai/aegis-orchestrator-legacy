@@ -335,10 +335,6 @@ pub enum ProfileSave {
 /// `admin_audit_log.action` of a change of a profile's tools.
 pub const TOOLS_CHANGED_ACTION: &str = "profile.tools.changed";
 
-/// The actor of a tools change made by the boot step that fills empty
-/// lists: the system, no person.
-pub const FILL_STEP_ACTOR: &str = "aegis-system:profile-tools-fill";
-
 /// Where a change of a profile's tools came from, as its PATCH says: the
 /// conversation and the refused tool whose grant card the person answered.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,9 +375,6 @@ pub trait ProfileRepository: Send + Sync {
 
     /// A profile that is not deleted.
     async fn find(&self, id: &ProfileId) -> Result<Option<Profile>, RepositoryError>;
-
-    /// Every profile, of any owner, not deleted, whose `tools` is empty.
-    async fn list_with_empty_tools(&self) -> Result<Vec<Profile>, RepositoryError>;
 
     /// The owner's profiles that are not deleted, by name ignoring case.
     async fn list_for_owner(
