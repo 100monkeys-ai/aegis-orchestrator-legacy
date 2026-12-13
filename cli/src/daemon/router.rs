@@ -581,12 +581,20 @@ pub(crate) fn create_router(
     // Extension) — inserts the resolved TenantId into request extensions and
     // enforces consumer team-switch authorization via MembershipRepository.
     let tenant_state = app_state.tenant_middleware_state();
-    apply_request_auth_layers(
+    let router = apply_request_auth_layers(
         router,
         tenant_state,
         iam_service,
-        app_state.person_tiers.clone(),
-    )
+        app_state.request_tiers.clone(),
+    );
+
+    // AEGIS ADR-058: count and time every request under its route template.
+    // Applied last, so it is outermost on every route and on the fallback:
+    // requests the authentication stack refuses, and requests no route
+    // matched, are counted too.
+    router.layer(middleware::from_fn(
+        aegis_orchestrator_core::presentation::metrics_middleware::metrics_middleware,
+    ))
 }
 
 /// Wrap `router` in the request authentication stack every daemon route
@@ -606,23 +614,31 @@ pub(crate) fn apply_request_auth_layers(
     iam_service: Option<Arc<dyn IdentityProvider>>,
     person_tiers: Option<Arc<dyn PersonTiers>>,
 ) -> Router {
+    use aegis_orchestrator_core::infrastructure::server_timing;
+    // Each `mark_*` sits just inside the layer it times, closing that
+    // layer's stage when the request reaches it; `server_timing_layer` is
+    // outermost and writes the header for a handler that publishes one.
+    let router = router.layer(middleware::from_fn(server_timing::mark_tenant));
     let router = router.layer(middleware::from_fn_with_state(
         tenant_state,
         aegis_orchestrator_core::presentation::tenant_middleware::tenant_context_middleware,
     ));
+    let router = router.layer(middleware::from_fn(server_timing::mark_tier));
     let router = router.layer(middleware::from_fn_with_state(
         person_tiers,
         hold_identity_to_person_tier,
     ));
+    let router = router.layer(middleware::from_fn(server_timing::mark_auth));
 
-    if let Some(iam_service) = iam_service {
+    let router = if let Some(iam_service) = iam_service {
         router.layer(middleware::from_fn_with_state(
             iam_service,
             aegis_orchestrator_core::presentation::keycloak_auth::iam_auth_middleware,
         ))
     } else {
         router
-    }
+    };
+    router.layer(middleware::from_fn(server_timing::server_timing_layer))
 }
 
 /// Hold the request's consumer identity to its person's tier (AEGIS ADR-081,
@@ -728,6 +744,30 @@ mod tests {
         assert!(
             !source.contains("/v1/webhooks/keycloak"),
             "/v1/webhooks/keycloak is served by a handler of its own"
+        );
+    }
+
+    /// Every request the daemon serves is counted and timed
+    /// (`aegis_http_requests_total`, `aegis_http_request_duration_seconds`,
+    /// AEGIS ADR-058): the metrics layer is the last one `create_router`
+    /// applies, so it sits outside the authentication stack and sees the
+    /// requests that stack refuses as well as the ones no route matched.
+    #[test]
+    fn every_daemon_request_is_counted_and_timed() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        let start = src.find("pub(crate) fn create_router(").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        let body = &src[start..end];
+        let auth = body
+            .rfind("apply_request_auth_layers(")
+            .expect("create_router applies the authentication stack");
+        let metrics = body.rfind("metrics_middleware").expect(
+            "create_router mounts no HTTP metrics layer, so aegis_http_requests_total is never recorded",
+        );
+        assert!(
+            metrics > auth,
+            "the HTTP metrics layer sits inside the authentication stack, so a refused request is not counted"
         );
     }
 
