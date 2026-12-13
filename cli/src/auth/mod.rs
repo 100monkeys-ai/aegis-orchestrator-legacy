@@ -6,7 +6,7 @@ mod profile;
 pub mod realm;
 mod refresh;
 
-pub use profile::{load_store, save_store, AegisProfile};
+pub use profile::{load_store, save_store, AegisProfile, ChosenProfile, LoginKind};
 pub use realm::Realm;
 
 /// The local daemon's address, which a command reaches when it names no
@@ -128,6 +128,9 @@ pub fn set_workspace(workspace: Option<String>) -> Result<()> {
 /// A client of the API at `host`:`port`, presenting the session's key and,
 /// in a team workspace, its tenant as `X-Tenant-Id`.
 pub async fn api_client(host: &str, port: u16) -> Result<crate::daemon::DaemonClient> {
+    if let Some(refusal) = active_profile()?.and_then(|p| rest_refusal(p.login)) {
+        anyhow::bail!(refusal);
+    }
     let key = require_key().await?;
     Ok(crate::daemon::DaemonClient::new(host, port)?
         .with_auth(key)
@@ -158,10 +161,8 @@ pub async fn require_key() -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("Not authenticated. Run 'aegis auth login'."))?
         .clone();
 
-    // Read here: the key is handed to the caller, which presents it as a
-    // bearer token (or, for `aegis auth token`, prints it on request).
-    if chrono::Utc::now() < profile.expires_at {
-        return Ok(profile.access_key.expose().to_string());
+    if let Some(key) = stored_key(&profile, chrono::Utc::now()) {
+        return Ok(key);
     }
 
     // Silent refresh
@@ -169,6 +170,91 @@ pub async fn require_key() -> Result<String> {
     store.profiles.insert(profile_name, refreshed.clone());
     save_store(&store)?;
     Ok(refreshed.access_key.expose_owned())
+}
+
+/// The key a session presents as stored: an API key always (it is never
+/// refreshed), a device session's access token while it is valid; `None`
+/// when the access token has expired and must be refreshed.
+pub(crate) fn stored_key(
+    session: &AegisProfile,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    // Read here: the key is handed to the caller, which presents it as a
+    // bearer token (or, for `aegis auth token`, prints it on request).
+    (session.login == LoginKind::ApiKey || now < session.expires_at)
+        .then(|| session.access_key.expose().to_string())
+}
+
+/// Why a command on the REST API cannot run on a session signed in with
+/// `login`: the REST API takes a person's device session only, so an API
+/// key reaches the commands that call tools over SEAL and no other.
+pub(crate) fn rest_refusal(login: LoginKind) -> Option<&'static str> {
+    match login {
+        LoginKind::Device => None,
+        LoginKind::ApiKey => Some(
+            "This command uses the REST API, which takes a device session; an API-key session runs the commands that call tools (secret, host-state, provider-state, and the edge commands that call tools). Run 'aegis auth login' to sign in with your browser.",
+        ),
+    }
+}
+
+/// A profile as `GET /v1/profiles` lists it.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ListedProfile {
+    pub id: uuid::Uuid,
+    pub name: String,
+}
+
+/// The profile `named` names among `profiles`, by its name or its id. A
+/// name that is none of them is refused with the names there are.
+pub(crate) fn resolve_profile(named: &str, profiles: &[ListedProfile]) -> Result<ChosenProfile> {
+    let by_id = uuid::Uuid::parse_str(named).ok();
+    profiles
+        .iter()
+        .find(|p| Some(p.id) == by_id || p.name == named)
+        .map(|p| ChosenProfile {
+            id: p.id,
+            name: Some(p.name.clone()),
+        })
+        .ok_or_else(|| {
+            let names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+            if names.is_empty() {
+                anyhow::anyhow!(
+                    "{named:?} is not one of your profiles: this workspace has none. Make one in Zaru, under Settings, Profiles."
+                )
+            } else {
+                anyhow::anyhow!(
+                    "{named:?} is not one of your profiles: {}.",
+                    names.join(", ")
+                )
+            }
+        })
+}
+
+/// The profile the active session's calls name, chosen with `aegis profile
+/// use`.
+pub fn selected_profile() -> Result<Option<ChosenProfile>> {
+    Ok(active_profile()?.and_then(|p| p.chosen_profile))
+}
+
+/// Store `profile` as the active session's choice; `None` clears it.
+pub fn set_profile(profile: Option<ChosenProfile>) -> Result<()> {
+    let mut store = load_store()?;
+    let name = store.active_profile.clone();
+    let session = store
+        .profiles
+        .get_mut(&name)
+        .ok_or_else(|| anyhow::anyhow!("Not authenticated. Run 'aegis auth login'."))?;
+    session.chosen_profile = profile;
+    save_store(&store)
+}
+
+/// The Zaru web origin of the active session's environment, where a
+/// refusal's page is: `https://ask.<env>`.
+pub fn web_origin() -> Option<String> {
+    active_profile()
+        .ok()
+        .flatten()
+        .map(|p| format!("https://ask.{}", p.env))
 }
 
 pub use device_flow::run_device_flow;
