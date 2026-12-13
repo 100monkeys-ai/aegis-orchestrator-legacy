@@ -126,6 +126,12 @@ impl BuiltinToolDefinition {
         self
     }
 
+    /// Mark a tool only an operator may use: never granted in one click.
+    const fn operator_only(mut self) -> Self {
+        self.operator_only = true;
+        self
+    }
+
     /// Mark an outbound tool for the approval gate (AEGIS ADR-126 D1).
     const fn requires_approval(mut self) -> Self {
         self.requires_approval = true;
@@ -304,8 +310,8 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.execute.wait", "Alias for aegis.workflow.wait. Blocks until pipeline execution completes.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.tools.list", "List all MCP tools available to your security context with pagination and optional source/category filtering.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.tools.search", "Search for MCP tools by keyword, name pattern, source, category, or tags. Returns tools matching your query within your security context.").read_only().skip_judge(),
-    BuiltinToolDefinition::new("aegis.system.info", "Returns system version, status, and capabilities.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.system.config", "Returns the current node configuration.").skip_judge(),
+    BuiltinToolDefinition::new("aegis.system.info", "Returns system version, status, and capabilities.").skip_judge().operator_only(),
+    BuiltinToolDefinition::new("aegis.system.config", "Returns the current node configuration.").skip_judge().operator_only(),
     BuiltinToolDefinition::new("aegis.runtime.list", "List all supported standard runtime environments (language/version pairs). Call this before creating an agent manifest to ensure the declared runtime is valid.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.execution.file", "Read a file from a completed execution's workspace volume. Use this to retrieve output files after an agent or task execution finishes. Given volume_id, it reads the file from that volume of yours, such as an image aegis.image.generate saved.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.attachment.read", "Read the contents of a file attached to a chat message. Returns the file content (UTF-8 text or base64-encoded bytes for binary), MIME type, size, and SHA-256 digest. Tenant-scoped and read-only.").read_only().skip_judge(),
