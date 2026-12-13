@@ -389,8 +389,42 @@ async fn harness_on_vault(
     gated_tool: &str,
     secret_store: Arc<crate::infrastructure::secrets_manager::TestSecretStore>,
 ) -> Harness {
+    harness_of_agent(
+        tool_pattern,
+        repo,
+        contract,
+        gated_tool,
+        secret_store,
+        agent(),
+    )
+    .await
+}
+
+/// The harness whose one agent's definition names `profile` as its own
+/// (AEGIS ADR-140 Updates, 2026-12-13, D-b revised item 4 (d)).
+pub(super) async fn harness_on_definition_profile(profile: uuid::Uuid) -> Harness {
+    let mut agent = agent();
+    agent.manifest.spec.profile = Some(profile);
+    harness_of_agent(
+        "aegis.*",
+        Arc::new(InMemoryToolApprovalRepository::new()),
+        declared_contract(),
+        GATED_TOOL,
+        Arc::new(crate::infrastructure::secrets_manager::TestSecretStore::new()),
+        agent,
+    )
+    .await
+}
+
+async fn harness_of_agent(
+    tool_pattern: &str,
+    repo: Arc<InMemoryToolApprovalRepository>,
+    contract: ApprovalContract,
+    gated_tool: &str,
+    secret_store: Arc<crate::infrastructure::secrets_manager::TestSecretStore>,
+    agent: Agent,
+) -> Harness {
     let tenant = TenantId::for_consumer_user(USER).unwrap();
-    let agent = agent();
     let agent_id = agent.id;
     let execution_with = |user: Option<&str>, input: Value| {
         let mut e = Execution::new_with_id(

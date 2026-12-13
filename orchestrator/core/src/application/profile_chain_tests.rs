@@ -241,8 +241,9 @@ async fn raw_bindings_without_a_profile_are_left_alone() {
 }
 
 /// A call naming its own connections beside its chain is refused, with the
-/// chain's primary profile named, when one binding is not every profile's;
-/// a subset passes.
+/// profile that does not hold the binding named (the coordinator's ruling
+/// on #599: the definition's, when it is the one), when one binding is not
+/// every profile's; a subset passes.
 #[tokio::test]
 async fn a_binding_outside_the_chain_is_refused_and_a_subset_passes() {
     let (profiles, wide, narrow) = wide_and_narrow();
@@ -258,7 +259,7 @@ async fn a_binding_outside_the_chain_is_refused_and_a_subset_passes() {
     assert_eq!(
         outside,
         Ok(Some(crate::domain::execution::contexts_outside_profile(
-            "Wide"
+            "Narrow"
         )))
     );
     for contexts in [

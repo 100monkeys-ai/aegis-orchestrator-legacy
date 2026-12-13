@@ -710,6 +710,30 @@ async fn a_binding_outside_the_profile_is_refused() {
     assert_eq!(plain["status"], "approval_pending", "{plain}");
 }
 
+/// The coordinator's ruling on #599: the definition's profile is part of
+/// the chain, so a start naming a connection its starter's profile holds
+/// but the agent's own profile does not is refused, the sentence naming
+/// the definition's profile, before anything starts or asks its person.
+#[tokio::test]
+async fn an_explicit_binding_outside_the_definitions_profile_is_refused() {
+    let (fundraising, monkeys) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let mut h = super::approval_gate_tests::harness_on_definition_profile(monkeys).await;
+    h.service = h.service.with_profiles(Arc::new(TwoProfiles {
+        fundraising,
+        monkeys,
+    }));
+    let mut args = h.args("b-1");
+    args["contexts"] = json!({ "imap": FUNDRAISING_BINDING });
+    let task = keyed_start(&h, fundraising, None, TASK_EXECUTE, args).await;
+    assert!(
+        matches!(&task, Err(SealSessionError::InvalidArguments(m))
+            if *m == crate::domain::execution::contexts_outside_profile("100monkeys")),
+        "a connection of the key's profile but not of the agent's own was not refused: {task:?}"
+    );
+    assert!(h.started().is_empty(), "a run started: {:?}", h.started());
+    assert!(h.rows().await.is_empty(), "its person was asked");
+}
+
 /// D6 reading R5 within the new rules: a start inside a run on
 /// `RUN_PROFILE` that names `BOUND_PROFILE` starts on it, bounded by the
 /// run's.
