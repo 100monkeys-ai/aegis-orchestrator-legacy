@@ -794,4 +794,97 @@ mod tests {
         );
         assert_eq!(extract_host("[2001:db8::1]:50051"), "2001:db8::1");
     }
+
+    const ID: &str = "5b0c1d2e-3f40-4152-8364-758697a8b9ca";
+
+    fn chosen() -> crate::auth::ChosenProfile {
+        crate::auth::ChosenProfile {
+            id: uuid::Uuid::parse_str(ID).unwrap(),
+            name: Some("Fundraising".to_string()),
+        }
+    }
+
+    fn line<'a>(lines: &'a [String], label: &str) -> &'a str {
+        lines
+            .iter()
+            .find(|l| l.starts_with(label))
+            .unwrap_or_else(|| panic!("no {label} line in {lines:?}"))
+    }
+
+    /// `aegis status` shows how the CLI signed in and the profile its
+    /// calls name, or that none is named.
+    #[test]
+    fn a_device_session_with_no_profile_shows_the_accounts_defaults() {
+        let lines = session_lines(&SessionStatus {
+            env: "myzaru.com".to_string(),
+            login: crate::auth::LoginKind::Device,
+            profile: None,
+            key_profile: KeyProfile::NotAKey,
+        });
+        assert!(
+            line(&lines, "Login:").contains("device session"),
+            "{lines:?}"
+        );
+        assert!(
+            line(&lines, "Profile:").contains("none (the account's defaults)"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("Key's profile:")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_chosen_profile_is_shown_by_name_and_id() {
+        let lines = session_lines(&SessionStatus {
+            env: "myzaru.com".to_string(),
+            login: crate::auth::LoginKind::Device,
+            profile: Some(chosen()),
+            key_profile: KeyProfile::NotAKey,
+        });
+        assert!(
+            line(&lines, "Profile:").contains(&format!("Fundraising ({ID})")),
+            "{lines:?}"
+        );
+    }
+
+    /// An API key's own profile governs every call: shown as core reports
+    /// it, or said to apply when it could not be read.
+    #[test]
+    fn an_api_key_session_shows_the_keys_own_profile() {
+        let reported = session_lines(&SessionStatus {
+            env: "myzaru.com".to_string(),
+            login: crate::auth::LoginKind::ApiKey,
+            profile: None,
+            key_profile: KeyProfile::Reported(Some(uuid::Uuid::parse_str(ID).unwrap())),
+        });
+        assert!(
+            line(&reported, "Login:").contains("API key"),
+            "{reported:?}"
+        );
+        assert!(
+            line(&reported, "Key's profile:").contains(ID),
+            "{reported:?}"
+        );
+
+        let none = session_lines(&SessionStatus {
+            env: "myzaru.com".to_string(),
+            login: crate::auth::LoginKind::ApiKey,
+            profile: None,
+            key_profile: KeyProfile::Reported(None),
+        });
+        assert!(line(&none, "Key's profile:").contains("none"), "{none:?}");
+
+        let unknown = session_lines(&SessionStatus {
+            env: "myzaru.com".to_string(),
+            login: crate::auth::LoginKind::ApiKey,
+            profile: None,
+            key_profile: KeyProfile::Unknown,
+        });
+        assert!(
+            line(&unknown, "Key's profile:").contains("the key's stored profile applies"),
+            "{unknown:?}"
+        );
+    }
 }

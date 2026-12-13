@@ -410,4 +410,83 @@ mod tests {
             (LOCAL_HOST.to_string(), LOCAL_PORT)
         );
     }
+
+    fn session(login: LoginKind, expires_at: chrono::DateTime<chrono::Utc>) -> AegisProfile {
+        AegisProfile {
+            name: "myzaru.com".to_string(),
+            env: "myzaru.com".to_string(),
+            realm: "zaru-consumer".to_string(),
+            workspace: None,
+            client_id: "aegis-cli".to_string(),
+            access_key: "aegis_Mk7-key-marker".into(),
+            refresh_key: "".into(),
+            expires_at,
+            roles: vec![],
+            scopes: vec![],
+            login,
+            chosen_profile: None,
+        }
+    }
+
+    /// An API key is presented as stored and never refreshed; a device
+    /// session's access token only while it is valid.
+    #[test]
+    fn an_api_key_is_presented_as_stored_and_never_refreshed() {
+        let past = chrono::Utc::now() - chrono::Duration::days(1);
+        assert_eq!(
+            stored_key(&session(LoginKind::ApiKey, past), chrono::Utc::now()).as_deref(),
+            Some("aegis_Mk7-key-marker")
+        );
+        assert_eq!(
+            stored_key(&session(LoginKind::Device, past), chrono::Utc::now()),
+            None
+        );
+    }
+
+    fn listed() -> Vec<ListedProfile> {
+        vec![
+            ListedProfile {
+                id: uuid::Uuid::parse_str("5b0c1d2e-3f40-4152-8364-758697a8b9ca").unwrap(),
+                name: "Fundraising".to_string(),
+            },
+            ListedProfile {
+                id: uuid::Uuid::parse_str("07993000-0000-4000-8000-000000000000").unwrap(),
+                name: "100monkeys".to_string(),
+            },
+        ]
+    }
+
+    /// `aegis profile use` names a profile by its name or its id, and keeps
+    /// both.
+    #[test]
+    fn a_profile_is_named_by_its_name_or_its_id() {
+        for named in ["Fundraising", "5b0c1d2e-3f40-4152-8364-758697a8b9ca"] {
+            let chosen = resolve_profile(named, &listed()).unwrap();
+            assert_eq!(
+                chosen.id.to_string(),
+                "5b0c1d2e-3f40-4152-8364-758697a8b9ca",
+                "{named}"
+            );
+            assert_eq!(chosen.name.as_deref(), Some("Fundraising"), "{named}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_no_profile_is_refused_with_the_names_there_are() {
+        let err = resolve_profile("Nope", &listed()).unwrap_err().to_string();
+        assert!(
+            err.contains("Fundraising") && err.contains("100monkeys"),
+            "{err}"
+        );
+        assert!(err.contains("Nope"), "{err}");
+    }
+
+    /// The REST API takes a device session only: an API-key session is told
+    /// so before a REST command is sent, rather than answered 401.
+    #[test]
+    fn an_api_key_session_is_told_rest_commands_take_a_device_session() {
+        let told = rest_refusal(LoginKind::ApiKey).expect("refused");
+        assert!(told.contains("aegis auth login"), "{told}");
+        assert!(rest_refusal(LoginKind::Device).is_none());
+    }
 }
