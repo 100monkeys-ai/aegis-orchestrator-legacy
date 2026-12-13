@@ -35,14 +35,150 @@ pub struct AegisPreset {
 }
 
 /// Every preset, in the order a picker shows them.
-pub const PRESETS: &[AegisPreset] = &[];
+pub const PRESETS: &[AegisPreset] = &[
+    AegisPreset {
+        key: "platform",
+        name: "Platform plumbing (read-only)",
+        tools: &[
+            "aegis.task.status",
+            "aegis.task.list",
+            "aegis.task.logs",
+            "aegis.task.wait",
+            "aegis.attachment.read",
+            "aegis.execution.file",
+            "aegis.git.diff",
+            "aegis.git.status",
+            "aegis.git.list",
+            "aegis.approval.status",
+            "aegis.schema.get",
+            "aegis.schema.validate",
+            "aegis.tools.list",
+            "aegis.tools.search",
+            "aegis.runtime.list",
+            "aegis.agent.list",
+            "aegis.agent.search",
+            "aegis.agent.export",
+            "aegis.agent.logs",
+            "aegis.agent.wait",
+            "aegis.workflow.list",
+            "aegis.workflow.search",
+            "aegis.workflow.export",
+            "aegis.workflow.logs",
+            "aegis.workflow.wait",
+            "aegis.workflow.validate",
+            "aegis.workflow.status",
+            "aegis.workflow.executions.get",
+            "aegis.workflow.executions.list",
+            "aegis.execute.status",
+            "aegis.execute.wait",
+            "aegis.goal.status",
+            "aegis.schedule.list",
+            "aegis.schedule.get",
+            "aegis.schedule.runs",
+        ],
+    },
+    AegisPreset {
+        key: "authoring",
+        name: "Agent and workflow authoring",
+        tools: &[
+            "aegis.agent.create",
+            "aegis.agent.update",
+            "aegis.agent.generate",
+            "aegis.workflow.create",
+            "aegis.workflow.update",
+            "aegis.workflow.generate",
+        ],
+    },
+    AegisPreset {
+        key: "run",
+        name: "Run and schedule",
+        tools: &[
+            "aegis.task.execute",
+            "aegis.task.cancel",
+            "aegis.execute.intent",
+            "aegis.workflow.run",
+            "aegis.workflow.cancel",
+            "aegis.workflow.signal",
+            "aegis.goal.create",
+            "aegis.goal.cancel",
+            "aegis.goal.evaluate",
+            "aegis.schedule.create",
+            "aegis.schedule.update",
+            "aegis.schedule.pause",
+            "aegis.schedule.resume",
+            "aegis.image.generate",
+            "aegis.document.render",
+        ],
+    },
+    AegisPreset {
+        key: "infrastructure",
+        name: "Infrastructure",
+        tools: &[
+            "aegis.edge.daemon.release",
+            "aegis.edge.spoke.list",
+            "aegis.edge.spoke.get",
+            "aegis.edge.spoke.register",
+            "aegis.edge.spoke.bootstrap",
+            "aegis.edge.fleet.invoke",
+            "aegis.edge.fleet.cancel",
+            "aegis.edge.fleet.list",
+            "aegis.edge.ring.list",
+            "aegis.edge.ring.get",
+            "aegis.edge.ring.declare",
+            "aegis.edge.host.update",
+            "aegis.edge.host.revoke",
+            "aegis.edge.group.create",
+            "aegis.edge.group.update",
+            "aegis.edge.enrollment.issue",
+            "aegis.host_state.list",
+            "aegis.host_state.get",
+            "aegis.host_state.validate",
+            "aegis.host_state.plan",
+            "aegis.host_state.create",
+            "aegis.host_state.update",
+            "aegis.host_state.apply",
+            "aegis.host_state.archive",
+            "aegis.provider_state.list",
+            "aegis.provider_state.get",
+            "aegis.provider_state.validate",
+            "aegis.provider_state.plan",
+            "aegis.provider_state.create",
+            "aegis.provider_state.update",
+            "aegis.provider_state.apply",
+            "aegis.provider_state.archive",
+            "aegis.provider_state.provider.list",
+            "aegis.provider_state.provider.get",
+            "aegis.provider_state.provider.put",
+        ],
+    },
+    AegisPreset {
+        key: "secrets",
+        name: "Secrets",
+        tools: &["aegis.secret.list", "aegis.secret.write"],
+    },
+];
+
+/// The key of the read-only preset the live `@aegis:plumbing` admits.
+pub const PLATFORM_PRESET: &str = "platform";
+
+/// The members of the `platform` preset now.
+pub fn platform_members() -> &'static [&'static str] {
+    PRESETS
+        .iter()
+        .find(|preset| preset.key == PLATFORM_PRESET)
+        .map(|preset| preset.tools)
+        .unwrap_or(&[])
+}
 
 /// The presets a person with no `aegis` entry at all is offered together.
-pub const FIRST_TIME_PRESETS: &[&str] = &[];
+pub const FIRST_TIME_PRESETS: &[&str] = &["platform", "run"];
 
 /// The preset holding `tool`, if any.
-pub fn preset_of(_tool: &str) -> Option<&'static str> {
-    None
+pub fn preset_of(tool: &str) -> Option<&'static str> {
+    PRESETS
+        .iter()
+        .find(|preset| preset.tools.contains(&tool))
+        .map(|preset| preset.key)
 }
 
 /// Whether `tool` is of the `aegis` family.
@@ -82,15 +218,24 @@ impl AegisAccess {
     /// The access a refusal of `tool` by the profile `id` (named `name`)
     /// offers; `first_time` when its list has no `aegis` entry.
     pub fn new(tool: &str, id: Uuid, name: Option<String>, first_time: bool) -> Self {
-        let _ = first_time;
+        let preset = preset_of(tool);
+        let mut suggested: Vec<String> = Vec::new();
+        if first_time {
+            suggested.extend(FIRST_TIME_PRESETS.iter().map(|key| key.to_string()));
+        }
+        if let Some(key) = preset {
+            if !suggested.iter().any(|have| have == key) {
+                suggested.push(key.to_string());
+            }
+        }
         Self {
             kind: AEGIS_ACCESS_KIND.to_string(),
             tool: tool.to_string(),
             profile: AegisAccessProfile { id, name },
-            preset: None,
-            one_click: false,
-            first_time: false,
-            suggested_presets: Vec::new(),
+            preset: preset.map(str::to_string),
+            one_click: preset.is_some(),
+            first_time,
+            suggested_presets: suggested,
         }
     }
 }

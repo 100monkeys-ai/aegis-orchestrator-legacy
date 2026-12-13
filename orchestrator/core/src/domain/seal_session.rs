@@ -302,6 +302,11 @@ pub struct SealRefusal {
 pub struct RefusalNeeds {
     pub family: String,
     pub page: String,
+    /// Beside a profile's refusal of an `aegis.` tool (P1): the tool, the
+    /// profile, its preset and whether one click grants it, written flat
+    /// into `needs` (`kind: "aegis_access"`).
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub aegis_access: Option<crate::domain::aegis_presets::AegisAccess>,
 }
 
 /// The Zaru Web page where every connection family is connected (Zaru
@@ -319,6 +324,7 @@ impl RefusalNeeds {
         Self {
             family: family.to_string(),
             page: CONNECTIONS_PAGE.to_string(),
+            aegis_access: None,
         }
     }
 
@@ -331,6 +337,15 @@ impl RefusalNeeds {
                 Some(id) => format!("{PROFILES_PAGE}/{id}"),
                 None => PROFILES_PAGE.to_string(),
             },
+            aegis_access: None,
+        }
+    }
+
+    /// These needs with `access` beside them (P1).
+    pub fn with_aegis_access(self, access: crate::domain::aegis_presets::AegisAccess) -> Self {
+        Self {
+            aegis_access: Some(access),
+            ..self
         }
     }
 }

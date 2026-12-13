@@ -247,11 +247,23 @@ async fn harness() -> Harness {
     Harness { service, held, b }
 }
 
-fn draft(value: Value) -> ProfileDraft {
+/// A draft; one that names no `tools` confirms its empty list (P1), as the
+/// tests written before P1 made profiles without tools.
+fn draft(mut value: Value) -> ProfileDraft {
+    if value.get("tools").is_none() {
+        value["confirm_none"] = Value::Bool(true);
+    }
     serde_json::from_value(value).expect("the draft parses")
 }
 
-fn patch(value: Value) -> ProfilePatch {
+/// A patch; one of a profile whose list may be empty confirms it (P1).
+fn patch(mut value: Value) -> ProfilePatch {
+    if value
+        .get("tools")
+        .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
+    {
+        value["confirm_none"] = Value::Bool(true);
+    }
     serde_json::from_value(value).expect("the patch parses")
 }
 
@@ -699,7 +711,7 @@ async fn a_run_on_a_profile_is_given_its_active_bindings_per_server() {
         ("calendar.create", false),
         ("github.create_issue", false),
         ("web.search", true),
-        ("aegis.task.execute", true),
+        ("aegis.task.execute", false),
     ] {
         if admission.admits(tool) != admitted {
             complaints.push(format!("{tool} admitted: {}", admission.admits(tool)));
@@ -761,7 +773,12 @@ async fn deleting_a_profile_revokes_its_standing_choices() {
         .create(
             &owner,
             &tenant,
-            draft(json!({ "name": "Fundraising", "bindings": [id_of(&h.b.gmail)], "tools": [] })),
+            draft(json!({
+                "name": "Fundraising",
+                "bindings": [id_of(&h.b.gmail)],
+                "tools": [],
+                "confirm_none": true,
+            })),
         )
         .await
         .unwrap();

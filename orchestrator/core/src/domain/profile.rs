@@ -14,9 +14,12 @@
 //! thing and never reach a run.
 //!
 //! D5: a run, a conversation or a schedule that carries raw bindings (the
-//! `contexts` map) is read as an implicit profile of those bindings with an
-//! empty allow-list: every tool the security context admits. Nothing here is
-//! built for it; [`ToolAllowList::admits`] states it for the empty list.
+//! `contexts` map) carries no profile, and no profile check runs for it.
+//!
+//! There is no All (P1, least permissions): a profile's empty allow-list
+//! admits nothing it governs, and the server refuses to save one unless the
+//! person confirms it (`confirm_none`). Every profile governs the `aegis`
+//! family, whose tools are admitted by exact name only.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -67,6 +70,10 @@ pub const EMPTY_TOOLS_REFUSAL: &str =
 pub const EVERY_TOOL_REFUSAL: &str =
     "A profile cannot allow every tool. Choose its tools one by one, or \
      a connection's tools as <family>.*";
+
+/// What an empty allow-list admits, as the profile routes say it (P1): a
+/// client tells this server from one where the empty list meant every tool.
+pub const EMPTY_MEANS: &str = "none";
 
 /// The one live preset a profile may hold: every aegis tool of the
 /// `platform` preset, now and later.
@@ -151,6 +158,9 @@ pub enum ToolPattern {
     Exact(String),
     /// Every tool whose name is `<family>.<something>`.
     Family(String),
+    /// `@aegis:plumbing`: every member of the `platform` preset, now and
+    /// later (P1); the only live preset.
+    LivePlumbing,
 }
 
 impl ToolPattern {
@@ -165,6 +175,13 @@ impl ToolPattern {
                             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
                 })
         };
+        if raw.starts_with('@') {
+            return if raw == LIVE_PLUMBING {
+                Ok(Self::LivePlumbing)
+            } else {
+                Err(live_preset_refusal(raw))
+            };
+        }
         match raw.strip_suffix(".*") {
             Some(family) if well_formed(family) => Ok(Self::Family(family.to_string())),
             Some(_) => Err(pattern_refusal(raw)),
@@ -178,6 +195,7 @@ impl ToolPattern {
         match self {
             Self::Exact(name) => name.clone(),
             Self::Family(family) => format!("{family}.*"),
+            Self::LivePlumbing => LIVE_PLUMBING.to_string(),
         }
     }
 
@@ -186,18 +204,25 @@ impl ToolPattern {
         match self {
             Self::Exact(name) => name.split('.').next().unwrap_or(name),
             Self::Family(family) => family.split('.').next().unwrap_or(family),
+            Self::LivePlumbing => crate::domain::aegis_presets::AEGIS_FAMILY,
         }
     }
 
     /// Whether the pattern admits `tool_name`, `platform` being the
     /// `platform` preset's members.
-    pub fn matches_in(&self, tool_name: &str, _platform: &[&str]) -> bool {
-        self.matches(tool_name)
+    pub fn matches_in(&self, tool_name: &str, platform: &[&str]) -> bool {
+        match self {
+            Self::LivePlumbing => platform.contains(&tool_name),
+            _ => self.matches(tool_name),
+        }
     }
 
     /// Whether the pattern admits `tool_name`.
     pub fn matches(&self, tool_name: &str) -> bool {
         match self {
+            Self::LivePlumbing => {
+                crate::domain::aegis_presets::platform_members().contains(&tool_name)
+            }
             Self::Exact(name) => name == tool_name,
             Self::Family(family) => tool_name
                 .strip_prefix(family.as_str())
@@ -207,18 +232,32 @@ impl ToolPattern {
     }
 }
 
-/// A profile's allow-list (D2): the empty list admits every tool the
-/// security context admits for the profile's connections; a non-empty list
-/// admits only what one of its patterns matches. It never admits what the
+/// A profile's allow-list (D2, P1): it admits only what one of its
+/// patterns matches; the empty list admits nothing. It never admits what the
 /// security context does not; that check is the dispatch's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolAllowList(pub Vec<ToolPattern>);
 
 impl ToolAllowList {
     /// Whether the list lets `tool_name` through to the security context's
-    /// own check.
+    /// own check: a pattern of it matches it. The empty list admits nothing;
+    /// an `aegis.` tool is admitted only by its exact name.
     pub fn admits(&self, tool_name: &str) -> bool {
-        self.0.is_empty() || self.0.iter().any(|p| p.matches(tool_name))
+        if crate::domain::aegis_presets::is_aegis_tool(tool_name) {
+            return self.0.iter().any(|p| match p {
+                ToolPattern::Exact(name) => name == tool_name,
+                ToolPattern::LivePlumbing => p.matches(tool_name),
+                ToolPattern::Family(_) => false,
+            });
+        }
+        self.0.iter().any(|p| p.matches(tool_name))
+    }
+
+    /// Whether the list holds any `aegis` entry.
+    pub fn has_aegis_entry(&self) -> bool {
+        self.0
+            .iter()
+            .any(|p| p.family() == crate::domain::aegis_presets::AEGIS_FAMILY)
     }
 
     /// The patterns as written, in order.

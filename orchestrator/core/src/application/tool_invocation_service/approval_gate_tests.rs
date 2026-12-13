@@ -1694,20 +1694,17 @@ mod profiles {
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
     }
 
-    /// D2, D7: the empty list admits what the security context admits; a
-    /// narrowing made while the run goes refuses its next call; a deleted
-    /// profile refuses the tools it governed; a tool the profile does not
-    /// govern (`web.search`) is never refused by it.
+    /// D2, D7: `mail.*` admits what the security context admits of the
+    /// family; a narrowing made while the run goes refuses its next call; a
+    /// deleted profile refuses the tools it governed; a tool the profile
+    /// does not govern (`web.search`) is never refused by it.
     #[tokio::test]
     async fn the_profile_is_read_at_each_call_and_governs_only_its_families() {
-        let h = profile_harness(&[]).await;
+        let h = profile_harness(&["mail.*"]).await;
         let mut complaints = Vec::new();
         let first = h.call(h.on_profile, "mail.send", send()).await;
         if outcome(&first) != "\"approval_pending\"" {
-            complaints.push(format!(
-                "the empty list: mail.send answered {}",
-                outcome(&first)
-            ));
+            complaints.push(format!("mail.*: mail.send answered {}", outcome(&first)));
         }
         h.narrow_to(&["mail.reply"]);
         let next = h.call(h.on_profile, "mail.send", send()).await;
@@ -1759,7 +1756,7 @@ mod profiles {
     /// profiles (no profile) keeps matching raw-binding calls.
     #[tokio::test]
     async fn a_standing_choice_matches_only_the_profile_or_the_raw_bindings_it_was_made_on() {
-        let h = profile_harness(&[]).await;
+        let h = profile_harness(&["mail.*"]).await;
         let mut complaints = Vec::new();
         let id = pending_id(h.call(h.on_profile, "mail.send", send()).await);
         h.approvals
@@ -1824,7 +1821,7 @@ mod profiles {
     /// names its own contexts starts on those.
     #[tokio::test]
     async fn a_start_inside_a_run_on_a_profile_starts_on_the_same_profile() {
-        let h = profile_harness(&[]).await;
+        let h = profile_harness(&["aegis.task.execute"]).await;
         let start = |extra: Value| {
             let mut args = json!({ "agent_id": h.target_agent, "input": { "note": "x" } });
             if let (Value::Object(args), Value::Object(extra)) = (&mut args, extra) {
