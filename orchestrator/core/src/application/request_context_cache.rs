@@ -13,16 +13,20 @@
 //!
 //! So the request path remembers each answer for [`REQUEST_CONTEXT_TTL`]
 //! (ADR-081, Update of 2026-12-13).
-//! An answer this node learns has changed is forgotten at once
-//! ([`forget_on_team_events`]): a revoked membership, a team suspended or
-//! resumed, an accepted invitation. A change made on another node, or a
-//! subscription change, reaches this node's requests within the TTL.
+//! An answer the cluster learns has changed is forgotten at once on every
+//! node ([`forget_on_team_events`]): a revoked membership, a team suspended
+//! or resumed, an accepted invitation, a team provisioned. Those events are
+//! relayed to every node (ADR-152 D3); when the relay may have missed some
+//! (a gap, a dropped stream, a peer it cannot reach) everything is
+//! forgotten. A lookup that began before a forget does not store its answer
+//! (each cache's generation). A subscription change reaches this node's
+//! requests within the TTL.
 //!
 //! Only answers that let a request through are remembered. A refusal (not a
 //! member, a lookup that failed) is read again on the next request, so a
 //! person who has just joined a team is let in at once.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -48,6 +52,9 @@ pub struct CachedPersonTiers {
     inner: Arc<dyn PersonTiers>,
     ttl: Duration,
     tiers: DashMap<String, (ZaruTier, Instant)>,
+    /// One more on each forget; a read that began at an older one stores
+    /// nothing.
+    generation: Mutex<u64>,
 }
 
 impl CachedPersonTiers {
@@ -56,16 +63,21 @@ impl CachedPersonTiers {
             inner,
             ttl,
             tiers: DashMap::new(),
+            generation: Mutex::new(0),
         }
     }
 
     /// Forget `user_id`'s tier: the next request reads it again.
     pub fn forget(&self, user_id: &str) {
+        let mut generation = lock(&self.generation);
+        *generation += 1;
         self.tiers.remove(user_id);
     }
 
     /// Forget every tier (a team's status changed: each member's may have).
     pub fn forget_all(&self) {
+        let mut generation = lock(&self.generation);
+        *generation += 1;
         self.tiers.clear();
     }
 }
@@ -78,9 +90,13 @@ impl PersonTiers for CachedPersonTiers {
                 return Ok(entry.0.clone());
             }
         }
+        let read_at = *lock(&self.generation);
         let tier = self.inner.tier_of(user_id).await?;
-        self.tiers
-            .insert(user_id.to_string(), (tier.clone(), Instant::now()));
+        let generation = lock(&self.generation);
+        if *generation == read_at {
+            self.tiers
+                .insert(user_id.to_string(), (tier.clone(), Instant::now()));
+        }
         Ok(tier)
     }
 }
@@ -103,6 +119,9 @@ pub struct TeamAccessCache {
     ttl: Duration,
     members: DashMap<(String, String), (TeamAccess, Instant)>,
     colonies: DashMap<TenantId, (ColonyStatus, Instant)>,
+    /// One more on each forget; a lookup read at an older one stores
+    /// nothing.
+    generation: Mutex<u64>,
 }
 
 impl Default for TeamAccessCache {
@@ -117,6 +136,7 @@ impl TeamAccessCache {
             ttl,
             members: DashMap::new(),
             colonies: DashMap::new(),
+            generation: Mutex::new(0),
         }
     }
 
@@ -130,14 +150,19 @@ impl TeamAccessCache {
     /// The cache's generation, read before the lookup whose answer is
     /// to be remembered.
     pub fn generation(&self) -> u64 {
-        0
+        *lock(&self.generation)
     }
 
-    pub fn remember_member(&self, sub: &str, slug: &str, access: TeamAccess, _read_at: u64) {
-        self.members.insert(
-            (sub.to_string(), slug.to_string()),
-            (access, Instant::now()),
-        );
+    /// Remember a membership read at generation `read_at`, unless something
+    /// was forgotten since.
+    pub fn remember_member(&self, sub: &str, slug: &str, access: TeamAccess, read_at: u64) {
+        let generation = lock(&self.generation);
+        if *generation == read_at {
+            self.members.insert(
+                (sub.to_string(), slug.to_string()),
+                (access, Instant::now()),
+            );
+        }
     }
 
     /// A team tenant's status as the suspension gate last read it, when
@@ -147,13 +172,20 @@ impl TeamAccessCache {
         fresh(entry.1, self.ttl).then_some(entry.0)
     }
 
-    pub fn remember_colony(&self, tenant_id: &TenantId, status: ColonyStatus, _read_at: u64) {
-        self.colonies
-            .insert(tenant_id.clone(), (status, Instant::now()));
+    /// Remember a team tenant's status read at generation `read_at`, unless
+    /// something was forgotten since.
+    pub fn remember_colony(&self, tenant_id: &TenantId, status: ColonyStatus, read_at: u64) {
+        let generation = lock(&self.generation);
+        if *generation == read_at {
+            self.colonies
+                .insert(tenant_id.clone(), (status, Instant::now()));
+        }
     }
 
     /// Forget that `sub` is a member of `team_id`.
     pub fn forget_member(&self, sub: &str, team_id: &TeamId) {
+        let mut generation = lock(&self.generation);
+        *generation += 1;
         self.members
             .retain(|(member, _), (access, _)| !(member == sub && access.team_id == *team_id));
     }
@@ -161,6 +193,8 @@ impl TeamAccessCache {
     /// Forget everything remembered about `team_id`: its members and its
     /// status.
     pub fn forget_team(&self, team_id: &TeamId) {
+        let mut generation = lock(&self.generation);
+        *generation += 1;
         self.members
             .retain(|_, (access, _)| access.team_id != *team_id);
         self.colonies
@@ -168,40 +202,62 @@ impl TeamAccessCache {
     }
 
     pub fn forget_all(&self) {
+        let mut generation = lock(&self.generation);
+        *generation += 1;
         self.members.clear();
         self.colonies.clear();
     }
 }
 
-/// Forget what a team event changes, until the bus closes. A receiver that
-/// lagged (events were dropped) forgets everything.
+/// Forget what a team event changes, on whichever node it happened (ADR-152
+/// D3: a cluster-wide subscriber), until the bus closes. When events may
+/// have been missed (this receiver lagged, or the relay saw a gap, a dropped
+/// stream or a peer it cannot reach) everything is forgotten.
 pub fn forget_on_team_events(
     bus: &EventBus,
     tiers: Option<Arc<CachedPersonTiers>>,
     access: Arc<TeamAccessCache>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
-    let events = bus.subscribe();
-    forget_on(events, tiers, access)
+    let events = bus.subscribe_cluster_wide();
+    let resync = bus.subscribe_resync_marked();
+    forget_on(events, resync, tiers, access)
 }
 
 async fn forget_on(
     mut events: EventReceiver,
+    mut resync: tokio::sync::watch::Receiver<u64>,
     tiers: Option<Arc<CachedPersonTiers>>,
     access: Arc<TeamAccessCache>,
 ) {
     loop {
-        match events.recv().await {
-            Ok(DomainEvent::Team(event)) => forget(&event, tiers.as_deref(), &access),
-            Ok(_) => {}
-            Err(EventBusError::Lagged(_)) => {
-                access.forget_all();
-                if let Some(tiers) = tiers.as_deref() {
-                    tiers.forget_all();
+        tokio::select! {
+            event = events.recv() => match event {
+                Ok(DomainEvent::Team(event)) => forget(&event, tiers.as_deref(), &access),
+                Ok(_) => {}
+                Err(EventBusError::Lagged(_)) => forget_everything(tiers.as_deref(), &access),
+                Err(_) => return,
+            },
+            changed = resync.changed() => {
+                if changed.is_err() {
+                    return;
                 }
+                forget_everything(tiers.as_deref(), &access);
             }
-            Err(_) => return,
         }
     }
+}
+
+fn forget_everything(tiers: Option<&CachedPersonTiers>, access: &TeamAccessCache) {
+    access.forget_all();
+    if let Some(tiers) = tiers {
+        tiers.forget_all();
+    }
+}
+
+fn lock(generation: &Mutex<u64>) -> std::sync::MutexGuard<'_, u64> {
+    generation
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn forget(event: &TeamEvent, tiers: Option<&CachedPersonTiers>, access: &TeamAccessCache) {
@@ -325,7 +381,11 @@ mod tests {
         let team = TeamId::new();
         let tenant = access(team).tenant_id;
         cache.remember_member("u1", "t-a", access(team), cache.generation());
-        cache.remember_colony(&tenant, Some((team, TeamStatus::Active)), cache.generation());
+        cache.remember_colony(
+            &tenant,
+            Some((team, TeamStatus::Active)),
+            cache.generation(),
+        );
         cache.forget_team(&team);
         assert_eq!(cache.member("u1", "t-a"), None);
         assert_eq!(cache.colony(&tenant), None);

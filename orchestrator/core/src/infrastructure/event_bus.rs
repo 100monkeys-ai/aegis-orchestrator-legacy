@@ -1129,7 +1129,10 @@ pub struct EventOrigin {
 
 /// The categories the cluster event relay carries to every peer (ADR-152
 /// D3): the ones a subscriber on another node acts on, such as SSE for
-/// executions, workflows and canvas sessions, and volume deregistration.
+/// executions, workflows and canvas sessions, volume deregistration, and the
+/// four team events on which every node's request-context cache forgets a
+/// person's team access or tier (no other team event: `TenantContextSwitched`
+/// is published on every team-context request).
 pub fn relayed_category(event: &DomainEvent) -> bool {
     matches!(
         event,
@@ -1137,6 +1140,12 @@ pub fn relayed_category(event: &DomainEvent) -> bool {
             | DomainEvent::Workflow(_)
             | DomainEvent::Canvas(_)
             | DomainEvent::Volume(_)
+            | DomainEvent::Team(
+                TeamEvent::TeamProvisioned { .. }
+                    | TeamEvent::InvitationAccepted { .. }
+                    | TeamEvent::MembershipRevoked { .. }
+                    | TeamEvent::StatusChanged { .. }
+            )
     )
 }
 
