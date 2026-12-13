@@ -34,19 +34,41 @@ pub struct LeaseHolder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LeaseEpoch(pub i64);
 
+/// A moment on the store's own clock, in microseconds since the Unix epoch.
+/// A host compares these only with each other, never with its own clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StoreInstant(pub i64);
+
+/// A lease granted or renewed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseGrant {
+    /// The epoch the lease is now held at.
+    pub epoch: LeaseEpoch,
+    /// Another host has asked for a drain that has not run out yet: while
+    /// this holds, the holder drains its queue and writes through
+    /// (storage step 4, migration 090).
+    pub wanted: bool,
+}
+
 /// The volume leases, judged by the store's own clock.
 #[async_trait]
 pub trait VolumeLeaseRepository: Send + Sync {
     /// Acquire or renew `volume`'s lease for `ttl`. It is granted when the
     /// volume is unheld, when its lease has run out, or when `holder` (or an
     /// older incarnation of its node) holds it. Answers the epoch it is now
-    /// held at, or `None` when another holder's lease still runs.
+    /// held at, and whether a drain is asked for, or `None` when another
+    /// holder's lease still runs.
+    ///
+    /// `drained` says the holder's queue for `volume` is empty and stays
+    /// empty while the drain is asked for: the store then stamps the moment,
+    /// which the hosts that asked are waiting on.
     async fn acquire(
         &self,
         volume: VolumeId,
         holder: LeaseHolder,
         ttl: Duration,
-    ) -> anyhow::Result<Option<LeaseEpoch>>;
+        drained: bool,
+    ) -> anyhow::Result<Option<LeaseGrant>>;
 
     /// Give the lease up, only under the epoch it was held at. Answers
     /// whether it was given up.
@@ -65,4 +87,13 @@ pub trait VolumeLeaseRepository: Send + Sync {
         holder: LeaseHolder,
         epoch: LeaseEpoch,
     ) -> anyhow::Result<bool>;
+
+    /// Ask `volume`'s holder, whoever it is, to drain and write through for
+    /// the next `ttl`. Answers the store's time of asking, which
+    /// [`Self::drained_since`] is asked against.
+    async fn want(&self, volume: VolumeId, ttl: Duration) -> anyhow::Result<StoreInstant>;
+
+    /// Whether every write `volume`'s holder made before `asked` is in
+    /// storage: it has drained since then, or no live holder remains.
+    async fn drained_since(&self, volume: VolumeId, asked: StoreInstant) -> anyhow::Result<bool>;
 }
