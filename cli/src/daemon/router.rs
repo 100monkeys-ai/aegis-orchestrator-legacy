@@ -731,6 +731,30 @@ mod tests {
         );
     }
 
+    /// Every request the daemon serves is counted and timed
+    /// (`aegis_http_requests_total`, `aegis_http_request_duration_seconds`,
+    /// AEGIS ADR-058): the metrics layer is the last one `create_router`
+    /// applies, so it sits outside the authentication stack and sees the
+    /// requests that stack refuses as well as the ones no route matched.
+    #[test]
+    fn every_daemon_request_is_counted_and_timed() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        let start = src.find("pub(crate) fn create_router(").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        let body = &src[start..end];
+        let auth = body
+            .rfind("apply_request_auth_layers(")
+            .expect("create_router applies the authentication stack");
+        let metrics = body.rfind("metrics_middleware").expect(
+            "create_router mounts no HTTP metrics layer, so aegis_http_requests_total is never recorded",
+        );
+        assert!(
+            metrics > auth,
+            "the HTTP metrics layer sits inside the authentication stack, so a refused request is not counted"
+        );
+    }
+
     /// A person signed in with a token whose `zaru_tier` claim says Free,
     /// who is a Business team's member: every REST handler sees Business
     /// (AEGIS ADR-081, Update of 2026-12-12).

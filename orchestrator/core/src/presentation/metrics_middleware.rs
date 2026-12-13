@@ -130,3 +130,144 @@ where
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::metrics_middleware;
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::routing::get;
+    use axum::{middleware, Router};
+    use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+    use std::collections::BTreeMap;
+    use tower::ServiceExt;
+
+    /// Send `requests` through a router carrying the HTTP metrics layer and
+    /// return the Prometheus scrape it leaves behind. The recorder is local to
+    /// this thread, so concurrent tests cannot write into it.
+    async fn scrape_after(requests: &[(&str, &str)]) -> String {
+        let recorder = PrometheusBuilder::new()
+            .set_buckets_for_metric(
+                Matcher::Suffix("_duration_seconds".to_string()),
+                &[0.005, 0.1, 1.0],
+            )
+            .unwrap()
+            .build_recorder();
+        let handle = recorder.handle();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let app = Router::new()
+            .route("/v1/executions/{execution_id}", get(|| async { "ok" }))
+            .layer(middleware::from_fn(metrics_middleware));
+        for (method, uri) in requests {
+            let request = Request::builder()
+                .method(*method)
+                .uri(*uri)
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(request).await.unwrap();
+        }
+        handle.render()
+    }
+
+    /// The value of the sample `name` whose label set is exactly `labels`.
+    fn sample(scrape: &str, name: &str, labels: &[(&str, &str)]) -> Option<f64> {
+        let want: BTreeMap<String, String> = labels
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        scrape.lines().find_map(|line| {
+            let rest = line.strip_prefix(name)?.strip_prefix('{')?;
+            let (set, value) = rest.split_once("} ")?;
+            let got: BTreeMap<String, String> = set
+                .split(',')
+                .filter_map(|pair| pair.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.trim_matches('"').to_string()))
+                .collect();
+            (got == want).then(|| value.trim().parse().ok())?
+        })
+    }
+
+    #[tokio::test]
+    async fn a_matched_request_is_counted_and_timed_under_its_route_template() {
+        let scrape = scrape_after(&[("GET", "/v1/executions/0b1e-secret-ish")]).await;
+        let labels = [
+            ("method", "GET"),
+            ("path_template", "/v1/executions/{execution_id}"),
+            ("status_code", "200"),
+        ];
+        assert_eq!(
+            sample(&scrape, "aegis_http_requests_total", &labels),
+            Some(1.0),
+            "no request counter under the route template:\n{scrape}"
+        );
+        assert_eq!(
+            sample(
+                &scrape,
+                "aegis_http_request_duration_seconds_count",
+                &labels
+            ),
+            Some(1.0),
+            "no duration histogram under method, route template and status:\n{scrape}"
+        );
+        assert!(
+            !scrape.contains("0b1e-secret-ish"),
+            "the raw request path reached a label:\n{scrape}"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_unmatched_request_shares_one_unmatched_series() {
+        let scrape = scrape_after(&[
+            ("GET", "/nope/1"),
+            ("GET", "/nope/2"),
+            ("GET", "/wp-login.php"),
+        ])
+        .await;
+        let labels = [
+            ("method", "GET"),
+            ("path_template", "unmatched"),
+            ("status_code", "404"),
+        ];
+        assert_eq!(
+            sample(&scrape, "aegis_http_requests_total", &labels),
+            Some(3.0),
+            "unmatched requests are not counted under one `unmatched` series:\n{scrape}"
+        );
+        assert_eq!(
+            sample(
+                &scrape,
+                "aegis_http_request_duration_seconds_count",
+                &labels
+            ),
+            Some(3.0),
+            "unmatched requests are not timed under one `unmatched` series:\n{scrape}"
+        );
+        assert!(
+            !scrape.contains("nope") && !scrape.contains("wp-login"),
+            "an unmatched path reached a label:\n{scrape}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_extension_method_is_labelled_other() {
+        let scrape =
+            scrape_after(&[("PURGE", "/v1/executions/1"), ("BREW", "/v1/executions/2")]).await;
+        assert!(
+            !scrape.contains("PURGE") && !scrape.contains("BREW"),
+            "a client-chosen method reached a label:\n{scrape}"
+        );
+        assert_eq!(
+            sample(
+                &scrape,
+                "aegis_http_requests_total",
+                &[
+                    ("method", "OTHER"),
+                    ("path_template", "/v1/executions/{execution_id}"),
+                    ("status_code", "405"),
+                ]
+            ),
+            Some(2.0),
+            "extension methods are not folded into `OTHER`:\n{scrape}"
+        );
+    }
+}
