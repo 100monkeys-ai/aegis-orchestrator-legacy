@@ -581,12 +581,20 @@ pub(crate) fn create_router(
     // Extension) — inserts the resolved TenantId into request extensions and
     // enforces consumer team-switch authorization via MembershipRepository.
     let tenant_state = app_state.tenant_middleware_state();
-    apply_request_auth_layers(
+    let router = apply_request_auth_layers(
         router,
         tenant_state,
         iam_service,
         app_state.person_tiers.clone(),
-    )
+    );
+
+    // AEGIS ADR-058: count and time every request under its route template.
+    // Applied last, so it is outermost on every route and on the fallback:
+    // requests the authentication stack refuses, and requests no route
+    // matched, are counted too.
+    router.layer(middleware::from_fn(
+        aegis_orchestrator_core::presentation::metrics_middleware::metrics_middleware,
+    ))
 }
 
 /// Wrap `router` in the request authentication stack every daemon route
