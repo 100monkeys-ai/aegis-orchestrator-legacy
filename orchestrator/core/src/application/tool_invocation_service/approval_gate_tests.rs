@@ -497,7 +497,7 @@ pub(super) async fn harness() -> Harness {
 }
 
 impl Harness {
-    fn args(&self, account: &str) -> Value {
+    pub(super) fn args(&self, account: &str) -> Value {
         json!({ "agent_id": self.target_agent, "account": account, "input": { "note": "the stored arguments" } })
     }
 
@@ -531,7 +531,7 @@ impl Harness {
             .unwrap()
     }
 
-    fn started(&self) -> Vec<Started> {
+    pub(super) fn started(&self) -> Vec<Started> {
         self.started.lock().unwrap().clone()
     }
 

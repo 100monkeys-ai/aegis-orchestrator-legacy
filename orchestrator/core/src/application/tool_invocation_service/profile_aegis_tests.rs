@@ -391,9 +391,12 @@ async fn a_runs_only_tool_is_admitted_in_a_run_only_on_a_profile_listing_it() {
 // item 1 (a)).
 // ---------------------------------------------------------------------------
 
-/// `USER`'s two profiles: "Fundraising", whose list names only
-/// `aegis.host_state.plan`, and "100monkeys", whose list names plan and
-/// apply.
+const WORKFLOW_RUN: &str = "aegis.workflow.run";
+const TASK_EXECUTE: &str = "aegis.task.execute";
+
+/// `USER`'s two profiles: "Fundraising", whose list names
+/// `aegis.host_state.plan` and the two starting tools, and "100monkeys",
+/// whose list names those and apply.
 struct TwoProfiles {
     fundraising: uuid::Uuid,
     monkeys: uuid::Uuid,
@@ -405,9 +408,9 @@ impl TwoProfiles {
             return Err(ProfileError::NotFound);
         }
         if id == self.fundraising {
-            Ok(&[PLAN])
+            Ok(&[PLAN, WORKFLOW_RUN, TASK_EXECUTE])
         } else if id == self.monkeys {
-            Ok(&[PLAN, APPLY])
+            Ok(&[PLAN, APPLY, WORKFLOW_RUN, TASK_EXECUTE])
         } else {
             Err(ProfileError::NotFound)
         }
@@ -538,4 +541,91 @@ async fn a_caller_with_no_profile_at_all_is_not_refused_by_a_profile() {
     let (h, _, _) = on_two_profiles().await;
     let answer = keyed(&h, None, None, APPLY).await;
     assert!(!not_in_profile(&answer), "{answer:?}");
+}
+
+// ---------------------------------------------------------------------------
+// The interim refusal: a call that starts a run or stores a profile may not
+// name a profile other than the one it runs under (the coordinator's ruling
+// of 2026-12-13, closing #587's open questions 1 and 2).
+// ---------------------------------------------------------------------------
+
+/// Whether `answer` is the refusal of a call naming a profile other than
+/// the one it runs under.
+fn names_another_profile(answer: &Result<Value, SealSessionError>) -> bool {
+    matches!(answer, Err(e) if e.to_string().contains("but it runs under profile"))
+}
+
+/// One starting call of `tool` with `args` on a key on `key`, its
+/// `_meta.profile` naming `meta`.
+async fn keyed_start(
+    h: &Harness,
+    key: uuid::Uuid,
+    meta: uuid::Uuid,
+    tool: &str,
+    args: Value,
+) -> Result<Value, SealSessionError> {
+    let token = h
+        .session_by(
+            ExecutionId::new(),
+            crate::domain::seal_session::AttestingCredential::ApiKey { profile: Some(key) },
+        )
+        .await;
+    h.route_tool(
+        &token,
+        tool,
+        args,
+        Some(json!({ "profile": meta.to_string() })),
+    )
+    .await
+}
+
+/// A key on "Fundraising" sending `_meta.profile` = "100monkeys" to a tool
+/// that starts a run is refused before anything starts, is held or asks
+/// its person: `aegis.workflow.run`, and the gated `aegis.task.execute`.
+#[tokio::test]
+async fn a_key_naming_another_profile_starts_nothing() {
+    let (h, fundraising, monkeys) = on_two_profiles().await;
+    let run = keyed_start(
+        &h,
+        fundraising,
+        monkeys,
+        WORKFLOW_RUN,
+        json!({ "name": "triage" }),
+    )
+    .await;
+    assert!(
+        names_another_profile(&run),
+        "{WORKFLOW_RUN} on a key on Fundraising naming 100monkeys was not refused: {run:?}"
+    );
+    let task = keyed_start(&h, fundraising, monkeys, TASK_EXECUTE, h.args("b-1")).await;
+    assert!(
+        names_another_profile(&task),
+        "{TASK_EXECUTE} on a key on Fundraising naming 100monkeys was not refused: {task:?}"
+    );
+    assert!(h.started().is_empty(), "a run started: {:?}", h.started());
+    assert!(h.rows().await.is_empty(), "its person was asked");
+}
+
+/// The same key naming its own profile starts as before: the gated
+/// `aegis.task.execute` waits for its person, and `aegis.workflow.run` is
+/// not refused for its profile.
+#[tokio::test]
+async fn a_key_naming_its_own_profile_starts_as_before() {
+    let (h, fundraising, _) = on_two_profiles().await;
+    let run = keyed_start(
+        &h,
+        fundraising,
+        fundraising,
+        WORKFLOW_RUN,
+        json!({ "name": "triage" }),
+    )
+    .await;
+    assert!(
+        !names_another_profile(&run) && !not_in_profile(&run),
+        "{run:?}"
+    );
+    let task = keyed_start(&h, fundraising, fundraising, TASK_EXECUTE, h.args("b-1"))
+        .await
+        .expect("the gated start answers");
+    assert_eq!(task["status"], "approval_pending", "{task}");
 }

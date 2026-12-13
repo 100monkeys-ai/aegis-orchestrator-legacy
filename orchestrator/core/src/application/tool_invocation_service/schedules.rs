@@ -647,46 +647,104 @@ mod tests {
         );
     }
 
+    /// Every profile, its list naming `aegis.schedule.create` and
+    /// `aegis.schedule.update`.
+    struct RunProfile;
+
+    #[async_trait::async_trait]
+    impl crate::application::profile_service::RunProfiles for RunProfile {
+        async fn contexts_of(
+            &self,
+            _: &TenantId,
+            _: Option<&str>,
+            _: uuid::Uuid,
+        ) -> Result<serde_json::Map<String, Value>, crate::application::profile_service::ProfileError>
+        {
+            Ok(serde_json::Map::new())
+        }
+        async fn admission_of(
+            &self,
+            _: &TenantId,
+            _: Option<&str>,
+            _: uuid::Uuid,
+        ) -> Result<
+            crate::application::profile_service::ProfileAdmission,
+            crate::application::profile_service::ProfileError,
+        > {
+            Ok(crate::application::profile_service::ProfileAdmission {
+                tools: crate::domain::profile::ToolAllowList(
+                    ["aegis.schedule.create", "aegis.schedule.update"]
+                        .iter()
+                        .map(|t| crate::domain::profile::ToolPattern::parse(t).unwrap())
+                        .collect(),
+                ),
+                families: vec![],
+            })
+        }
+    }
+
+    /// The schedules harness on [`RunProfile`].
+    async fn in_a_profiled_run() -> (Harness, Arc<ScheduleService>) {
+        let (mut h, schedules) = with_schedules().await;
+        h.service = h.service.with_profiles(Arc::new(RunProfile));
+        (h, schedules)
+    }
+
+    /// Inside a run on a profile, `aegis.schedule.update` naming another
+    /// profile is refused, and the schedule keeps the run's; `create`
+    /// naming another is refused, nothing stored.
+    #[tokio::test]
+    async fn a_schedule_naming_another_profile_in_a_profiled_run_is_refused() {
+        let (h, schedules) = in_a_profiled_run().await;
+        let run = h.session_for(h.profiled_execution).await;
+        let other = uuid::Uuid::new_v4().to_string();
+        let made = h
+            .route_tool(&run, "aegis.schedule.create", draft(json!({})), None)
+            .await
+            .expect("create answers");
+        let id = made["schedule"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no schedule made: {made}"))
+            .to_string();
+
+        let updated = h
+            .route_tool(
+                &run,
+                "aegis.schedule.update",
+                json!({ "schedule_id": id, "profile": other }),
+                None,
+            )
+            .await;
+        assert!(
+            matches!(&updated, Err(e) if e.to_string().contains("but it runs under profile")),
+            "an update naming another profile in a profiled run was not refused: {updated:?}"
+        );
+        assert_eq!(
+            stored(&schedules, &id).await.profile_id,
+            Some(uuid::Uuid::parse_str(RUN_PROFILE).unwrap()),
+            "the refused update changed the schedule's profile"
+        );
+
+        let created = h
+            .route_tool(
+                &run,
+                "aegis.schedule.create",
+                draft(json!({ "name": "Another", "profile": other })),
+                None,
+            )
+            .await;
+        assert!(
+            matches!(&created, Err(e) if e.to_string().contains("but it runs under profile")),
+            "a create naming another profile in a profiled run was not refused: {created:?}"
+        );
+    }
+
     /// ADR-140 Updates, 2026-12-13, D-b revised item 1 (f): a schedule
     /// created inside a run on a profile, naming neither `profile` nor
     /// `contexts`, starts its runs on the run's profile.
     #[tokio::test]
     async fn a_schedule_created_in_a_profiled_run_inherits_the_runs_profile() {
-        /// `RUN_PROFILE`, its list naming `aegis.schedule.create`.
-        struct RunProfile;
-        #[async_trait::async_trait]
-        impl crate::application::profile_service::RunProfiles for RunProfile {
-            async fn contexts_of(
-                &self,
-                _: &TenantId,
-                _: Option<&str>,
-                _: uuid::Uuid,
-            ) -> Result<
-                serde_json::Map<String, Value>,
-                crate::application::profile_service::ProfileError,
-            > {
-                Ok(serde_json::Map::new())
-            }
-            async fn admission_of(
-                &self,
-                _: &TenantId,
-                _: Option<&str>,
-                _: uuid::Uuid,
-            ) -> Result<
-                crate::application::profile_service::ProfileAdmission,
-                crate::application::profile_service::ProfileError,
-            > {
-                Ok(crate::application::profile_service::ProfileAdmission {
-                    tools: crate::domain::profile::ToolAllowList(vec![
-                        crate::domain::profile::ToolPattern::parse("aegis.schedule.create")
-                            .unwrap(),
-                    ]),
-                    families: vec![],
-                })
-            }
-        }
-        let (mut h, schedules) = with_schedules().await;
-        h.service = h.service.with_profiles(Arc::new(RunProfile));
+        let (h, schedules) = in_a_profiled_run().await;
         let run = h.session_for(h.profiled_execution).await;
         let made = h
             .route_tool(&run, "aegis.schedule.create", draft(json!({})), None)
