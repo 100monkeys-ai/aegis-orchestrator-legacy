@@ -8,6 +8,7 @@
 //! | Route | Caller | Scope |
 //! |-------|--------|-------|
 //! | `GET /v1/tool-approvals?status=` | the user (own requests); an operator (every request) | `tool_approval:read` |
+//! | `GET /v1/tool-approvals/{id}` | the request's own user | `tool_approval:read` |
 //! | `POST /v1/tool-approvals/{id}/decision` | the request's own user | `tool_approval:decide` |
 //! | `GET /v1/tool-approval-policies` | the user (own policies) | `tool_approval:read` |
 //! | `DELETE /v1/tool-approval-policies/{id}` | the policy's own user | `tool_approval:decide` |
@@ -64,6 +65,7 @@ pub(crate) struct ToolApprovalsState {
 pub(crate) fn tool_approvals_router(state: ToolApprovalsState) -> Router {
     Router::new()
         .route("/v1/tool-approvals", get(list_tool_approvals_handler))
+        .route("/v1/tool-approvals/{id}", get(read_tool_approval_handler))
         .route(
             "/v1/tool-approvals/{id}/decision",
             post(decide_tool_approval_handler),
@@ -177,6 +179,20 @@ fn request_view(request: &ToolApprovalRequest) -> Value {
     })
 }
 
+/// A request as the list shows it (AEGIS ADR-126, Status tracking of
+/// 2026-12-13): a settled request's `arguments` and `result` are left out,
+/// and its card reads them by the request's id when opened.
+fn listed_view(request: &ToolApprovalRequest) -> Value {
+    let mut view = request_view(request);
+    if request.status != ToolApprovalStatus::Pending {
+        if let Some(fields) = view.as_object_mut() {
+            fields.remove("arguments");
+            fields.remove("result");
+        }
+    }
+    view
+}
+
 fn policy_view(policy: &ToolApprovalPolicy) -> Value {
     json!({
         "id": policy.id.to_string(),
@@ -251,7 +267,9 @@ pub(crate) async fn list_tool_approvals_handler(
     };
     let mut requests = match caller {
         Caller::User { tenant_id, sub } => {
-            service.page_for_user(&tenant_id, &sub, status, page).await
+            service
+                .listing_for_user(&tenant_id, &sub, status, page)
+                .await
         }
         Caller::Operator => service.list_all(status, page).await,
     }
@@ -265,13 +283,36 @@ pub(crate) async fn list_tool_approvals_handler(
     };
     let mut body = json!({
         "count": requests.len(),
-        "requests": requests.iter().map(request_view).collect::<Vec<_>>(),
+        "requests": requests.iter().map(listed_view).collect::<Vec<_>>(),
     });
     if let Some(next) = next {
         body["next"] = Value::String(next);
     }
     aegis_orchestrator_core::infrastructure::server_timing::close_handler(began);
     Ok(Json(body))
+}
+
+/// `GET /v1/tool-approvals/{id}`: the request, whole, to its own user in
+/// its own tenant, by the predicate the list selects by; anyone else is
+/// answered 404, as for a request that does not exist, and nothing is
+/// opened for them (AEGIS ADR-126, Status tracking of 2026-12-13).
+pub(crate) async fn read_tool_approval_handler(
+    State(state): State<ToolApprovalsState>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    tenant: Option<Extension<TenantId>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    scope_guard.require("tool_approval:read")?;
+    let (tenant_id, sub) = user(caller(identity.as_deref(), tenant.as_deref())?)?;
+    let service = service(&state)?;
+    let id = ToolApprovalId::from_string(&id)
+        .map_err(|_| refusal(StatusCode::NOT_FOUND, "Not found"))?;
+    let request = service
+        .get_for_user(id, &tenant_id, &sub)
+        .await
+        .map_err(from_service_error)?;
+    Ok(Json(json!({ "request": request_view(&request) })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -982,7 +1023,8 @@ mod tests {
     #[tokio::test]
     async fn the_user_reads_their_request_whole_by_its_id() {
         let f = fixture(&[("owner", owner(), SCOPES)]).await;
-        let args = json!({"mailbox": "b-1", "to": "x@example.com", "subject": "Hi", "body": "Hello"});
+        let args =
+            json!({"mailbox": "b-1", "to": "x@example.com", "subject": "Hi", "body": "Hello"});
         let id = pending(&f.service, args.clone()).await;
 
         let (status, body) = read_one(&f, "owner", id).await;

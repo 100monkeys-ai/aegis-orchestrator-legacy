@@ -653,6 +653,7 @@ async fn a_policy_keyed_on_a_contract_declared_argument_matches_only_its_own_too
             USER,
             Some(ToolApprovalStatus::Pending),
             aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+            aegis_orchestrator_core::domain::tool_approval::RequestFields::Whole,
         )
         .await
         .unwrap();
@@ -775,6 +776,7 @@ async fn a_conversation_id_round_trips_through_the_store_a_value_and_null() {
             USER,
             None,
             aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+            aegis_orchestrator_core::domain::tool_approval::RequestFields::Whole,
         )
         .await
         .unwrap();
@@ -925,6 +927,7 @@ async fn a_gated_call_of_a_scheduled_run_stores_its_schedule_and_reads_its_name(
             USER,
             Some(ToolApprovalStatus::Pending),
             aegis_orchestrator_core::domain::tool_approval::RequestPage::ALL,
+            aegis_orchestrator_core::domain::tool_approval::RequestFields::Whole,
         )
         .await
         .unwrap();
@@ -1279,7 +1282,9 @@ async fn a_persons_sealed_list_is_opened_in_one_transit_round_trip() {
 /// page of 4 costs one Transit round trip over its own 4 requests' fields.
 #[tokio::test]
 async fn a_page_of_a_persons_list_is_read_and_opened_alone() {
-    use aegis_orchestrator_core::domain::tool_approval::{RequestCursor, RequestPage};
+    use aegis_orchestrator_core::domain::tool_approval::{
+        RequestCursor, RequestFields, RequestPage,
+    };
     let Some(db) = TestDb::create().await else {
         return;
     };
@@ -1295,7 +1300,13 @@ async fn a_page_of_a_persons_list_is_read_and_opened_alone() {
     }
 
     let whole = store
-        .list_requests_for_user(&tenant(), USER, None, RequestPage::ALL)
+        .list_requests_for_user(
+            &tenant(),
+            USER,
+            None,
+            RequestPage::ALL,
+            RequestFields::Whole,
+        )
         .await
         .unwrap();
     let keys: Vec<_> = whole.iter().map(RequestCursor::key_of).collect();
@@ -1322,6 +1333,7 @@ async fn a_page_of_a_persons_list_is_read_and_opened_alone() {
                     limit: Some(4),
                     before,
                 },
+                RequestFields::Whole,
             )
             .await
             .unwrap();
@@ -1865,9 +1877,15 @@ async fn a_persons_listing_decrypts_only_what_it_shows() {
         pending_id(gate(&svc, USER, "outbound.send", &planted_args()).await),
     ];
     let sent = pending_id(gate(&svc, USER, "outbound.send", &planted_args()).await);
-    svc.decide(sent, &tenant(), USER, ToolApprovalDecision::Once, &EchoRunner)
-        .await
-        .unwrap();
+    svc.decide(
+        sent,
+        &tenant(),
+        USER,
+        ToolApprovalDecision::Once,
+        &EchoRunner,
+    )
+    .await
+    .unwrap();
     let refused = pending_id(gate(&svc, USER, "outbound.send", &planted_args()).await);
     svc.decide(
         refused,
@@ -1912,7 +1930,10 @@ async fn a_persons_listing_decrypts_only_what_it_shows() {
                 .as_deref()
                 .is_some_and(|error| error.contains(PLANTED))
         {
-            failures.push(format!("the refused request's error answered {:?}", request.error));
+            failures.push(format!(
+                "the refused request's error answered {:?}",
+                request.error
+            ));
         }
     }
     if listed.len() != 4 {
