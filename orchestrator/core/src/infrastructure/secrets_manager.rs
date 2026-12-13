@@ -534,7 +534,7 @@ impl SecretStore for OpenBaoSecretStore {
             .map_err(|e| SecretsError::TransitError(format!("Base64 decode failed: {e}")))
     }
 
-    /// Transit's `batch_input`: up to [`TRANSIT_BATCH_SIZE`] ciphertexts per
+    /// Transit's `batch_input`: up to `TRANSIT_BATCH_SIZE` ciphertexts per
     /// `POST /v1/transit/decrypt/{key}`. vaultrs 0.7 sends no batch, so this
     /// is the raw request, with the client's token and namespace.
     async fn transit_decrypt_batch(
