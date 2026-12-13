@@ -81,6 +81,7 @@ pub(crate) async fn follow_filer_events<E: Clone, L: Clone>(
     endpoint: String,
     cache: Weak<MetadataCache<E, L>>,
 ) {
+    let filer = crate::infrastructure::log_sanitizer::sanitize_url(&endpoint);
     let client_id = (now_ns() as u64 % i32::MAX as u64) as i32;
     let mut epoch = 0i32;
     let mut pause = RETRY_FIRST;
@@ -91,7 +92,7 @@ pub(crate) async fn follow_filer_events<E: Clone, L: Clone>(
                 let Some(live) = cache.upgrade() else { return };
                 live.set_live(true);
                 drop(live);
-                tracing::info!(%endpoint, "following the filer's metadata events: AegisFSAL's read cache is live");
+                tracing::info!(%filer, "following the filer's metadata events: AegisFSAL's read cache is live");
                 pause = RETRY_FIRST;
                 loop {
                     match stream.message().await {
@@ -100,18 +101,18 @@ pub(crate) async fn follow_filer_events<E: Clone, L: Clone>(
                             apply_event(&live, &response);
                         }
                         Ok(None) => {
-                            tracing::warn!(%endpoint, "the filer ended its metadata events: the read cache is off until they resume");
+                            tracing::warn!(%filer, "the filer ended its metadata events: the read cache is off until they resume");
                             break;
                         }
                         Err(status) => {
-                            tracing::warn!(%endpoint, %status, "the filer's metadata events failed: the read cache is off until they resume");
+                            tracing::warn!(%filer, %status, "the filer's metadata events failed: the read cache is off until they resume");
                             break;
                         }
                     }
                 }
             }
             Err(e) => {
-                tracing::debug!(%endpoint, error = %e, "the filer's metadata events could not be opened");
+                tracing::debug!(%filer, error = %e, "the filer's metadata events could not be opened");
             }
         }
         let Some(live) = cache.upgrade() else { return };
