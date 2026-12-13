@@ -3062,8 +3062,13 @@ impl ToolRouter {
         context_name: &str,
         tool_name: &str,
     ) -> bool {
-        let _ = (scope, context_name, tool_name);
-        true
+        use crate::domain::iam::IdentityKind;
+        if !Self::builtin_is_operator_only(tool_name) {
+            return true;
+        }
+        context_name == OPERATOR_CONTEXT
+            && (matches!(scope.identity_kind, IdentityKind::Operator { .. })
+                || scope.is_escalated())
     }
 
     pub fn requires_approval(&self, tool_name: &str) -> bool {
