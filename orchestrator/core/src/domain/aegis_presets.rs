@@ -386,4 +386,82 @@ mod tests {
         assert!(json.get("first_time").is_none(), "{json}");
         assert_eq!(json["kind"], "aegis_access");
     }
+
+    /// A refused secrets tool names its preset but is never one click,
+    /// and `secrets` is never suggested; a profile with no `aegis` entry
+    /// is still offered platform and run.
+    #[test]
+    fn a_secrets_tool_is_never_one_click() {
+        let id = Uuid::new_v4();
+        for tool in ["aegis.secret.write", "aegis.secret.list"] {
+            let access = AegisAccess::new(tool, id, None, false);
+            assert_eq!(
+                (
+                    access.preset.as_deref(),
+                    access.one_click,
+                    access.suggested_presets
+                ),
+                (Some("secrets"), false, Vec::<String>::new()),
+                "{tool}"
+            );
+            let first = AegisAccess::new(tool, id, None, true);
+            assert_eq!(
+                (first.one_click, first.suggested_presets),
+                (false, vec!["platform".to_string(), "run".to_string()]),
+                "{tool}"
+            );
+        }
+    }
+
+    /// A tool outside the exclusions still answers one click, with its
+    /// preset.
+    #[test]
+    fn a_workflow_run_is_one_click() {
+        let access = AegisAccess::new("aegis.workflow.run", Uuid::new_v4(), None, false);
+        assert_eq!(
+            (
+                access.preset.as_deref(),
+                access.one_click,
+                access.suggested_presets
+            ),
+            (Some("run"), true, vec!["run".to_string()])
+        );
+    }
+
+    /// Over every built-in `aegis` tool: a tool of the `secrets` preset, a
+    /// reveal, a delete or removal, or a system tool never answers one
+    /// click, and `secrets` is never suggested.
+    #[test]
+    fn no_excluded_tool_is_ever_one_click() {
+        let id = Uuid::new_v4();
+        let mut wrong = Vec::new();
+        let mut checked = 0;
+        for tool in ToolRouter::builtin_dispatchers()
+            .into_iter()
+            .map(|d| d.name)
+            .filter(|name| is_aegis_tool(name))
+        {
+            let excluded = preset_of(&tool) == Some("secrets")
+                || tool == "aegis.secret.reveal"
+                || tool.ends_with(".delete")
+                || tool.ends_with(".remove")
+                || tool == "aegis.edge.ring.delete"
+                || tool == "aegis.task.remove"
+                || tool.starts_with("aegis.system.");
+            for first_time in [false, true] {
+                let access = AegisAccess::new(&tool, id, None, first_time);
+                if access.suggested_presets.iter().any(|p| p == "secrets") {
+                    wrong.push(format!("{tool}: suggests secrets"));
+                }
+                if excluded {
+                    checked += 1;
+                    if access.one_click {
+                        wrong.push(format!("{tool}: one click"));
+                    }
+                }
+            }
+        }
+        assert!(checked > 0, "no excluded tool in the catalogue");
+        assert!(wrong.is_empty(), "excluded tools offered: {wrong:?}");
+    }
 }
