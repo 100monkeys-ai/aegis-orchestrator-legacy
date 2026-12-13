@@ -1391,6 +1391,29 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         ),
     );
 
+    // One writer per volume across the cluster (ADR-036 Updates, storage
+    // step 3a): every volume mounted on this host holds its lease while it
+    // is mounted. Writes still go straight to storage; the lease is what a
+    // write-back queue will be held under.
+    if let Some(joined) = joined_cluster.as_ref() {
+        let process = joined.membership.process();
+        let leases = Arc::new(
+            aegis_orchestrator_core::application::volume_leases::VolumeLeases::new(
+                Arc::new(
+                    aegis_orchestrator_core::infrastructure::repositories::postgres_volume_lease::PgVolumeLeaseRepository::new(
+                        joined.pool.clone(),
+                    ),
+                ),
+                aegis_orchestrator_core::domain::volume_lease::LeaseHolder {
+                    node_id: process.node_id.0,
+                    incarnation: process.incarnation.0,
+                },
+            ),
+        );
+        nfs_gateway.volume_registry().hold_leases(leases.clone());
+        leases.spawn();
+    }
+
     // Start NFS server and await successful startup before continuing
     // A git step's events are persisted as the step's own: the gateway's
     // registry knows the steps (migration 082).
@@ -3677,7 +3700,32 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             },
         );
 
+    // The request path's tier and team lookups, remembered briefly and
+    // forgotten on this node's team events (request_context_cache).
+    let team_access = Arc::new(
+        aegis_orchestrator_core::application::request_context_cache::TeamAccessCache::default(),
+    );
+    let tier_cache = person_tiers.clone().map(|tiers| {
+        Arc::new(
+            aegis_orchestrator_core::application::request_context_cache::CachedPersonTiers::new(
+                tiers,
+                aegis_orchestrator_core::application::request_context_cache::REQUEST_CONTEXT_TTL,
+            ),
+        )
+    });
+    tokio::spawn(
+        aegis_orchestrator_core::application::request_context_cache::forget_on_team_events(
+            event_bus.subscribe(),
+            tier_cache.clone(),
+            team_access.clone(),
+        ),
+    );
+    let request_tiers = tier_cache.map(|tiers| {
+        tiers as Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>
+    });
     let app_state = AppState {
+        request_tiers,
+        team_access,
         agent_service: agent_service.clone(),
         execution_service: execution_service.clone(),
         execution_repo: execution_repo.clone(),
