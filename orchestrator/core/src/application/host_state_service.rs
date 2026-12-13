@@ -56,6 +56,11 @@ pub enum HostStateError {
     /// would run it. The sentence names the host.
     #[error("{0}")]
     OwnHost(String),
+    /// A bootstrap of a spoke that already runs an enrolled edge daemon
+    /// (ADR-157 Updates, 2026-12-11). The sentence names the daemon and the
+    /// tool that replaces it.
+    #[error("{0}")]
+    Enrolled(String),
 }
 
 /// A host whose edge daemon refuses an attested call: a daemon from before
@@ -938,26 +943,34 @@ impl HostStateService {
         Ok(run)
     }
 
-    /// The spoke a bootstrap may install on. Not yet checked.
+    /// The spoke a bootstrap may install on: a spoke of `tenant` that runs
+    /// no enrolled edge daemon yet. A host that runs one is refused: a
+    /// bootstrap would issue a token the host ignores and replace its
+    /// security contexts (ADR-157 Updates, 2026-12-11).
+    /// `aegis.edge.daemon.release` replaces an enrolled daemon. Callers
+    /// check this before they issue an enrollment token.
     pub async fn bootstrap_target(
         &self,
         tenant: &TenantId,
         spoke_id: &NodeId,
     ) -> Result<Spoke, HostStateError> {
-        self.resolver
+        let spoke = self
+            .resolver
             .spokes()
             .get(tenant, spoke_id)
             .await
             .map_err(|e| HostStateError::Unavailable(e.to_string()))?
-            .ok_or_else(|| HostStateError::NotFound(format!("spoke {spoke_id}")))
+            .ok_or_else(|| HostStateError::NotFound(format!("spoke {spoke_id}")))?;
+        match spoke.daemon {
+            Some(daemon) => Err(HostStateError::Enrolled(format!(
+                "spoke {} already runs the enrolled edge daemon {daemon}, so it is not \
+                 bootstrapped again; replace its daemon with aegis.edge.daemon.release",
+                spoke.name
+            ))),
+            None => Ok(spoke),
+        }
     }
 
-    /// Bootstrap a spoke: its hub installs `release` there and enrolls it
-    /// with `enrollment_token`, issued for this tenant for this run alone,
-    /// and the spoke is recorded as running the daemon it enrolled. With
-    /// `ssh_hub` the spoke comes up a hub, its configuration declaring
-    /// `ssh-hub` and its context allowing `ssh.*`. D1's one manual act per
-    /// host is the first hub's alone.
     pub async fn bootstrap_spoke(
         &self,
         tenant: &TenantId,
@@ -971,19 +984,7 @@ impl HostStateService {
         if !problems.is_empty() {
             return Err(HostStateError::Invalid(problems));
         }
-        let spoke = self
-            .resolver
-            .spokes()
-            .get(tenant, spoke_id)
-            .await
-            .map_err(|e| HostStateError::Unavailable(e.to_string()))?
-            .ok_or_else(|| HostStateError::NotFound(format!("spoke {spoke_id}")))?;
-        // A host that already runs a daemon is reached through the hub that
-        // reaches it now (a ring's effective hub), not only the entry named.
-        let spoke = match spoke.daemon {
-            Some(d) => self.route(tenant, &d).await?.unwrap_or(spoke),
-            None => spoke,
-        };
+        let spoke = self.bootstrap_target(tenant, spoke_id).await?;
         let mut host = self
             .on_hub(
                 tenant,
@@ -2220,9 +2221,11 @@ mod tests {
         w.edges.upsert(&hub).await.unwrap();
         let member = hub_edge(&tenant, &[crate::domain::edge_spoke::SSH_HUB_CAPABILITY]);
         w.edges.upsert(&member).await.unwrap();
-        let (guard, seen) = fake_hub(&w, hub.node_id, |_, _| {
-            serde_json::json!({ "changed": 1, "failed": 0, "resources": [] })
-        });
+        let (guard, seen) = fake_hub(
+            &w,
+            hub.node_id,
+            |_, _| serde_json::json!({ "changed": 1, "failed": 0, "resources": [] }),
+        );
         let spoke = register_spoke(&w, &tenant, hub.node_id).await;
         w.spokes
             .set_daemon(&tenant, &spoke.id, &member.node_id)
@@ -2249,7 +2252,10 @@ mod tests {
             .to_string();
         assert_eq!(again, refused);
         drop(guard);
-        assert!(seen.await.unwrap().is_empty(), "no hub was asked to install");
+        assert!(
+            seen.await.unwrap().is_empty(),
+            "no hub was asked to install"
+        );
     }
 
     // ── ADR-157 D6, Placement: a host is never rolled from that host ──
