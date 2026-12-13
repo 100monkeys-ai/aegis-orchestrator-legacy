@@ -331,4 +331,60 @@ mod tests {
             "other.example"
         );
     }
+
+    /// `aegis auth login --api-key` reads the key from `AEGIS_API_KEY`, else
+    /// from stdin, never from the command line.
+    #[test]
+    fn the_api_key_is_read_from_the_environment_else_stdin() {
+        let mut stdin = std::io::Cursor::new(b"aegis_Mk7-stdin-marker\n".to_vec());
+        assert_eq!(
+            read_api_key(Some("aegis_Mk7-env-marker".to_string()), &mut stdin)
+                .unwrap()
+                .expose(),
+            "aegis_Mk7-env-marker"
+        );
+        let mut stdin = std::io::Cursor::new(b"  aegis_Mk7-stdin-marker \n".to_vec());
+        assert_eq!(
+            read_api_key(None, &mut stdin).unwrap().expose(),
+            "aegis_Mk7-stdin-marker"
+        );
+        let mut stdin = std::io::Cursor::new(b"aegis_Mk7-stdin-marker\n".to_vec());
+        assert_eq!(
+            read_api_key(Some(String::new()), &mut stdin)
+                .unwrap()
+                .expose(),
+            "aegis_Mk7-stdin-marker",
+            "an empty AEGIS_API_KEY names no key"
+        );
+    }
+
+    /// A value that is not an `aegis_*` key is refused, and the refusal never
+    /// shows the value.
+    #[test]
+    fn a_value_that_is_not_a_key_is_refused_without_echoing_it() {
+        let mut stdin = std::io::Cursor::new(b"Mk7-not-a-key-marker\n".to_vec());
+        let err = read_api_key(None, &mut stdin).unwrap_err().to_string();
+        assert!(!err.contains("Mk7-not-a-key-marker"), "{err}");
+        assert!(err.contains("aegis_"), "{err}");
+        let mut empty = std::io::Cursor::new(Vec::new());
+        assert!(read_api_key(None, &mut empty).is_err());
+    }
+
+    /// `--api-key` takes no value on the command line.
+    #[test]
+    fn api_key_is_a_switch_not_a_value() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: AuthCommand,
+        }
+        let parsed = Cli::try_parse_from(["aegis", "login", "--api-key"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            AuthCommand::Login { api_key: true, .. }
+        ));
+        assert!(Cli::try_parse_from(["aegis", "login", "--api-key", "aegis_x"]).is_err());
+        assert!(Cli::try_parse_from(["aegis", "login", "--api-key=aegis_x"]).is_err());
+    }
 }

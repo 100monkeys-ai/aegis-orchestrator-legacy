@@ -170,4 +170,28 @@ mod tests {
         let profile: AegisProfile = serde_json::from_str(PROFILE_FIXTURE).unwrap();
         assert_eq!(serde_json::to_string(&profile).unwrap(), PROFILE_FIXTURE);
     }
+
+    /// A session holds the profile chosen with `aegis profile use`, by id
+    /// and name, and how it signed in; both are kept as stored.
+    #[test]
+    fn a_session_keeps_its_chosen_profile_and_login_kind() {
+        let mut profile: AegisProfile = serde_json::from_str(PROFILE_FIXTURE).unwrap();
+        assert_eq!(profile.login, LoginKind::Device);
+        assert!(profile.chosen_profile.is_none());
+        profile.login = LoginKind::ApiKey;
+        profile.chosen_profile = Some(ChosenProfile {
+            id: uuid::Uuid::parse_str("5b0c1d2e-3f40-4152-8364-758697a8b9ca").unwrap(),
+            name: Some("Fundraising".to_string()),
+        });
+        let stored = serde_json::to_string(&profile).unwrap();
+        let read: AegisProfile = serde_json::from_str(&stored).unwrap();
+        assert_eq!(read.login, LoginKind::ApiKey);
+        assert_eq!(read.chosen_profile, profile.chosen_profile);
+        let value: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(value["login"], "api_key");
+        assert_eq!(
+            value["chosen_profile"],
+            serde_json::json!({"id": "5b0c1d2e-3f40-4152-8364-758697a8b9ca", "name": "Fundraising"})
+        );
+    }
 }
