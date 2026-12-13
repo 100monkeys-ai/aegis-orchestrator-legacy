@@ -526,6 +526,14 @@ mod tests {
             found("DELETE", "/v1/edge/spokes/abc"),
             Some("aegis.edge.spoke.delete")
         );
+        assert_eq!(
+            found("POST", "/v1/provider-states/edge-lb/plan"),
+            Some("aegis.provider_state.plan")
+        );
+        assert_eq!(
+            found("POST", "/v1/provider-states/edge-lb/apply"),
+            Some("aegis.provider_state.apply")
+        );
         assert_eq!(found("GET", "/v1/host-states/web"), None);
         assert_eq!(found("POST", "/v1/host-states/web/apply/x"), None);
         assert_eq!(found("POST", "/v1/host-states//apply"), None);

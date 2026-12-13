@@ -1422,6 +1422,48 @@ mod tests {
         );
     }
 
+    /// A provider state is planned and applied over REST as a host state
+    /// is (ADR-157 D11): the route takes a SEAL envelope calling
+    /// `aegis.provider_state.plan` or `apply` with its name, and runs it
+    /// through the tool's pipeline, where the apply's approval card is.
+    #[tokio::test]
+    async fn a_provider_state_is_planned_and_applied_through_seal() {
+        for (uri, tool) in [
+            ("/v1/provider-states/edge-lb/plan", "aegis.provider_state.plan"),
+            ("/v1/provider-states/edge-lb/apply", "aegis.provider_state.apply"),
+        ] {
+            let pipeline = Arc::new(RecordingPipeline::default());
+            let status = send(
+                sealed_router(pipeline.clone()),
+                "POST",
+                uri,
+                envelope(tool, serde_json::json!({ "name": "edge-lb" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "POST {uri} did not run {tool}");
+            let calls = pipeline.calls.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "POST {uri} ran {} sealed calls",
+                calls.len()
+            );
+            assert_eq!(calls[0]["params"]["name"], tool, "POST {uri}");
+
+            // Signed for another state, it never reaches the pipeline.
+            let pipeline = Arc::new(RecordingPipeline::default());
+            let status = send(
+                sealed_router(pipeline.clone()),
+                "POST",
+                uri,
+                envelope(tool, serde_json::json!({ "name": "platform-dns" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{tool} at {uri}");
+            assert!(pipeline.calls.lock().unwrap().is_empty());
+        }
+    }
+
     /// An envelope signed for another resource, or calling another tool,
     /// is refused before the pipeline runs.
     #[tokio::test]
