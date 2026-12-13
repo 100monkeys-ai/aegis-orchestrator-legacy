@@ -2302,6 +2302,105 @@ mod tests {
         }
     }
 
+    /// Each edge and state action route, sent a bearer and no envelope, is
+    /// refused `401 seal_envelope_required`: whatever the body, with or
+    /// without a SEAL pipeline on the node, no route runs an effect of its
+    /// own and none hands the request to the pipeline.
+    #[tokio::test]
+    async fn every_edge_and_state_action_route_refuses_a_bearer_without_an_envelope() {
+        use crate::api::rest::sealed::SEALED_ROUTES;
+        const VALUE: &str = "11111111-2222-3333-4444-555555555555";
+        assert_eq!(SEALED_ROUTES.len(), 27);
+        for route in SEALED_ROUTES {
+            let uri = route
+                .path
+                .split('/')
+                .map(|segment| {
+                    if segment.starts_with('{') {
+                        VALUE
+                    } else {
+                        segment
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            // The body each route's bearer path read, and none.
+            let plain = serde_json::json!({
+                "name": VALUE,
+                "issued_to": "alice",
+                "manifest_yaml": "apiVersion: 100monkeys.ai/v1\n",
+            });
+            for (body, with_pipeline) in [
+                (Some(plain.clone()), true),
+                (None, true),
+                (Some(plain), false),
+                (None, false),
+            ] {
+                let pipeline = Arc::new(RecordingPipeline::default());
+                let app = if with_pipeline {
+                    sealed_router(pipeline.clone())
+                } else {
+                    let mut state = build_state();
+                    state.sealed = None;
+                    router(state).layer(from_fn(
+                        |mut req: axum::extract::Request, next: Next| async move {
+                            req.extensions_mut()
+                                .insert(TenantId::new("t-sealed").unwrap());
+                            next.run(req).await
+                        },
+                    ))
+                };
+                let req = HttpRequest::builder()
+                    .method(route.method)
+                    .uri(&uri)
+                    .header("Authorization", "Bearer caller-jwt")
+                    .header("content-type", "application/json")
+                    .body(match &body {
+                        Some(body) => Body::from(body.to_string()),
+                        None => Body::empty(),
+                    })
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                let method = route.method;
+                let given = if body.is_some() {
+                    "a plain body"
+                } else {
+                    "no body"
+                };
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "{method} {uri} with a bearer and {given} (pipeline: {with_pipeline}): {answer}"
+                );
+                assert_eq!(
+                    answer["error"], "seal_envelope_required",
+                    "{method} {uri} with a bearer and {given} (pipeline: {with_pipeline})"
+                );
+                assert!(
+                    pipeline.calls.lock().unwrap().is_empty(),
+                    "{method} {uri} ran a sealed call without an envelope"
+                );
+            }
+        }
+        // No route keeps a bearer path to fall back on.
+        let source = include_str!("edge.rs");
+        let plain_paths: Vec<&str> = source
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| line.starts_with("async fn ") || line.starts_with("fn "))
+            .filter(|line| line.contains("_plain("))
+            .collect();
+        assert!(
+            plain_paths.is_empty(),
+            "bearer paths remain: {plain_paths:?}"
+        );
+    }
+
     /// An envelope signed for another resource, or calling another tool,
     /// is refused before the pipeline runs.
     #[tokio::test]
