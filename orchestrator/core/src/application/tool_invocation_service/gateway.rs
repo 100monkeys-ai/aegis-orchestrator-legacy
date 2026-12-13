@@ -1084,6 +1084,7 @@ impl ToolInvocationService {
                     session.zaru_tier.as_deref(),
                     session.operator_escalation.is_some(),
                     session.attested_by,
+                    None,
                 )
                 .await
             }
@@ -1106,6 +1107,7 @@ impl ToolInvocationService {
     /// D7); for an API key, only the families its profile names, listed with
     /// that profile's bindings and narrowed by its tools, and with no profile
     /// none (Zaru ADR-0071 D1, D3, D4).
+    #[allow(clippy::too_many_arguments)]
     pub async fn get_available_tools_for_person(
         &self,
         security_context_name: &str,
@@ -1114,7 +1116,12 @@ impl ToolInvocationService {
         tier: Option<&str>,
         escalated: bool,
         credential: crate::domain::seal_session::AttestingCredential,
+        // The profile a key's listing names beside the key's own (its
+        // `X-Zaru-Profile`), which narrows it as a call's `_meta.profile`
+        // does (AEGIS ADR-140 Updates, 2026-12-13, D-b revised item 4 (d)).
+        narrowed_by: Option<uuid::Uuid>,
     ) -> Result<Vec<crate::infrastructure::tool_router::ToolMetadata>, SealSessionError> {
+        let _ = narrowed_by;
         let mut tools = self
             .get_available_tools_for_context(security_context_name)
             .await?;

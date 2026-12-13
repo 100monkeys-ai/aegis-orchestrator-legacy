@@ -461,6 +461,7 @@ impl WorkflowParser {
             max_total_transitions: manifest.spec.max_total_transitions,
             default_schedule: manifest.spec.default_schedule,
             repositories: manifest.spec.repositories,
+            profile: None,
         };
 
         // Create and validate workflow

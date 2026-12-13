@@ -957,6 +957,7 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
                 execution_id,
                 workflow_id: workflow.id,
                 started_at: Utc::now(),
+                connections_dropped: Vec::new(),
             },
         );
 
@@ -1282,6 +1283,7 @@ mod tests {
                 max_total_transitions: None,
                 default_schedule: None,
                 repositories: None,
+                profile: None,
             },
         )
         .unwrap()
@@ -1829,6 +1831,7 @@ mod tests {
                 max_total_transitions: None,
                 default_schedule: None,
                 repositories: None,
+                profile: None,
             },
         )
         .unwrap()

@@ -531,6 +531,7 @@ mod tests {
                 security_context: None,
                 output_handler: None,
                 program: None,
+                profile: None,
             },
         }
     }

@@ -1936,6 +1936,7 @@ impl ToolInvocationService {
                         profile_id: run_profile,
                         contexts,
                         contract: own_contract.clone(),
+                        profile_bounds: &[],
                     })
                     .await;
                 match gated {
@@ -3639,7 +3640,10 @@ impl ToolInvocationService {
             super::context_args::put_conversation(args, started_conversation);
             // AEGIS ADR-140 D6: a start that chooses nothing itself starts
             // its run on the profile the call carries.
-            super::context_args::give_profile(args, run_profile);
+            super::context_args::give_profile(
+                args,
+                &crate::domain::execution::ProfileChain::of(run_profile, []),
+            );
         }
         // AEGIS ADR-157 D2: the tenant's host state.
         if super::host_states::HOST_STATE_TOOLS.contains(&tool_name) {

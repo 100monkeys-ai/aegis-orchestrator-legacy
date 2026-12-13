@@ -149,6 +149,7 @@ fn hydrate_schedule(row: &PgRow) -> Result<Schedule, RepositoryError> {
         repositories: column(row, "repositories")?,
         contexts: column(row, "contexts")?,
         profile_id: column(row, "profile_id")?,
+        profile_bounds: Vec::new(),
         timing,
         state: ScheduleState::parse(&state).ok_or_else(|| unknown("state", &state))?,
         paused_reason: column(row, "paused_reason")?,

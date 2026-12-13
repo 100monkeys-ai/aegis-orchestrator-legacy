@@ -475,6 +475,7 @@ fn hydrate_request(row: &PgRow) -> Result<StoredRequest, RepositoryError> {
         decided_by: column(row, "decided_by")?,
         result: column(row, "result")?,
         error: column(row, "error")?,
+        profile_bounds: Vec::new(),
     };
     Ok(StoredRequest {
         request,

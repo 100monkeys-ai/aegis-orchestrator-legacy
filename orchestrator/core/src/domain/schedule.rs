@@ -590,6 +590,11 @@ pub struct Schedule {
     /// the owner's at each fire; never beside a non-empty `contexts` (D10).
     #[serde(default)]
     pub profile_id: Option<Uuid>,
+    /// The other profiles its runs are bounded by beside `profile_id`
+    /// (AEGIS ADR-140 Updates, 2026-12-13, D-b revised item 4 (d)): those
+    /// governing the call that made or last re-chose it.
+    #[serde(default)]
+    pub profile_bounds: Vec<Uuid>,
     pub timing: Timing,
     pub state: ScheduleState,
     /// Why the schedule paused itself, when it did (N7).
@@ -614,6 +619,10 @@ pub struct ScheduleDraft {
     pub contexts: Option<Value>,
     /// One profile id (AEGIS ADR-140 D8), or none.
     pub profile: Option<Value>,
+    /// The profiles bounding `profile`, a list of profile ids, written by
+    /// the platform for a call governed by a profile (AEGIS ADR-140
+    /// Updates, 2026-12-13, D-b revised item 4 (d)).
+    pub profile_bounds: Option<Value>,
     pub at: Option<String>,
     pub recurrence: Option<RecurrenceInput>,
 }
@@ -644,6 +653,8 @@ pub struct SchedulePatch {
     /// unchanged.
     #[serde(default, deserialize_with = "sent")]
     pub profile: Option<Value>,
+    /// As the draft's; not sent, unchanged.
+    pub profile_bounds: Option<Value>,
     pub at: Option<String>,
     pub recurrence: Option<RecurrenceInput>,
 }
@@ -755,6 +766,7 @@ impl Schedule {
             repositories,
             contexts,
             profile_id,
+            profile_bounds: Vec::new(),
             timing,
             state: ScheduleState::Active,
             paused_reason: None,
@@ -1129,7 +1141,10 @@ mod tests {
         if schedule.start_input() != serde_json::json!({ "q": 1, "profile": profile }) {
             complaints.push(format!("the run's input was {}", schedule.start_input()));
         }
-        let both = Schedule::create(
+        // ADR-140 D10, relaxed (Updates, 2026-12-13): a profile may carry
+        // a subset of its bindings, which its service checks against the
+        // profile; the schedule keeps both, and its runs start on both.
+        match Schedule::create(
             draft(
                 Some(serde_json::json!(profile)),
                 Some(serde_json::json!({ "imap": binding })),
@@ -1137,15 +1152,42 @@ mod tests {
             &owner,
             tenant.clone(),
             Utc::now(),
-        );
-        if both.as_ref().err().map(String::as_str) != Some(PROFILE_WITH_CONTEXTS) {
-            complaints.push(format!("a profile beside contexts was {both:?}"));
+        ) {
+            Ok(both) => {
+                if both.start_input()
+                    != serde_json::json!({ "q": 1, "profile": profile, "contexts": { "imap": binding } })
+                {
+                    complaints.push(format!(
+                        "a profile beside contexts started as {}",
+                        both.start_input()
+                    ));
+                }
+            }
+            Err(e) => complaints.push(format!("a profile beside contexts was refused: {e}")),
         }
         let changed: SchedulePatch =
             serde_json::from_value(serde_json::json!({ "contexts": { "imap": binding } })).unwrap();
-        let refused = schedule.apply(changed, &owner, Utc::now());
-        if refused.as_ref().err().map(String::as_str) != Some(PROFILE_WITH_CONTEXTS) {
-            complaints.push(format!("contexts added beside the profile was {refused:?}"));
+        if let Err(e) = schedule.apply(changed, &owner, Utc::now()) {
+            complaints.push(format!(
+                "contexts added beside the profile was refused: {e}"
+            ));
+        }
+        // The profiles bounding it are kept and fire with it.
+        let bound = "5c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f";
+        let mut bounded_draft = draft(Some(serde_json::json!(profile)), None);
+        bounded_draft.profile_bounds = Some(serde_json::json!([bound]));
+        match Schedule::create(bounded_draft, &owner, tenant.clone(), Utc::now()) {
+            Ok(bounded) => {
+                if bounded.start_input()
+                    != serde_json::json!({ "q": 1, "profile": profile, "profile_bounds": [bound] })
+                {
+                    complaints.push(format!(
+                        "a bounded schedule started as {}",
+                        bounded.start_input()
+                    ));
+                }
+            }
+            Err(e) => complaints.push(format!("a bounded schedule was refused: {e}")),
         }
         let switched: SchedulePatch = serde_json::from_value(
             serde_json::json!({ "profile": null, "contexts": { "imap": binding } }),

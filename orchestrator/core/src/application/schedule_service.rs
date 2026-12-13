@@ -128,6 +128,10 @@ pub struct ScheduleService {
     /// The owner's tier when a run starts (AEGIS ADR-081, Update of
     /// 2026-12-12). Unset on a node with no database: Free.
     person_tiers: Option<Arc<dyn crate::application::person_tier::PersonTiers>>,
+    /// The owner's profiles, read to refuse a schedule naming a connection
+    /// outside its profiles (AEGIS ADR-140 D10, relaxed by the Updates,
+    /// 2026-12-13). Unset on a node without profiles.
+    profiles: Option<Arc<dyn crate::application::profile_service::RunProfiles>>,
 }
 
 fn engine_spec(schedule: &Schedule) -> TemporalScheduleSpec {
@@ -155,7 +159,18 @@ impl ScheduleService {
             engine,
             runs,
             person_tiers: None,
+            profiles: None,
         }
+    }
+
+    /// Read the owner's profiles when a schedule names its own connections
+    /// beside a profile.
+    pub fn with_profiles(
+        mut self,
+        profiles: Arc<dyn crate::application::profile_service::RunProfiles>,
+    ) -> Self {
+        self.profiles = Some(profiles);
+        self
     }
 
     /// Start each run at its owner's tier now, read from the database.

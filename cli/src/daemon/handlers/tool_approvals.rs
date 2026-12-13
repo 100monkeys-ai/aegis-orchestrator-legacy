@@ -463,6 +463,7 @@ mod tests {
                         "body".into(),
                     ]),
                 },
+                profile_bounds: &[],
             })
             .await
             .expect("gate");

@@ -1761,6 +1761,7 @@ mod tests {
                 security_context: None,
                 output_handler: None,
                 program: None,
+                profile: None,
             },
         })
     }
@@ -5538,10 +5539,6 @@ mod tests {
             "Execution refused: {}",
             crate::domain::execution::PROFILE_GONE
         );
-        let both = format!(
-            "Execution refused: {}",
-            crate::domain::execution::PROFILE_WITH_CONTEXTS
-        );
         for (case, input, identity, expected) in [
             (
                 "another person's profile",
@@ -5555,23 +5552,244 @@ mod tests {
                 the_person(&tenant_id),
                 gone.clone(),
             ),
-            (
-                "a profile beside chosen contexts",
-                serde_json::json!({
-                    "topic": "x",
-                    "tenant_id": tenant_id.as_str(),
-                    "profile": profile.to_string(),
-                    "contexts": { "imap": mailbox_a.to_string() }
-                }),
-                the_person(&tenant_id),
-                both.clone(),
-            ),
         ] {
             match start(input, identity).await {
                 Ok(id) => complaints.push(format!("{case}: started as {id}")),
                 Err(e) if e.to_string() == expected => {}
                 Err(e) => complaints.push(format!("{case}: answered \"{e}\"")),
             }
+        }
+        // ADR-140 D10, relaxed (Updates, 2026-12-13): a profile beside a
+        // subset of its bindings starts, narrowed to the subset.
+        match start(
+            serde_json::json!({
+                "topic": "x",
+                "tenant_id": tenant_id.as_str(),
+                "profile": profile.to_string(),
+                "contexts": { "imap": mailbox_a.to_string() }
+            }),
+            the_person(&tenant_id),
+        )
+        .await
+        {
+            Ok(id) => {
+                let execution = service.get_execution_unscoped(id).await.unwrap();
+                if execution.input.input.get("contexts")
+                    != Some(&serde_json::json!({ "imap": [mailbox_a.to_string()] }))
+                    || execution.input.profile() != Some(profile)
+                {
+                    complaints.push(format!(
+                        "a profile beside a subset of its bindings was not narrowed: {}",
+                        execution.input.input
+                    ));
+                }
+            }
+            Err(e) => complaints.push(format!(
+                "a profile beside a subset of its bindings was refused: {e}"
+            )),
+        }
+        assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+
+    /// `PERSON`'s profiles, each its bindings, for the intersection of a
+    /// run's profiles (AEGIS ADR-140 Updates, 2026-12-13, D-b revised item
+    /// 4 (d)).
+    struct SomeProfiles(HashMap<uuid::Uuid, serde_json::Value>);
+
+    #[async_trait::async_trait]
+    impl crate::application::profile_service::RunProfiles for SomeProfiles {
+        async fn contexts_of(
+            &self,
+            _: &CoreTenantId,
+            person: Option<&str>,
+            id: uuid::Uuid,
+        ) -> std::result::Result<
+            serde_json::Map<String, serde_json::Value>,
+            crate::application::profile_service::ProfileError,
+        > {
+            match (person, self.0.get(&id)) {
+                (Some(PERSON), Some(contexts)) => Ok(contexts.as_object().unwrap().clone()),
+                _ => Err(crate::application::profile_service::ProfileError::NotFound),
+            }
+        }
+        async fn admission_of(
+            &self,
+            _: &CoreTenantId,
+            _: Option<&str>,
+            _: uuid::Uuid,
+        ) -> std::result::Result<
+            crate::application::profile_service::ProfileAdmission,
+            crate::application::profile_service::ProfileError,
+        > {
+            Err(crate::application::profile_service::ProfileError::NotFound)
+        }
+    }
+
+    /// ADR-140 Updates, 2026-12-13, D-b revised item 4 (d): an agent whose
+    /// definition names a profile, started on a wider one, runs on the
+    /// starter's bounded by the definition's, with only the bindings both
+    /// hold; a starter who does not own the definition's profile is refused.
+    /// A child whose definition names a narrower profile narrows its parent,
+    /// and its start event records the inherited bindings it left out.
+    #[tokio::test]
+    async fn a_definitions_profile_narrows_its_runs_and_a_childs_its_parent() {
+        let tenant_id = CoreTenantId::consumer();
+        let (wide, narrow) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let (mail_a, mail_b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let mut parent_agent = make_agent("bounded-parent", None, None);
+        parent_agent.manifest.spec.profile = Some(wide);
+        let mut child_agent = make_agent("bounded-child", None, None);
+        child_agent.manifest.spec.profile = Some(narrow);
+        let (service, _runtime, _repo, bus) =
+            refusal_service(&tenant_id, &[&parent_agent, &child_agent], &[]).await;
+        let mut events = bus.subscribe();
+        service.set_profiles(Arc::new(SomeProfiles(HashMap::from([
+            (
+                wide,
+                serde_json::json!({ "imap": [mail_a.to_string(), mail_b.to_string()] }),
+            ),
+            (narrow, serde_json::json!({ "imap": [mail_a.to_string()] })),
+        ]))));
+        let mut complaints = Vec::new();
+
+        // A starter on Narrow narrows the definition's Wide.
+        let parent = service
+            .start_execution(
+                parent_agent.id,
+                input_with(serde_json::json!({
+                    "tenant_id": tenant_id.as_str(),
+                    "profile": narrow.to_string()
+                })),
+                "test-ctx".to_string(),
+                Some(&the_person(&tenant_id)),
+            )
+            .await;
+        match &parent {
+            Ok(id) => {
+                let execution = service.get_execution_unscoped(*id).await.unwrap();
+                if execution.input.profile_chain().all() != vec![narrow, wide]
+                    || execution.input.input.get("contexts")
+                        != Some(&serde_json::json!({ "imap": [mail_a.to_string()] }))
+                {
+                    complaints.push(format!(
+                        "a start on Narrow of a definition on Wide was not their intersection: {}",
+                        execution.input.input
+                    ));
+                }
+            }
+            Err(e) => complaints.push(format!("the start on Narrow was refused: {e}")),
+        }
+
+        // A starter on no profile runs on the definition's.
+        match service
+            .start_execution(
+                parent_agent.id,
+                input_with(serde_json::json!({ "tenant_id": tenant_id.as_str() })),
+                "test-ctx".to_string(),
+                Some(&the_person(&tenant_id)),
+            )
+            .await
+        {
+            Ok(id) => {
+                let execution = service.get_execution_unscoped(id).await.unwrap();
+                if execution.input.profile_chain().all() != vec![wide] {
+                    complaints.push(format!(
+                        "a start on no profile did not run on the definition's: {}",
+                        execution.input.input
+                    ));
+                }
+            }
+            Err(e) => complaints.push(format!("a start on no profile was refused: {e}")),
+        }
+
+        // Someone who does not own the definition's profile is refused.
+        let mut someone_else = the_person(&tenant_id);
+        someone_else.sub = "someone-else".to_string();
+        match service
+            .start_execution(
+                parent_agent.id,
+                input_with(serde_json::json!({ "tenant_id": tenant_id.as_str() })),
+                "test-ctx".to_string(),
+                Some(&someone_else),
+            )
+            .await
+        {
+            Err(e)
+                if e.to_string()
+                    == format!(
+                        "Execution refused: {}",
+                        crate::domain::execution::PROFILE_GONE
+                    ) => {}
+            other => complaints.push(format!(
+                "a start by someone not owning the definition's profile was {other:?}"
+            )),
+        }
+
+        // A child on Narrow of a parent on Wide (and both mailboxes).
+        let wide_parent = service
+            .start_execution(
+                parent_agent.id,
+                input_with(serde_json::json!({
+                    "tenant_id": tenant_id.as_str(),
+                    "profile": wide.to_string()
+                })),
+                "test-ctx".to_string(),
+                Some(&the_person(&tenant_id)),
+            )
+            .await;
+        if let Ok(wide_parent) = wide_parent {
+            while events.try_recv().is_ok() {}
+            match service
+                .start_child_execution(
+                    child_agent.id,
+                    input_with(serde_json::json!({ "topic": "child" })),
+                    wide_parent,
+                )
+                .await
+            {
+                Ok(child) => {
+                    let execution = service.get_execution_unscoped(child).await.unwrap();
+                    if execution.input.profile_chain().all() != vec![wide, narrow]
+                        || execution.input.input.get("contexts")
+                            != Some(&serde_json::json!({ "imap": [mail_a.to_string()] }))
+                    {
+                        complaints.push(format!(
+                            "the child on Narrow did not narrow its parent on Wide: {}",
+                            execution.input.input
+                        ));
+                    }
+                    let mut recorded = None;
+                    while let Ok(event) = events.try_recv() {
+                        if let crate::infrastructure::event_bus::DomainEvent::Execution(
+                            ExecutionEvent::ExecutionStarted {
+                                execution_id,
+                                connections_dropped,
+                                ..
+                            },
+                        ) = event
+                        {
+                            if execution_id == child {
+                                recorded = Some(connections_dropped);
+                            }
+                        }
+                    }
+                    let expected = vec![crate::domain::execution::DroppedConnection {
+                        server: "imap".to_string(),
+                        binding_id: mail_b.to_string(),
+                        reason: crate::domain::execution::CONNECTION_NOT_IN_EVERY_PROFILE
+                            .to_string(),
+                    }];
+                    if recorded.as_ref() != Some(&expected) {
+                        complaints.push(format!(
+                            "the child's start event did not record the binding it left out: \
+                             {recorded:?}"
+                        ));
+                    }
+                }
+                Err(e) => complaints.push(format!("the child was refused: {e}")),
+            }
+        } else {
+            complaints.push(format!("the parent on Wide was refused: {wide_parent:?}"));
         }
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
     }
@@ -9264,6 +9482,7 @@ impl StandardExecutionService {
                 execution_id,
                 agent_id,
                 started_at: Utc::now(),
+                connections_dropped: Vec::new(),
             });
         // AEGIS ADR-136 G5b, G13a: the run's repository preparation, as rows
         // of the run's first agent execution (its root, or a workflow's first
@@ -10710,6 +10929,7 @@ impl ExecutionService for StandardExecutionService {
                 execution_id: child_execution_id,
                 agent_id,
                 started_at: Utc::now(),
+                connections_dropped: Vec::new(),
             });
 
         metrics::counter!("aegis_executions_total", "kind" => "child", "status" => "started")

@@ -4907,6 +4907,7 @@ async fn a_persons_tool_list_answers_the_context_tools_when_the_bound_listing_ti
             None,
             false,
             crate::domain::seal_session::AttestingCredential::Interactive,
+            None,
         ),
     )
     .await;
@@ -5009,6 +5010,7 @@ async fn an_api_keys_tool_list_answers_the_context_tools_when_the_bound_listing_
             crate::domain::seal_session::AttestingCredential::ApiKey {
                 profile: Some(profile),
             },
+            None,
         ),
     )
     .await;
@@ -5082,6 +5084,7 @@ async fn an_answered_bound_listing_still_adds_the_bound_servers_tools() {
             None,
             false,
             crate::domain::seal_session::AttestingCredential::Interactive,
+            None,
         )
         .await
         .unwrap();
@@ -5102,6 +5105,7 @@ async fn an_answered_bound_listing_still_adds_the_bound_servers_tools() {
             crate::domain::seal_session::AttestingCredential::ApiKey {
                 profile: Some(profile),
             },
+            None,
         )
         .await
         .unwrap();
