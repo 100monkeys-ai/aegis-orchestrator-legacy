@@ -384,3 +384,158 @@ async fn a_runs_only_tool_is_admitted_in_a_run_only_on_a_profile_listing_it() {
     let unlisted = attachment_read_in(&["aegis.task.list"], runtime()).await;
     assert!(not_in_profile(&unlisted), "{unlisted:?}");
 }
+
+// ---------------------------------------------------------------------------
+// A key's or connection's profile governs every tool, and a call's
+// `_meta.profile` only narrows it (ADR-140 Updates, 2026-12-13, D-b revised
+// item 1 (a)).
+// ---------------------------------------------------------------------------
+
+/// `USER`'s two profiles: "Fundraising", whose list names only
+/// `aegis.host_state.plan`, and "100monkeys", whose list names plan and
+/// apply.
+struct TwoProfiles {
+    fundraising: uuid::Uuid,
+    monkeys: uuid::Uuid,
+}
+
+impl TwoProfiles {
+    fn tools_of(&self, person: Option<&str>, id: uuid::Uuid) -> Result<&[&str], ProfileError> {
+        if person != Some(USER) {
+            return Err(ProfileError::NotFound);
+        }
+        if id == self.fundraising {
+            Ok(&[PLAN])
+        } else if id == self.monkeys {
+            Ok(&[PLAN, APPLY])
+        } else {
+            Err(ProfileError::NotFound)
+        }
+    }
+}
+
+#[async_trait]
+impl RunProfiles for TwoProfiles {
+    async fn name_of(&self, _: &TenantId, person: Option<&str>, id: uuid::Uuid) -> Option<String> {
+        self.tools_of(person, id).ok()?;
+        Some(if id == self.fundraising {
+            "Fundraising".to_string()
+        } else {
+            "100monkeys".to_string()
+        })
+    }
+    async fn contexts_of(
+        &self,
+        _: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<serde_json::Map<String, Value>, ProfileError> {
+        self.tools_of(person, id)?;
+        Ok(serde_json::Map::new())
+    }
+    async fn admission_of(
+        &self,
+        _: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<ProfileAdmission, ProfileError> {
+        let tools = self.tools_of(person, id)?;
+        Ok(ProfileAdmission {
+            tools: ToolAllowList(
+                tools
+                    .iter()
+                    .map(|t| ToolPattern::parse(t).unwrap())
+                    .collect(),
+            ),
+            families: vec![],
+        })
+    }
+}
+
+/// The gate harness over [`TwoProfiles`]; answers the harness and the
+/// profiles.
+async fn on_two_profiles() -> (Harness, uuid::Uuid, uuid::Uuid) {
+    let mut h = harness().await;
+    let (fundraising, monkeys) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    h.service = h.service.with_profiles(Arc::new(TwoProfiles {
+        fundraising,
+        monkeys,
+    }));
+    (h, fundraising, monkeys)
+}
+
+/// One call of `tool` on a session attested by an API key on `key`, its
+/// payload's `_meta.profile` naming `meta`.
+async fn keyed(
+    h: &Harness,
+    key: Option<uuid::Uuid>,
+    meta: Option<uuid::Uuid>,
+    tool: &str,
+) -> Result<Value, SealSessionError> {
+    let token = h
+        .session_by(
+            ExecutionId::new(),
+            crate::domain::seal_session::AttestingCredential::ApiKey { profile: key },
+        )
+        .await;
+    h.route_tool(
+        &token,
+        tool,
+        json!({ "name": "web" }),
+        meta.map(|profile| json!({ "profile": profile.to_string() })),
+    )
+    .await
+}
+
+/// A key on a profile, its call carrying no `_meta`, is governed by the
+/// key's profile for an `aegis` tool: one it lists is admitted, one it does
+/// not list is refused 403 `TOOL_NOT_IN_PROFILE`.
+#[tokio::test]
+async fn a_keys_profile_governs_an_aegis_tool_called_with_no_meta() {
+    let (h, fundraising, _) = on_two_profiles().await;
+    let refused = keyed(&h, Some(fundraising), None, APPLY).await;
+    assert!(
+        not_in_profile(&refused),
+        "a key on Fundraising, which does not list {APPLY}, was let through: {refused:?}"
+    );
+    assert_eq!(
+        refused.as_ref().err().map(|e| e.refusal().http_status),
+        Some(403)
+    );
+    let admitted = keyed(&h, Some(fundraising), None, PLAN).await;
+    assert!(
+        !not_in_profile(&admitted),
+        "a key on Fundraising, which lists {PLAN}, was refused it: {admitted:?}"
+    );
+}
+
+/// The coordinator's test: a key on "Fundraising" sending `_meta.profile`
+/// = "100monkeys" gets only Fundraising's tools. A tool in 100monkeys and
+/// not in Fundraising is refused; a tool in both is admitted.
+#[tokio::test]
+async fn a_meta_profile_only_narrows_the_keys_profile() {
+    let (h, fundraising, monkeys) = on_two_profiles().await;
+    let widened = keyed(&h, Some(fundraising), Some(monkeys), APPLY).await;
+    assert!(
+        not_in_profile(&widened),
+        "a key on Fundraising widened itself to {APPLY} by _meta.profile = 100monkeys: \
+         {widened:?}"
+    );
+    let both = keyed(&h, Some(fundraising), Some(monkeys), PLAN).await;
+    assert!(
+        !not_in_profile(&both),
+        "{PLAN}, in both profiles, was refused: {both:?}"
+    );
+    // Narrowing still narrows: a key on 100monkeys naming Fundraising.
+    let narrowed = keyed(&h, Some(monkeys), Some(fundraising), APPLY).await;
+    assert!(not_in_profile(&narrowed), "{narrowed:?}");
+}
+
+/// A caller with no profile at all (a key with none, no `_meta.profile`,
+/// no run) is unchanged by this step: no profile refuses it.
+#[tokio::test]
+async fn a_caller_with_no_profile_at_all_is_not_refused_by_a_profile() {
+    let (h, _, _) = on_two_profiles().await;
+    let answer = keyed(&h, None, None, APPLY).await;
+    assert!(!not_in_profile(&answer), "{answer:?}");
+}

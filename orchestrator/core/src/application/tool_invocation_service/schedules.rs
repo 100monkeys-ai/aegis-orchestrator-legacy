@@ -334,7 +334,7 @@ fn arguments<T: serde::de::DeserializeOwned>(tool_name: &str, args: &Value) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::super::approval_gate_tests::{harness, Harness, USER};
+    use super::super::approval_gate_tests::{harness, Harness, RUN_PROFILE, USER};
     use super::*;
     use crate::application::ports::{
         ScheduleEnginePort, TemporalScheduleDescription, TemporalScheduleSpec,
@@ -642,6 +642,61 @@ mod tests {
             ],
             "a schedule's contexts were not the call's, else its _meta.contexts on a session \
              with no record"
+        );
+    }
+
+    /// ADR-140 Updates, 2026-12-13, D-b revised item 1 (f): a schedule
+    /// created inside a run on a profile, naming neither `profile` nor
+    /// `contexts`, starts its runs on the run's profile.
+    #[tokio::test]
+    async fn a_schedule_created_in_a_profiled_run_inherits_the_runs_profile() {
+        /// `RUN_PROFILE`, its list naming `aegis.schedule.create`.
+        struct RunProfile;
+        #[async_trait::async_trait]
+        impl crate::application::profile_service::RunProfiles for RunProfile {
+            async fn contexts_of(
+                &self,
+                _: &TenantId,
+                _: Option<&str>,
+                _: uuid::Uuid,
+            ) -> Result<
+                serde_json::Map<String, Value>,
+                crate::application::profile_service::ProfileError,
+            > {
+                Ok(serde_json::Map::new())
+            }
+            async fn admission_of(
+                &self,
+                _: &TenantId,
+                _: Option<&str>,
+                _: uuid::Uuid,
+            ) -> Result<
+                crate::application::profile_service::ProfileAdmission,
+                crate::application::profile_service::ProfileError,
+            > {
+                Ok(crate::application::profile_service::ProfileAdmission {
+                    tools: crate::domain::profile::ToolAllowList(vec![
+                        crate::domain::profile::ToolPattern::parse("aegis.schedule.create")
+                            .unwrap(),
+                    ]),
+                    families: vec![],
+                })
+            }
+        }
+        let (mut h, schedules) = with_schedules().await;
+        h.service = h.service.with_profiles(Arc::new(RunProfile));
+        let run = h.session_for(h.profiled_execution).await;
+        let made = h
+            .route_tool(&run, "aegis.schedule.create", draft(json!({})), None)
+            .await
+            .expect("create answers");
+        let id = made["schedule"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no schedule made: {made}"));
+        assert_eq!(
+            stored(&schedules, id).await.profile_id,
+            Some(uuid::Uuid::parse_str(RUN_PROFILE).unwrap()),
+            "a schedule created in a profiled run did not inherit the run's profile"
         );
     }
 
