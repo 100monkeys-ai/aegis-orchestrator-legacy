@@ -144,28 +144,30 @@ impl ToolInvocationService {
         caller_identity: Option<&UserIdentity>,
         scope: &TenantScope,
         call_contexts: Option<&ExecutionContexts>,
-        // The call's `_meta.profile` (AEGIS ADR-140 D12), which a `create`
+        // The profile the call carries (AEGIS ADR-140 D7): a run's record's,
+        // else the call's `_meta.profile` or its key's, which a `create`
         // carrying neither `profile` nor `contexts` takes before the
-        // contexts it resolved into.
-        call_profile: Option<uuid::Uuid>,
+        // contexts it resolved into; a schedule made inside a profiled run
+        // starts its runs on the run's profile (ADR-140 Updates,
+        // 2026-12-13, D-b revised item 1 (f)).
+        run_profile: Option<uuid::Uuid>,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         let tenant = Self::enforce_tenant_arg(args, scope)?;
         if tool_name == "aegis.schedule.create"
             && args.get("contexts").is_none()
             && args.get("profile").is_none()
-            && (call_contexts.is_some() || call_profile.is_some())
         {
-            // S7: a session whose execution has a record ignores the
-            // call's `_meta.contexts`, and its `_meta.profile`.
-            let has_record = self
-                .execution_service
-                .get_execution_unscoped(execution_id)
-                .await
-                .is_ok();
-            if !has_record {
-                if let Some(profile) = call_profile {
-                    args["profile"] = json!(profile.to_string());
-                } else if let Some(contexts) = call_contexts {
+            if let Some(profile) = run_profile {
+                args["profile"] = json!(profile.to_string());
+            } else if let Some(contexts) = call_contexts {
+                // S7: a session whose execution has a record ignores the
+                // call's `_meta.contexts`.
+                let has_record = self
+                    .execution_service
+                    .get_execution_unscoped(execution_id)
+                    .await
+                    .is_ok();
+                if !has_record {
                     args["contexts"] = contexts_value(contexts);
                 }
             }

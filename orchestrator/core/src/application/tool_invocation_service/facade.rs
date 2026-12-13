@@ -967,7 +967,15 @@ impl ToolInvocationService {
 
         // 4b2. Zaru ADR-0071 D1 (c), D2, D3: a call acting as its person
         // reaches a connection only as the credential that attested its
-        // session allows; refused before anything runs otherwise.
+        // session allows; refused before anything runs otherwise. The
+        // profile of the API key or MCP connection that attested it governs
+        // every tool of the call, and the call's own `_meta.profile` or
+        // `_meta.contexts` only narrows it (AEGIS ADR-140 Updates,
+        // 2026-12-13, D-b revised item 1 (a)).
+        let key_profile = match (acts_as_person, session.attested_by) {
+            (true, crate::domain::seal_session::AttestingCredential::ApiKey { profile }) => profile,
+            _ => None,
+        };
         let (call_profile, call_contexts) = match (acts_as_person, session.user_id.as_deref()) {
             (true, Some(user_id)) => {
                 self.bound_by_attestation(
@@ -1078,6 +1086,7 @@ impl ToolInvocationService {
                 call_contexts.as_ref(),
                 call_conversation.as_deref(),
                 call_profile,
+                key_profile,
             )
             .await;
         self.settle_secret_hold(&tenant_id, secret_hold, &result)
@@ -1120,11 +1129,15 @@ impl ToolInvocationService {
     /// connection family the person has connected; a family not connected,
     /// or not served by the node, is left to [`Self::admit_person_connection`].
     ///
-    /// - An API key reaches a connection only through the profile the call
-    ///   names, else the key's own (which then stands for the call's, so
-    ///   its bindings and its tools bound the call), or bindings the call
-    ///   chose; a family none of them names is refused with D1 (e)'s key
-    ///   sentence and `needs` naming the Profiles page.
+    /// - An API key (or MCP connection) on a profile is bounded by it for
+    ///   every tool (AEGIS ADR-140 Updates, 2026-12-13, D-b revised item 1
+    ///   (a)): a call naming no profile and choosing no binding takes the
+    ///   key's profile and its bindings; a call's `_meta.profile` or
+    ///   `_meta.contexts` keeps only the bindings the key's profile chose
+    ///   too. Its tools are admitted by both at the profile check.
+    /// - An API key reaches a connection only through those bindings; a
+    ///   family none of them names is refused with D1 (e)'s key sentence
+    ///   and `needs` naming the Profiles page.
     /// - The person's own chat turn (the person's session token, a call
     ///   carrying the turn's choice in `_meta.contexts`) that chose nothing
     ///   for the family is refused with the sentence for a family connected
@@ -1152,6 +1165,28 @@ impl ToolInvocationService {
         };
         use crate::domain::execution::ServerChoice;
         use crate::domain::seal_session::{AttestingCredential, RefusalNeeds};
+        let (call_profile, call_contexts) = match attested_by {
+            AttestingCredential::ApiKey {
+                profile: Some(key_profile),
+            } => {
+                let key_contexts = self
+                    .profile_contexts(tenant_id, Some(user_id), key_profile)
+                    .await?;
+                let chose_binding = call_contexts.as_ref().is_some_and(|contexts| {
+                    contexts
+                        .servers()
+                        .any(|(_, choice)| matches!(choice, ServerChoice::Bindings(_)))
+                });
+                match call_profile {
+                    None if !chose_binding => (Some(key_profile), Some(key_contexts)),
+                    _ => (
+                        call_profile,
+                        Some(call_contexts.unwrap_or_default().narrowed_by(&key_contexts)),
+                    ),
+                }
+            }
+            _ => (call_profile, call_contexts),
+        };
         let Some(key) = connection_key(tool_name, &self.remote_tool_servers) else {
             return Ok((call_profile, call_contexts));
         };
@@ -1168,22 +1203,7 @@ impl ToolInvocationService {
                 .is_none_or(|contexts| contexts.server(key) == ServerChoice::NotGiven)
         };
         match attested_by {
-            AttestingCredential::ApiKey { profile } => {
-                let chose_binding = call_contexts.as_ref().is_some_and(|contexts| {
-                    contexts
-                        .servers()
-                        .any(|(_, choice)| matches!(choice, ServerChoice::Bindings(_)))
-                });
-                let (call_profile, call_contexts) = match (call_profile, profile) {
-                    (None, Some(profile)) if !chose_binding => (
-                        Some(profile),
-                        Some(
-                            self.profile_contexts(tenant_id, Some(user_id), profile)
-                                .await?,
-                        ),
-                    ),
-                    _ => (call_profile, call_contexts),
-                };
+            AttestingCredential::ApiKey { .. } => {
                 if not_given(&call_contexts) {
                     return Err(super::gateway::binding_required_needing(
                         KEY_REACHES_NONE.to_string(),
@@ -1497,6 +1517,7 @@ impl ToolInvocationService {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -1531,6 +1552,11 @@ impl ToolInvocationService {
         // The profile the call names in its payload's `_meta.profile` (AEGIS
         // ADR-140 D12); `None` on every path but the invoke route's.
         call_profile: Option<uuid::Uuid>,
+        // The profile of the API key or MCP connection that attested the
+        // call's session, which governs every tool beside the call's own
+        // (AEGIS ADR-140 Updates, 2026-12-13, D-b revised item 1 (a));
+        // `None` on every path but the invoke route's.
+        key_profile: Option<uuid::Uuid>,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         // Convenience binding for code paths that only need the authenticated
         // tenant — agent lookups, judge spawning, gateway forwarding, etc.
@@ -1625,10 +1651,23 @@ impl ToolInvocationService {
         // tools' mailbox admission and the gate: a governed tool the
         // profile does not admit is refused, read from the profile as it
         // stands now, and nothing is written for it.
+        // A key's or connection's profile is checked beside the call's: a
+        // tool is admitted only when both admit it, so the call's
+        // `_meta.profile` only narrows the key's (AEGIS ADR-140 Updates,
+        // 2026-12-13, D-b revised item 1 (a)).
         let run_profile = self
             .profile_of_call(execution_id, call_profile, caller_identity)
             .await;
-        if let Some((profile, person, in_run)) = &run_profile {
+        let key_check = key_profile
+            .filter(|key| run_profile.as_ref().map(|(profile, _, _)| profile) != Some(key))
+            .map(|key| {
+                (
+                    key,
+                    crate::application::execution::person_sub(caller_identity),
+                    false,
+                )
+            });
+        for (profile, person, in_run) in run_profile.iter().chain(key_check.iter()) {
             if let Err(refused) = self
                 .admit_by_profile(
                     tenant_id,
@@ -1911,7 +1950,6 @@ impl ToolInvocationService {
                 call_contexts,
                 started_conversation.as_deref(),
                 run_profile,
-                call_profile,
             )
             .await;
         if let (Some(approval_id), Some(approvals)) = (auto_allowed, &self.tool_approval_service) {
@@ -1977,7 +2015,6 @@ impl ToolInvocationService {
             // The stored profile is the call's, as its `_meta.profile` was
             // (AEGIS ADR-140 D6, D12).
             profile,
-            profile,
         )
         .await
     }
@@ -2004,13 +2041,11 @@ impl ToolInvocationService {
         // Update of 2026-10-07 (2), clauses 3 and 3b); `None` for every other
         // tool, inside an execution with a record, and on an approved re-run.
         started_conversation: Option<&str>,
-        // The profile the call carries (the run's, else its `_meta.profile`),
-        // which a starting tool choosing nothing itself starts its run on
-        // (AEGIS ADR-140 D6).
-        run_profile: Option<uuid::Uuid>,
-        // The call's own `_meta.profile` (D12), which `aegis.schedule.create`
+        // The profile the call carries (the run's, else its `_meta.profile`
+        // or its key's), which a starting tool choosing nothing itself
+        // starts its run on (AEGIS ADR-140 D6), and `aegis.schedule.create`
         // takes as it takes `_meta.contexts`.
-        call_profile: Option<uuid::Uuid>,
+        run_profile: Option<uuid::Uuid>,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         let tenant_id = &tenant_scope.authenticated_tenant;
 
@@ -2313,7 +2348,6 @@ impl ToolInvocationService {
                 started_conversation,
                 call_contexts,
                 run_profile,
-                call_profile,
             )
             .await;
         if let Some(result) = aegis_result {
@@ -3487,7 +3521,6 @@ impl ToolInvocationService {
         // S7), which `aegis.schedule.create` takes when it carries none.
         call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
         run_profile: Option<uuid::Uuid>,
-        call_profile: Option<uuid::Uuid>,
     ) -> Option<Result<ToolInvocationResult, SealSessionError>> {
         // ADR-126, Update of 2026-10-07 (2), clauses 3 and 3a: a starting
         // tool's handler keeps, from its `args`, only the conversation
@@ -3562,7 +3595,7 @@ impl ToolInvocationService {
                     caller_identity,
                     tenant_scope,
                     call_contexts,
-                    call_profile,
+                    run_profile,
                 )
                 .await,
             );
