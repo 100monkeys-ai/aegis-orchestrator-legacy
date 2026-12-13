@@ -57,6 +57,9 @@ impl From<vaultrs::error::ClientError> for SecretsError {
 /// (dropped SYNs, dead route, frozen TLS handshake) would hang lease
 /// generation, renewal, revocation, and namespace operations indefinitely.
 /// Use a single helper so every call site applies the same bounded budget.
+/// Ciphertexts per Transit `batch_input` request.
+const TRANSIT_BATCH_SIZE: usize = 128;
+
 fn vault_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -529,6 +532,88 @@ impl SecretStore for OpenBaoSecretStore {
         base64::engine::general_purpose::STANDARD
             .decode(&resp.plaintext)
             .map_err(|e| SecretsError::TransitError(format!("Base64 decode failed: {e}")))
+    }
+
+    /// Transit's `batch_input`: up to [`TRANSIT_BATCH_SIZE`] ciphertexts per
+    /// `POST /v1/transit/decrypt/{key}`. vaultrs 0.7 sends no batch, so this
+    /// is the raw request, with the client's token and namespace.
+    async fn transit_decrypt_batch(
+        &self,
+        key_name: &str,
+        ciphertexts: &[String],
+    ) -> Result<Vec<Vec<u8>>, SecretsError> {
+        let (address, token, namespace) = {
+            let client = self.client.read().await;
+            let settings = client.settings();
+            (
+                settings.address.clone(),
+                settings.token.clone(),
+                settings.namespace.clone(),
+            )
+        };
+        let url = format!("{address}v1/transit/decrypt/{key_name}");
+        let http = vault_http_client();
+        let mut opened = Vec::with_capacity(ciphertexts.len());
+        for chunk in ciphertexts.chunks(TRANSIT_BATCH_SIZE) {
+            let body = serde_json::json!({
+                "batch_input": chunk
+                    .iter()
+                    .map(|c| serde_json::json!({ "ciphertext": c }))
+                    .collect::<Vec<_>>(),
+            });
+            let mut request = http.post(&url).header("X-Vault-Token", &token).json(&body);
+            if let Some(namespace) = &namespace {
+                request = request.header("X-Vault-Namespace", namespace);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|e| SecretsError::TransitError(format!("Decrypt failed: {e}")))?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(SecretsError::TransitError(format!(
+                    "Decrypt failed: batch answered {status}"
+                )));
+            }
+            let answer: serde_json::Value = response
+                .json()
+                .await
+                .map_err(|e| SecretsError::TransitError(format!("Decrypt failed: {e}")))?;
+            let results = answer
+                .pointer("/data/batch_results")
+                .and_then(|r| r.as_array())
+                .filter(|r| r.len() == chunk.len())
+                .ok_or_else(|| {
+                    SecretsError::TransitError(
+                        "Decrypt failed: batch answer does not match its input".to_string(),
+                    )
+                })?;
+            for result in results {
+                if let Some(error) = result.get("error").and_then(|e| e.as_str()) {
+                    if !error.is_empty() {
+                        return Err(SecretsError::TransitError(format!(
+                            "Decrypt failed: {error}"
+                        )));
+                    }
+                }
+                let plaintext = result
+                    .get("plaintext")
+                    .and_then(|p| p.as_str())
+                    .ok_or_else(|| {
+                        SecretsError::TransitError(
+                            "Decrypt failed: batch result without plaintext".to_string(),
+                        )
+                    })?;
+                opened.push(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(plaintext)
+                        .map_err(|e| {
+                            SecretsError::TransitError(format!("Base64 decode failed: {e}"))
+                        })?,
+                );
+            }
+        }
+        Ok(opened)
     }
 
     /// Create an OpenBao namespace for per-tenant secret isolation (ADR-056).
