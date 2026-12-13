@@ -12,6 +12,19 @@ const STARTING_TOOLS: [&str; 5] = [
     "aegis.workflow.run",
 ];
 
+/// The tools that start a run or store a profile on a run or schedule: a
+/// call of one may name no profile other than the one it runs under.
+const PROFILE_STORING_TOOLS: [&str; 8] = [
+    "aegis.task.execute",
+    "aegis.agent.generate",
+    "aegis.execute.intent",
+    "aegis.workflow.generate",
+    "aegis.workflow.run",
+    "aegis.goal.create",
+    "aegis.schedule.create",
+    "aegis.schedule.update",
+];
+
 /// A call's conversation as the gate and a starting tool each take it
 /// (ADR-126, Update of 2026-10-07 (2), clauses 2, 3, 3a, 3b and 3d).
 struct CallConversation {
@@ -1709,6 +1722,35 @@ impl ToolInvocationService {
                 return Err(refused.into_error(*profile, *in_run));
             }
         }
+        // A call that starts a run or stores a profile may not name a
+        // profile other than the one it runs under: the key's or
+        // connection's, and the run's when made in a profiled run. A run or
+        // schedule keeps one profile, so naming another would replace the
+        // governing one instead of narrowing it. Refused before anything is
+        // stored, held or asked.
+        if PROFILE_STORING_TOOLS.contains(&tool_name.as_str()) {
+            let governing: Vec<uuid::Uuid> = key_profile
+                .into_iter()
+                .chain(
+                    run_profile
+                        .as_ref()
+                        .filter(|(_, _, in_run)| *in_run)
+                        .map(|(profile, _, _)| *profile),
+                )
+                .collect();
+            if let Some(sentence) = self
+                .another_profile_named(tenant_id, caller_identity, &governing, call_profile, &args)
+                .await
+            {
+                self.publish_invocation_failed(
+                    invocation_id,
+                    execution_id,
+                    *agent_id,
+                    sentence.clone(),
+                );
+                return Err(SealSessionError::InvalidArguments(sentence));
+            }
+        }
         let run_profile = run_profile.map(|(profile, _, _)| profile);
 
         // --- A gated mail tool's mailbox, admitted before the gate (AEGIS
@@ -2637,6 +2679,52 @@ impl ToolInvocationService {
                 )
             }),
         }
+    }
+
+    /// The refusal of a call naming a profile other than one it runs under
+    /// (`governing`): its `_meta.profile`, or its `profile` argument (a
+    /// value that is not one profile id names none); `None` when it names
+    /// none, or only governing ones, or nothing governs it.
+    async fn another_profile_named(
+        &self,
+        tenant_id: &TenantId,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
+        governing: &[uuid::Uuid],
+        call_profile: Option<uuid::Uuid>,
+        args: &Value,
+    ) -> Option<String> {
+        let argument = args
+            .get(crate::domain::execution::PROFILE_INPUT_KEY)
+            .map(|value| crate::domain::execution::read_profile_value(value).ok());
+        let named: Vec<Option<uuid::Uuid>> =
+            call_profile.map(Some).into_iter().chain(argument).collect();
+        let (named, runs_under) = governing.iter().find_map(|runs_under| {
+            named
+                .iter()
+                .find(|named| **named != Some(*runs_under))
+                .map(|named| (*named, *runs_under))
+        })?;
+        let person = crate::application::execution::person_sub(caller_identity);
+        let name = |id: uuid::Uuid| {
+            let person = person.clone();
+            async move {
+                let name = match self.run_profiles.as_ref() {
+                    Some(profiles) => profiles.name_of(tenant_id, person.as_deref(), id).await,
+                    None => None,
+                };
+                name.unwrap_or_else(|| id.to_string())
+            }
+        };
+        let runs_under = name(runs_under).await;
+        let named = match named {
+            Some(id) => format!("names profile '{}'", name(id).await),
+            None => "names no profile".to_string(),
+        };
+        Some(format!(
+            "This call {named}, but it runs under profile '{runs_under}'; a run or schedule \
+             it starts would keep only one of them. Leave the profile out, or name \
+             '{runs_under}'."
+        ))
     }
 
     /// A conversation call's `contexts` from its profile (AEGIS ADR-140 D6,
