@@ -9,12 +9,14 @@
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::Subcommand;
-use serde_json::Value;
+use serde_json::{json, Value};
 
+use crate::commands::edge::spoke::{refused, session};
+use crate::commands::secret::{call_and_wait, Outcome};
 use crate::daemon::seal_client::SealSession;
-use crate::output::OutputFormat;
+use crate::output::{render_serialized, OutputFormat};
 
 /// Which declared state a command acts on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +49,24 @@ pub enum StateCommand {
     },
 }
 
+impl Family {
+    /// The tool `verb` names in this family.
+    fn tool(self, verb: &str) -> String {
+        match self {
+            Family::Host => format!("aegis.host_state.{verb}"),
+            Family::Provider => format!("aegis.provider_state.{verb}"),
+        }
+    }
+
+    /// The command, as the person types it.
+    fn command(self) -> &'static str {
+        match self {
+            Family::Host => "aegis host-state",
+            Family::Provider => "aegis provider-state",
+        }
+    }
+}
+
 /// Run `cmd` for `family` on `session`, polling a gated call's card every
 /// `every`; the tool's answer, or the run's record once approved.
 pub(crate) async fn act(
@@ -55,19 +75,133 @@ pub(crate) async fn act(
     cmd: StateCommand,
     every: Duration,
 ) -> Result<Value> {
-    let _ = (session, family, cmd, every);
-    anyhow::bail!("not built yet")
+    let (verb, name, wait) = match cmd {
+        StateCommand::List => ("list", None, None),
+        StateCommand::Get { name } => ("get", Some(name), None),
+        StateCommand::Plan { name, wait_seconds } => ("plan", Some(name), Some(wait_seconds)),
+        StateCommand::Apply { name, wait_seconds } => ("apply", Some(name), Some(wait_seconds)),
+    };
+    let tool = family.tool(verb);
+    let arguments = match name {
+        Some(name) => json!({ "name": name }),
+        None => json!({}),
+    };
+    let Some(wait) = wait else {
+        let answer = session.call_tool(&tool, arguments).await?;
+        refused(&tool, &answer)?;
+        return Ok(answer);
+    };
+    match call_and_wait(session, &tool, arguments, Duration::from_secs(wait), every).await? {
+        Outcome::Done(result) => {
+            refused(&tool, &result)?;
+            Ok(result)
+        }
+        Outcome::Failed(error) => bail!("Approved, and it failed: {error}"),
+        Outcome::Declined => bail!("Declined in Zaru. Nothing was changed."),
+        Outcome::Expired => bail!("The request expired unanswered. Nothing was changed."),
+    }
 }
 
-/// What `answer` shows, one line each.
+/// What `answer` shows, one line each: a listing's states, a state, or a
+/// run's hosts (a host state) or resources (a provider state).
 pub(crate) fn lines(family: Family, answer: &Value) -> Vec<String> {
-    let _ = (family, answer);
-    Vec::new()
+    let (many, one) = match family {
+        Family::Host => ("host_states", "host_state"),
+        Family::Provider => ("provider_states", "provider_state"),
+    };
+    if let Some(all) = answer.get(many).and_then(Value::as_array) {
+        return all.iter().map(|s| state_line(family, s)).collect();
+    }
+    if let Some(state) = answer.get(one) {
+        let mut lines = vec![state_line(family, state)];
+        if let Some(yaml) = state.get("manifest_yaml").and_then(Value::as_str) {
+            lines.extend(yaml.lines().map(|l| format!("  {l}")));
+        }
+        return lines;
+    }
+    match family {
+        Family::Host => host_lines(answer),
+        Family::Provider => resource_lines(answer),
+    }
+}
+
+fn state_line(family: Family, s: &Value) -> String {
+    let f = |k: &str| s.get(k).and_then(Value::as_str).unwrap_or("-").to_string();
+    let version = s.get("version").and_then(Value::as_i64).unwrap_or(0);
+    let resources = s.get("resources").and_then(Value::as_u64).unwrap_or(0);
+    match family {
+        Family::Host => format!(
+            "{}  v{version}  {}  {resources} resources",
+            f("name"),
+            f("status")
+        ),
+        Family::Provider => format!(
+            "{}  v{version}  {}  {}  {resources} resources",
+            f("name"),
+            f("status"),
+            f("provider")
+        ),
+    }
+}
+
+/// Each host's outcome, then each host skipped.
+fn host_lines(run: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    for host in run["hosts"].as_array().into_iter().flatten() {
+        let node = host["node_id"].as_str().unwrap_or("?");
+        if host["ok"].as_bool() == Some(true) {
+            let changed = host["report"]["changed"].as_u64().unwrap_or(0);
+            lines.push(format!("{node}: ok ({changed} changed)"));
+        } else {
+            let error = host["error"].as_str().unwrap_or("failed");
+            lines.push(format!("{node}: failed: {error}"));
+        }
+    }
+    for skipped in run["skipped"].as_array().into_iter().flatten() {
+        // `(node_id, reason)`, as the run serialises it.
+        lines.push(format!(
+            "{}: skipped: {}",
+            skipped[0].as_str().unwrap_or("?"),
+            skipped[1].as_str().unwrap_or("")
+        ));
+    }
+    lines
+}
+
+/// Each resource's status, then its difference indented.
+fn resource_lines(run: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    for resource in run["resources"].as_array().into_iter().flatten() {
+        lines.push(format!(
+            "{}: {}",
+            resource["id"].as_str().unwrap_or("?"),
+            resource["status"].as_str().unwrap_or("?")
+        ));
+        for line in resource["diff"].as_str().unwrap_or_default().lines() {
+            lines.push(format!("  {line}"));
+        }
+    }
+    lines
 }
 
 /// A finished plan or apply: an error when a host or resource failed.
 pub(crate) fn outcome(family: Family, answer: &Value) -> Result<()> {
-    let _ = (family, answer);
+    match family {
+        Family::Host => {
+            let hosts = answer["hosts"].as_array().map_or(0, Vec::len);
+            let failed = answer["failed_hosts"].as_u64().unwrap_or(0);
+            if failed > 0 {
+                bail!("{failed} of {hosts} hosts failed");
+            }
+        }
+        Family::Provider => {
+            let resources = answer["resources"].as_array().map_or(0, Vec::len);
+            let failed = answer["failed"].as_u64().unwrap_or(0);
+            if failed > 0 {
+                bail!("{failed} of {resources} resources failed");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -78,8 +212,31 @@ pub async fn run(
     port: u16,
     output: OutputFormat,
 ) -> Result<()> {
-    let _ = (family, cmd, host, port, output);
-    anyhow::bail!("not built yet")
+    let ran = matches!(cmd, StateCommand::Plan { .. } | StateCommand::Apply { .. });
+    // An apply changes the workspace's hosts or provider objects: it acts
+    // only where the person named, never on the stored choice.
+    let workspace = if matches!(cmd, StateCommand::Apply { .. }) {
+        crate::auth::explicit_workspace(&format!("{} apply", family.command()))?
+    } else {
+        crate::auth::selected_workspace()?
+    };
+    let session = session(host, port, workspace).await?;
+    let answer = act(&session, family, cmd, Duration::from_secs(5)).await?;
+    if output.is_structured() {
+        render_serialized(output, &answer)?;
+    } else {
+        let lines = lines(family, &answer);
+        if lines.is_empty() && !ran {
+            println!("None in this workspace.");
+        }
+        for line in lines {
+            println!("{line}");
+        }
+    }
+    if ran {
+        outcome(family, &answer)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -89,7 +246,6 @@ mod tests {
     use aegis_orchestrator_core::infrastructure::seal::envelope::SealEnvelope;
     use base64::Engine;
     use clap::Parser;
-    use serde_json::json;
     use std::sync::{Arc, Mutex};
 
     #[derive(Parser)]
