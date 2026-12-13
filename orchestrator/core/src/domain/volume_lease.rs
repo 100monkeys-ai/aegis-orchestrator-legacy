@@ -97,3 +97,46 @@ pub trait VolumeLeaseRepository: Send + Sync {
     /// storage: it has drained since then, or no live holder remains.
     async fn drained_since(&self, volume: VolumeId, asked: StoreInstant) -> anyhow::Result<bool>;
 }
+
+/// How a volume's writes go on this host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteMode {
+    /// This host holds the lease at this epoch, and nobody has asked for a
+    /// drain: writes may be queued.
+    WriteBack(LeaseEpoch),
+    /// Another host holds it, it could not be had, or a drain is asked for:
+    /// every write goes straight to storage.
+    WriteThrough,
+}
+
+/// The fence's answer before a flush (ruling (a), 2026-12-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fence {
+    /// This host holds the lease at the epoch, by the store's clock and its
+    /// own: flush, with requests that end by `until`.
+    Held { until: std::time::Instant },
+    /// Another host holds it, or it could not be confirmed: nothing may be
+    /// flushed under the epoch. The queue is dropped and the loss answered
+    /// as EIO; it is never written late over another holder's work.
+    Lost,
+}
+
+/// What the write-back queue needs of this host's volume leases.
+#[async_trait::async_trait]
+pub trait WriteBackLease: Send + Sync {
+    /// How `volume`'s new writes go now.
+    fn mode(&self, volume: VolumeId) -> WriteMode;
+    /// The fence before a flush under `epoch`.
+    async fn fence(&self, volume: VolumeId, epoch: LeaseEpoch) -> Fence;
+    /// This host's queue of `volume` is empty (`true`) or holds writes.
+    fn set_drained(&self, volume: VolumeId, drained: bool);
+}
+
+/// What the volume leases tell the write-back queue.
+#[async_trait::async_trait]
+pub trait LeaseListener: Send + Sync {
+    /// Another host asked for `volume` to be drained.
+    fn wanted(&self, volume: VolumeId);
+    /// `volume`'s lease is about to be released: drain it first.
+    async fn releasing(&self, volume: VolumeId);
+}

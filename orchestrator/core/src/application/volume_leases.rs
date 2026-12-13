@@ -36,7 +36,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 use crate::domain::volume::VolumeId;
-use crate::domain::volume_lease::{LeaseEpoch, LeaseHolder, StoreInstant, VolumeLeaseRepository};
+pub use crate::domain::volume_lease::{Fence, WriteMode};
+use crate::domain::volume_lease::{
+    LeaseEpoch, LeaseHolder, LeaseListener, StoreInstant, VolumeLeaseRepository, WriteBackLease,
+};
 
 /// How long a lease is granted for.
 pub const VOLUME_LEASE_TTL: Duration = Duration::from_secs(30);
@@ -51,29 +54,6 @@ pub const BUSY_RENEWAL: Duration = Duration::from_secs(2);
 
 /// How often a host waiting on a drain asks whether it has run.
 const DRAIN_POLL: Duration = Duration::from_millis(250);
-
-/// How a volume's writes go.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WriteMode {
-    /// This host holds the lease at this epoch, and nobody has asked for a
-    /// drain: writes may be queued.
-    WriteBack(LeaseEpoch),
-    /// Another host holds it, it could not be had, or a drain is asked for:
-    /// every write goes straight to storage.
-    WriteThrough,
-}
-
-/// The fence's answer before a flush (ruling (a), 2026-12-13).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fence {
-    /// This host holds the lease at the epoch, by the store's clock and its
-    /// own: flush, with requests that end by `until`.
-    Held { until: Instant },
-    /// Another host holds it, or it could not be confirmed: nothing may be
-    /// flushed under the epoch. The queue is dropped and the loss answered
-    /// as EIO; it is never written late over another holder's work.
-    Lost,
-}
 
 #[derive(Debug)]
 struct Entered {
@@ -106,10 +86,6 @@ impl Default for Entered {
     }
 }
 
-/// Called with a volume whose drain was asked for, so its queue drains at
-/// once instead of at its next threshold.
-pub type OnWanted = Arc<dyn Fn(VolumeId) + Send + Sync>;
-
 pub struct VolumeLeases {
     repository: Arc<dyn VolumeLeaseRepository>,
     holder: LeaseHolder,
@@ -117,7 +93,7 @@ pub struct VolumeLeases {
     margin: Duration,
     volumes: Mutex<HashMap<VolumeId, Entered>>,
     wake: Notify,
-    on_wanted: OnceLock<OnWanted>,
+    listener: OnceLock<Arc<dyn LeaseListener>>,
 }
 
 impl VolumeLeases {
@@ -138,7 +114,7 @@ impl VolumeLeases {
             margin,
             volumes: Mutex::new(HashMap::new()),
             wake: Notify::new(),
-            on_wanted: OnceLock::new(),
+            listener: OnceLock::new(),
         }
     }
 
@@ -146,10 +122,10 @@ impl VolumeLeases {
         self.holder
     }
 
-    /// Call `on_wanted` with each volume whose drain is asked for. Set once,
-    /// by the write-back queue.
-    pub fn on_wanted(&self, on_wanted: OnWanted) {
-        let _ = self.on_wanted.set(on_wanted);
+    /// Tell `listener` of every drain asked for and every lease about to be
+    /// released. Set once, by the write-back queue.
+    pub fn listen(&self, listener: Arc<dyn LeaseListener>) {
+        let _ = self.listener.set(listener);
     }
 
     /// A registration of `volume` arrived on this host.
@@ -279,8 +255,8 @@ impl VolumeLeases {
                     }
                 };
                 if newly_wanted {
-                    if let Some(on_wanted) = self.on_wanted.get() {
-                        on_wanted(volume);
+                    if let Some(listener) = self.listener.get() {
+                        listener.wanted(volume);
                     }
                 }
                 if not_held {
@@ -288,6 +264,10 @@ impl VolumeLeases {
                 }
             } else {
                 if let Some(epoch) = held {
+                    // What is queued under the lease goes to storage first.
+                    if let Some(listener) = self.listener.get() {
+                        listener.releasing(volume).await;
+                    }
                     if let Err(error) = self.repository.release(volume, self.holder, epoch).await {
                         // It runs out by itself.
                         tracing::warn!(%volume, %error, "volume lease not released");
@@ -455,6 +435,21 @@ impl VolumeLeases {
     }
 }
 
+#[async_trait::async_trait]
+impl WriteBackLease for VolumeLeases {
+    fn mode(&self, volume: VolumeId) -> WriteMode {
+        VolumeLeases::mode(self, volume)
+    }
+
+    async fn fence(&self, volume: VolumeId, epoch: LeaseEpoch) -> Fence {
+        VolumeLeases::fence(self, volume, epoch).await
+    }
+
+    fn set_drained(&self, volume: VolumeId, drained: bool) {
+        VolumeLeases::set_drained(self, volume, drained)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,6 +481,16 @@ mod tests {
             WriteMode::WriteBack(epoch) => epoch,
             WriteMode::WriteThrough => panic!("expected the lease, got write-through"),
         }
+    }
+
+    struct Seen(Arc<Mutex<Vec<VolumeId>>>);
+
+    #[async_trait::async_trait]
+    impl LeaseListener for Seen {
+        fn wanted(&self, volume: VolumeId) {
+            self.0.lock().push(volume);
+        }
+        async fn releasing(&self, _volume: VolumeId) {}
     }
 
     #[tokio::test]
@@ -602,8 +607,7 @@ mod tests {
         let (_store, a, b) = two_hosts();
         let volume = VolumeId::new();
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = seen.clone();
-        a.on_wanted(Arc::new(move |v| sink.lock().push(v)));
+        a.listen(Arc::new(Seen(seen.clone())));
 
         a.enter(volume);
         a.reconcile().await;
