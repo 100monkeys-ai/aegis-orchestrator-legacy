@@ -65,6 +65,7 @@ pub mod seal;
 pub mod seal_gateway_proto;
 pub mod secrets_manager;
 pub mod security_context;
+pub mod server_timing;
 pub mod sensor;
 pub mod storage;
 pub mod telemetry;
