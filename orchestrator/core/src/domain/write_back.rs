@@ -308,6 +308,17 @@ impl WriteBack {
         })
     }
 
+    /// Wait until this host may read and write `volume` in storage while
+    /// another host holds its lease: the holder drained its queue since
+    /// this host asked.
+    pub async fn clear_to_read(&self, volume: VolumeId) -> Result<(), StorageError> {
+        self.shared
+            .lease
+            .clear_to_read(volume)
+            .await
+            .map_err(|e| StorageError::Unavailable(format!("{e:#}")))
+    }
+
     /// Send what `volume`'s queue holds, and wait for it.
     pub async fn sync(&self, volume: VolumeId) -> Result<(), StorageError> {
         let queue = self.queue(volume);
@@ -807,6 +818,11 @@ impl Gate<'_> {
             return Some(Err(StorageError::FileNotFound(path.to_string())));
         }
         None
+    }
+
+    /// Whether the names of the directory at `path` are known whole.
+    pub fn knows(&mut self, path: &str) -> bool {
+        self.writes_back() && self.q().known.contains_key(path)
     }
 
     /// The bytes at `[offset, offset + length)` of a file the queue holds.

@@ -44,6 +44,9 @@ impl WriteBackLease for Held {
         }
     }
     fn set_drained(&self, _volume: VolumeId, _drained: bool) {}
+    async fn clear_to_read(&self, _volume: VolumeId) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 async fn read_all(storage: &SeaweedFSAdapter, path: &str, len: usize) -> Vec<u8> {
@@ -70,14 +73,19 @@ async fn a_batch_written_through_one_filer_is_served_whole_by_the_other() {
         for n in 0..200 {
             let path = format!("{root}/src/deep/f{n}.txt");
             assert!(gate.try_create_file(&path, 0o644));
-            gate.try_write(&path, 0, format!("file {n}").as_bytes()).unwrap();
+            gate.try_write(&path, 0, format!("file {n}").as_bytes())
+                .unwrap();
         }
         assert!(gate.try_create_file(&format!("{root}/big.bin"), 0o600));
         gate.try_write(&format!("{root}/big.bin"), 0, &big).unwrap();
     }
     let started = Instant::now();
     queue.sync(volume).await.unwrap();
-    eprintln!("203 entries and {} bytes in {:?}", big.len(), started.elapsed());
+    eprintln!(
+        "203 entries and {} bytes in {:?}",
+        big.len(),
+        started.elapsed()
+    );
 
     let listed = reader.readdir(&format!("{root}/src/deep")).await.unwrap();
     assert_eq!(listed.len(), 200);
@@ -92,7 +100,10 @@ async fn a_batch_written_through_one_filer_is_served_whole_by_the_other() {
     );
     let stat = reader.stat(&format!("{root}/big.bin")).await.unwrap();
     assert_eq!(stat.size, big.len() as u64);
-    assert_eq!(read_all(&reader, &format!("{root}/big.bin"), big.len()).await, big);
+    assert_eq!(
+        read_all(&reader, &format!("{root}/big.bin"), big.len()).await,
+        big
+    );
 }
 
 #[tokio::test]
@@ -128,7 +139,10 @@ async fn an_entry_of_a_newer_epoch_refuses_the_older_holders_write() {
         .await
         .unwrap();
     assert_eq!(answers, vec![Applied::Fenced, Applied::Done]);
-    assert_eq!(read_all(&new_holder, &format!("{root}/taken"), 3).await, b"new");
+    assert_eq!(
+        read_all(&new_holder, &format!("{root}/taken"), 3).await,
+        b"new"
+    );
 
     // The holder's own later writes at its epoch go on.
     let answers = new_holder
@@ -136,5 +150,8 @@ async fn an_entry_of_a_newer_epoch_refuses_the_older_holders_write() {
         .await
         .unwrap();
     assert_eq!(answers, vec![Applied::Done]);
-    assert_eq!(read_all(&old_holder, &format!("{root}/taken"), 5).await, b"newer");
+    assert_eq!(
+        read_all(&old_holder, &format!("{root}/taken"), 5).await,
+        b"newer"
+    );
 }

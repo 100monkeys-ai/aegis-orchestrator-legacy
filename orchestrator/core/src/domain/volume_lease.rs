@@ -130,6 +130,10 @@ pub trait WriteBackLease: Send + Sync {
     async fn fence(&self, volume: VolumeId, epoch: LeaseEpoch) -> Fence;
     /// This host's queue of `volume` is empty (`true`) or holds writes.
     fn set_drained(&self, volume: VolumeId, drained: bool);
+    /// Wait until this host may read and write `volume` in storage: it
+    /// holds the lease, or the holder has drained its queue since this host
+    /// asked, or no live holder remains.
+    async fn clear_to_read(&self, volume: VolumeId) -> anyhow::Result<()>;
 }
 
 /// What the volume leases tell the write-back queue.

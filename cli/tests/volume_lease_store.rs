@@ -358,10 +358,18 @@ async fn a_drain_is_asked_for_seen_by_the_holder_and_waited_on() {
     let asked_of_a = leases.want(volume, TTL).await.unwrap();
     assert!(leases.release(volume, a, held.epoch).await.unwrap());
     assert!(leases.drained_since(volume, asked_of_a).await.unwrap());
-    let b_holds = leases.acquire(volume, b, TTL, false).await.unwrap().unwrap();
+    let b_holds = leases
+        .acquire(volume, b, TTL, false)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!b_holds.wanted, "b is not asked to drain for a's sake");
     assert!(leases.release(volume, b, b_holds.epoch).await.unwrap());
-    let held = leases.acquire(volume, a, TTL, false).await.unwrap().unwrap();
+    let held = leases
+        .acquire(volume, a, TTL, false)
+        .await
+        .unwrap()
+        .unwrap();
 
     // With no live holder, everything is in storage already.
     assert!(leases.release(volume, a, held.epoch).await.unwrap());

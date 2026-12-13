@@ -40,6 +40,9 @@ impl WriteBackLease for FakeLease {
     fn set_drained(&self, _volume: VolumeId, drained: bool) {
         *self.drained.lock() = Some(drained);
     }
+    async fn clear_to_read(&self, _volume: VolumeId) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Default)]

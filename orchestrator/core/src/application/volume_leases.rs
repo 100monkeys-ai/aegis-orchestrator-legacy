@@ -94,6 +94,10 @@ pub struct VolumeLeases {
     volumes: Mutex<HashMap<VolumeId, Entered>>,
     wake: Notify,
     listener: OnceLock<Arc<dyn LeaseListener>>,
+    /// Volumes not entered here that were cleared to read, until when: an
+    /// ask keeps the holder writing through until it runs out, so nothing
+    /// it writes in the meantime waits in its queue.
+    cleared: Mutex<HashMap<VolumeId, Instant>>,
 }
 
 impl VolumeLeases {
@@ -115,6 +119,7 @@ impl VolumeLeases {
             volumes: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             listener: OnceLock::new(),
+            cleared: Mutex::new(HashMap::new()),
         }
     }
 
@@ -319,8 +324,37 @@ impl VolumeLeases {
         let asked = match known {
             Some((true, _)) => return Ok(()),
             Some((false, Some(asked))) => asked,
-            _ => self.repository.want(volume, self.ttl).await?,
+            Some((false, None)) => {
+                let asked = self.repository.want(volume, self.ttl).await?;
+                if let Some(entered) = self.volumes.lock().get_mut(&volume) {
+                    entered.asked.get_or_insert(asked);
+                }
+                asked
+            }
+            None => {
+                if self
+                    .cleared
+                    .lock()
+                    .get(&volume)
+                    .is_some_and(|until| Instant::now() < *until)
+                {
+                    return Ok(());
+                }
+                let asked_at = Instant::now();
+                let asked = self.repository.want(volume, self.ttl).await?;
+                self.wait_drained(volume, asked).await?;
+                let mut cleared = self.cleared.lock();
+                cleared.retain(|_, until| Instant::now() < *until);
+                cleared.insert(volume, asked_at + self.ttl.saturating_sub(self.margin));
+                return Ok(());
+            }
         };
+        self.wait_drained(volume, asked).await
+    }
+
+    /// Wait until the holder of `volume` drained since `asked`, or no live
+    /// holder remains; give up after a lease and its margin.
+    async fn wait_drained(&self, volume: VolumeId, asked: StoreInstant) -> anyhow::Result<()> {
         let give_up = Instant::now() + self.ttl + self.margin;
         loop {
             if self.repository.drained_since(volume, asked).await? {
@@ -443,6 +477,10 @@ impl WriteBackLease for VolumeLeases {
 
     async fn fence(&self, volume: VolumeId, epoch: LeaseEpoch) -> Fence {
         VolumeLeases::fence(self, volume, epoch).await
+    }
+
+    async fn clear_to_read(&self, volume: VolumeId) -> anyhow::Result<()> {
+        VolumeLeases::clear_to_read(self, volume).await
     }
 
     fn set_drained(&self, volume: VolumeId, drained: bool) {
