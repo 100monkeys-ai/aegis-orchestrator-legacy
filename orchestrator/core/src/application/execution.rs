@@ -587,6 +587,10 @@ struct StartRest {
     max_retries: u8,
     execution: Execution,
     identity: Option<UserIdentity>,
+    /// The bindings the start left out because not every profile of the
+    /// run holds them, for its start event (AEGIS ADR-140 Updates,
+    /// 2026-12-13, D-b revised item 4 (d)).
+    connections_dropped: Vec<crate::domain::execution::DroppedConnection>,
 }
 
 async fn unfinished_execution(
@@ -1469,7 +1473,7 @@ impl StandardExecutionService {
 /// or an operator), and `None` for a service account or no identity: a
 /// service account never becomes the user an execution acts for (AEGIS
 /// ADR-132's Update, G2).
-pub(crate) fn person_sub(identity: Option<&UserIdentity>) -> Option<String> {
+pub fn person_sub(identity: Option<&UserIdentity>) -> Option<String> {
     identity.and_then(|id| match id.identity_kind {
         crate::domain::iam::IdentityKind::ServiceAccount { .. } => None,
         crate::domain::iam::IdentityKind::ConsumerUser { .. }
@@ -8218,9 +8222,11 @@ impl StandardExecutionService {
                     || map.contains_key(crate::domain::execution::CONTEXTS_INPUT_KEY)
                     || map.contains_key(crate::domain::git_repo::REPOSITORIES_INPUT_KEY)
                     || map.contains_key(crate::domain::execution::CONVERSATION_INPUT_KEY)
-                    || map.contains_key(crate::domain::execution::PROFILE_INPUT_KEY) =>
+                    || map.contains_key(crate::domain::execution::PROFILE_INPUT_KEY)
+                    || map.contains_key(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY) =>
             {
                 let mut map = map.clone();
+                map.remove(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY);
                 map.remove("outputs");
                 map.remove(crate::domain::execution::CONTEXTS_INPUT_KEY);
                 map.remove(crate::domain::git_repo::REPOSITORIES_INPUT_KEY);
@@ -8244,9 +8250,11 @@ impl StandardExecutionService {
                 if map.contains_key(crate::domain::execution::CONTEXTS_INPUT_KEY)
                     || map.contains_key(crate::domain::git_repo::REPOSITORIES_INPUT_KEY)
                     || map.contains_key(crate::domain::execution::CONVERSATION_INPUT_KEY)
-                    || map.contains_key(crate::domain::execution::PROFILE_INPUT_KEY) =>
+                    || map.contains_key(crate::domain::execution::PROFILE_INPUT_KEY)
+                    || map.contains_key(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY) =>
             {
                 let mut map = map.clone();
+                map.remove(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY);
                 map.remove(crate::domain::execution::CONTEXTS_INPUT_KEY);
                 map.remove(crate::domain::git_repo::REPOSITORIES_INPUT_KEY);
                 map.remove(crate::domain::execution::CONVERSATION_INPUT_KEY);
@@ -8686,60 +8694,49 @@ impl StandardExecutionService {
     /// (AEGIS ADR-140 D6): an agent state takes its workflow execution's, a
     /// child its parent's, as each takes its contexts.
     fn inherit_profile(input: &mut ExecutionInput, from: Option<&JsonValue>) {
-        let key = crate::domain::execution::PROFILE_INPUT_KEY;
-        let Some(profile) = from.and_then(|from| from.get(key)) else {
+        use crate::domain::execution::ProfileChain;
+        let Some(from) = from else {
             return;
         };
-        if let JsonValue::Object(map) = &mut input.input {
-            map.entry(key.to_string())
-                .or_insert_with(|| profile.clone());
+        // A value that cannot be read is left for the start to refuse.
+        let (Ok(inherited), Ok(own)) = (
+            ProfileChain::from_input(from),
+            ProfileChain::from_input(&input.input),
+        ) else {
+            return;
+        };
+        if inherited.is_empty() {
+            return;
         }
+        let mut chain = inherited.chosen(own.primary());
+        for bound in own.bounds() {
+            chain = chain.narrowed_by(Some(*bound));
+        }
+        chain.write_into(&mut input.input);
     }
 
-    /// AEGIS ADR-140 D6, D10: a start that names a profile and no `contexts`
-    /// reads the profile as `person`'s (one of another person's, or one
-    /// deleted, refuses the start with "The profile chosen for this run no
-    /// longer exists.") and writes its active bindings into `contexts` as
-    /// the per-server map. A start that inherited both from its workflow or
-    /// its parent keeps the bindings written at that start.
-    async fn resolve_profile(
+    /// AEGIS ADR-140 D6; Updates, 2026-12-13, D-b revised item 4 (d): the
+    /// run's profiles, its own (the starter's, or those inherited from its
+    /// workflow execution or parent) bounded by its definition's
+    /// `definition`, each read as `person`'s (one of another person's, or
+    /// one deleted, refuses the start with "The profile chosen for this run
+    /// no longer exists."). Its `contexts` become the bindings every one of
+    /// them holds, narrowed by any the input names; answers the inherited
+    /// or stored bindings left out, for the start event.
+    async fn resolve_profiles(
         &self,
         tenant_id: &TenantId,
         person: Option<&str>,
+        definition: Option<uuid::Uuid>,
         input: &mut ExecutionInput,
-    ) -> Result<()> {
-        let Some(raw) = input.input.get(crate::domain::execution::PROFILE_INPUT_KEY) else {
-            return Ok(());
-        };
-        let profile = crate::domain::execution::read_profile_value(raw)
-            .map_err(|sentence| ExecutionError::Refused(sentence.to_string()))?;
-        if input
-            .input
-            .get(crate::domain::execution::CONTEXTS_INPUT_KEY)
-            .is_some()
-        {
-            return Ok(());
+    ) -> Result<Vec<crate::domain::execution::DroppedConnection>> {
+        use crate::application::profile_chain::{resolve_start, ChainRefusal};
+        let profiles = self.run_profiles.get().map(|profiles| profiles.as_ref());
+        match resolve_start(profiles, tenant_id, person, definition, &mut input.input).await {
+            Ok(dropped) => Ok(dropped),
+            Err(ChainRefusal::Refused(sentence)) => Err(ExecutionError::Refused(sentence).into()),
+            Err(failed @ ChainRefusal::Failed(_)) => Err(anyhow!("{failed}")),
         }
-        let profiles = self.run_profiles.get().ok_or_else(|| {
-            ExecutionError::Refused(crate::domain::profile::UNAVAILABLE_REFUSAL.to_string())
-        })?;
-        let contexts = match profiles.contexts_of(tenant_id, person, profile).await {
-            Ok(contexts) => contexts,
-            Err(crate::application::profile_service::ProfileError::NotFound) => {
-                return Err(ExecutionError::Refused(
-                    crate::domain::execution::PROFILE_GONE.to_string(),
-                )
-                .into())
-            }
-            Err(e) => return Err(anyhow!("reading the profile a start names: {e}")),
-        };
-        if let JsonValue::Object(map) = &mut input.input {
-            map.insert(
-                crate::domain::execution::CONTEXTS_INPUT_KEY.to_string(),
-                JsonValue::Object(contexts),
-            );
-        }
-        Ok(())
     }
 
     /// Keep `from`'s repositories on `input` when it carries none of its own
@@ -9177,6 +9174,10 @@ impl StandardExecutionService {
                 .input
                 .get(crate::domain::execution::PROFILE_INPUT_KEY)
                 .is_none()
+            || input
+                .input
+                .get(crate::domain::execution::PROFILE_BOUNDS_INPUT_KEY)
+                .is_none()
         {
             let workflow_input = self
                 .workflow_execution_input(&tenant_id, input.workflow_execution_id)
@@ -9190,19 +9191,22 @@ impl StandardExecutionService {
             // AEGIS ADR-140 D6: and its profile.
             Self::inherit_profile(&mut input, workflow_input.as_ref());
         }
-        // AEGIS ADR-140 D6: a profile named and no bindings yet written:
-        // the profile's, read as the acting person's.
-        if input
-            .input
-            .get(crate::domain::execution::PROFILE_INPUT_KEY)
-            .is_some()
-        {
+        // AEGIS ADR-140 D6; Updates, 2026-12-13, D-b revised item 4 (d):
+        // the run's profiles (the starter's or its workflow's, and the
+        // agent definition's), each read as the acting person's; the run's
+        // bindings are those every one holds, narrowed by any it names.
+        let connections_dropped = {
             let person = self
                 .acting_user_sub(identity, &tenant_id, input.workflow_execution_id)
                 .await?;
-            self.resolve_profile(&tenant_id, person.as_deref(), &mut input)
-                .await?;
-        }
+            self.resolve_profiles(
+                &tenant_id,
+                person.as_deref(),
+                agent.manifest.spec.profile,
+                &mut input,
+            )
+            .await?
+        };
         Self::refuse_malformed_contexts(&input)?;
         self.resolve_former_contexts(&mut input)?;
         Self::refuse_malformed_repositories(&input)?;
@@ -9339,6 +9343,7 @@ impl StandardExecutionService {
             max_retries,
             execution,
             identity: identity.cloned(),
+            connections_dropped,
         };
         // A root agent execution whose run is given repositories prepares
         // them first: a URL's clone, each work branch checked out, which
@@ -9440,6 +9445,7 @@ impl StandardExecutionService {
             max_retries,
             mut execution,
             identity,
+            connections_dropped,
         } = rest;
         let identity = identity.as_ref();
         let execution_id = execution.id;
@@ -9482,7 +9488,7 @@ impl StandardExecutionService {
                 execution_id,
                 agent_id,
                 started_at: Utc::now(),
-                connections_dropped: Vec::new(),
+                connections_dropped,
             });
         // AEGIS ADR-136 G5b, G13a: the run's repository preparation, as rows
         // of the run's first agent execution (its root, or a workflow's first
@@ -10548,14 +10554,17 @@ impl ExecutionService for StandardExecutionService {
         // AEGIS ADR-126, Update of 2026-10-07 (2), clause 3: and its
         // parent's conversation.
         Self::inherit_conversation(&mut input, Some(&parent.input.input));
-        // AEGIS ADR-140 D6: and its parent's profile.
+        // AEGIS ADR-140 D6: and its parent's profiles, bounded by its own
+        // definition's (Updates, 2026-12-13, D-b revised item 4 (d)).
         Self::inherit_profile(&mut input, Some(&parent.input.input));
-        self.resolve_profile(
-            &tenant_id,
-            parent.initiating_user_sub.as_deref(),
-            &mut input,
-        )
-        .await?;
+        let connections_dropped = self
+            .resolve_profiles(
+                &tenant_id,
+                parent.initiating_user_sub.as_deref(),
+                agent.manifest.spec.profile,
+                &mut input,
+            )
+            .await?;
         Self::refuse_malformed_contexts(&input)?;
         self.resolve_former_contexts(&mut input)?;
         Self::refuse_unfilled_context(&agent, &input)?;
@@ -10929,7 +10938,7 @@ impl ExecutionService for StandardExecutionService {
                 execution_id: child_execution_id,
                 agent_id,
                 started_at: Utc::now(),
-                connections_dropped: Vec::new(),
+                connections_dropped,
             });
 
         metrics::counter!("aegis_executions_total", "kind" => "child", "status" => "started")

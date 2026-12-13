@@ -266,7 +266,7 @@ impl ToolApprovalService {
             decided_by: None,
             result: None,
             error: None,
-            profile_bounds: Vec::new(),
+            profile_bounds: call.profile_bounds.to_vec(),
         };
         if let Some(policy) = policy
             .as_ref()

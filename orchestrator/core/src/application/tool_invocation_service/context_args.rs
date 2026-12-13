@@ -14,10 +14,12 @@
 //! model-facing schemas do not list it: a model never picks a binding (D10).
 //!
 //! Beside it, a starting tool takes `profile` (one profile id, AEGIS ADR-140
-//! D6), kept in the reserved key [`PROFILE_INPUT_KEY`]; with neither in its
-//! arguments, the facade writes the call's `_meta.profile`, or the profile
-//! of the run the call is made in. A profile beside a non-empty `contexts`
-//! is refused (D10).
+//! D6), kept in the reserved key [`PROFILE_INPUT_KEY`], and the profiles
+//! bounding it in [`PROFILE_BOUNDS_INPUT_KEY`]: the facade writes the
+//! profiles the call carries (the run's it is made in, else its
+//! `_meta.profile`, each bounded by its key's), a profile the call names
+//! itself bounded by them. A `contexts` beside them names only some of
+//! their connections (D10, relaxed by the Updates, 2026-12-13).
 
 use serde_json::{Map, Value};
 
@@ -87,32 +89,23 @@ pub(super) fn parse_meta_profile(meta: &Value) -> Result<Option<uuid::Uuid>, Sea
     Ok(Some(profile))
 }
 
-/// Whether a starting call's `args` choose for themselves: a `profile`, or
-/// a non-empty `contexts`. Only a call that chooses neither takes the
-/// profile the facade gives it.
-pub(super) fn chooses_for_itself(args: &Value) -> bool {
-    args.get(PROFILE_INPUT_KEY).is_some() || contexts_chosen(args.get(CONTEXTS_INPUT_KEY))
-}
-
 /// Write the profiles governing a starting call into its `args` (AEGIS
 /// ADR-140 D6; Updates, 2026-12-13, D-b revised item 4 (d)): the chain of
 /// the run the call is made in, else its key's and its `_meta.profile`; a
 /// `profile` the call names itself becomes the primary, bounded by the
 /// chain.
 pub(super) fn give_profile(args: &mut Value, chain: &ProfileChain) {
-    let _ = PROFILE_BOUNDS_INPUT_KEY;
-    let Some(profile) = chain.primary() else {
+    if chain.is_empty() || !args.is_object() {
         return;
+    }
+    // A `profile` that is not one profile id is left for the start to
+    // refuse with its sentence.
+    let own = match args.get(PROFILE_INPUT_KEY).map(read_profile_value) {
+        Some(Err(_)) => return,
+        Some(Ok(own)) => Some(own),
+        None => None,
     };
-    if chooses_for_itself(args) {
-        return;
-    }
-    if let Value::Object(map) = args {
-        map.insert(
-            PROFILE_INPUT_KEY.to_string(),
-            Value::String(profile.to_string()),
-        );
-    }
+    chain.clone().chosen(own).write_into(args);
 }
 
 /// Keep `contexts` in `input`'s reserved key. A non-object input is first
@@ -165,10 +158,12 @@ pub(super) fn carry_conversation(args: &Value, input: &mut Value) {
     put_conversation(input, conversation.as_deref());
 }
 
-/// Parse the call's `contexts` and `profile` and keep them in `input`, as
-/// every starting tool does before anything starts. A profile beside a
-/// non-empty `contexts` is refused (AEGIS ADR-140 D10); any `profile` the
-/// input itself carries is removed, so only the call names a run's profile.
+/// Parse the call's `contexts`, `profile` and `profile_bounds` and keep them
+/// in `input`, as every starting tool does before anything starts. A
+/// profile may ride beside a non-empty `contexts` naming a subset of its
+/// bindings (AEGIS ADR-140 D10; Updates, 2026-12-13); any `profile` or
+/// `profile_bounds` the input itself carries is removed, so only the call
+/// names a run's profiles.
 pub(super) fn carry_contexts(args: &Value, input: &mut Value) -> Result<(), SealSessionError> {
     let refused = |sentence: &str| SealSessionError::InvalidArguments(sentence.to_string());
     check_profile_choice(args).map_err(refused)?;
@@ -177,14 +172,18 @@ pub(super) fn carry_contexts(args: &Value, input: &mut Value) -> Result<(), Seal
     }
     if let Value::Object(map) = input {
         map.remove(PROFILE_INPUT_KEY);
+        map.remove(PROFILE_BOUNDS_INPUT_KEY);
     }
-    if let Some(profile) = args.get(PROFILE_INPUT_KEY) {
+    for key in [PROFILE_INPUT_KEY, PROFILE_BOUNDS_INPUT_KEY] {
+        let Some(value) = args.get(key) else {
+            continue;
+        };
         if !input.is_object() {
             let original = std::mem::replace(input, Value::Null);
             *input = serde_json::json!({ "input": original });
         }
         if let Value::Object(map) = input {
-            map.insert(PROFILE_INPUT_KEY.to_string(), profile.clone());
+            map.insert(key.to_string(), value.clone());
         }
     }
     Ok(())

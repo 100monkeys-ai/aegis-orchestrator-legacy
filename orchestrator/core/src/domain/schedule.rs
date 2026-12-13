@@ -23,8 +23,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::domain::execution::{
-    check_contexts_shape, contexts_chosen, read_profile_value, AttachmentRef, ExecutionId,
-    CONTEXTS_INPUT_KEY, CONVERSATION_INPUT_KEY, PROFILE_INPUT_KEY, PROFILE_WITH_CONTEXTS,
+    check_contexts_shape, read_profile_value, AttachmentRef, ExecutionId, ProfileChain,
+    CONTEXTS_INPUT_KEY, CONVERSATION_INPUT_KEY, PROFILE_BOUNDS_INPUT_KEY, PROFILE_BOUNDS_SHAPE,
+    PROFILE_INPUT_KEY,
 };
 use crate::domain::git_repo::{parse_run_repositories, REPOSITORIES_INPUT_KEY, REPOSITORIES_SHAPE};
 use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
@@ -702,13 +703,25 @@ fn check_profile(raw: Option<Value>) -> Result<Option<Uuid>, String> {
     }
 }
 
-/// AEGIS ADR-140 D10: a schedule carries one profile or raw bindings,
-/// never a profile with bindings beside it.
-fn check_one_choice(profile_id: Option<Uuid>, contexts: Option<&Value>) -> Result<(), String> {
-    if profile_id.is_some() && contexts_chosen(contexts) {
-        return Err(PROFILE_WITH_CONTEXTS.to_string());
+/// The profiles bounding a schedule's (AEGIS ADR-140 Updates, 2026-12-13,
+/// D-b revised item 4 (d)): `null` or absent is none, else a list of
+/// profile ids.
+fn check_profile_bounds(raw: Option<Value>) -> Result<Vec<Uuid>, String> {
+    match raw {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| read_profile_value(item).map_err(|_| PROFILE_BOUNDS_SHAPE.to_string()))
+            .collect(),
+        Some(_) => Err(PROFILE_BOUNDS_SHAPE.to_string()),
     }
-    Ok(())
+}
+
+/// A schedule's profiles as one chain: its profile first, the bounds
+/// beside it each once (AEGIS ADR-140 D8; Updates, 2026-12-13).
+fn chain_of(profile_id: Option<Uuid>, bounds: Vec<Uuid>) -> (Option<Uuid>, Vec<Uuid>) {
+    let chain = ProfileChain::of(profile_id, bounds);
+    (chain.primary(), chain.bounds().to_vec())
 }
 
 fn check_repositories(raw: Option<Value>) -> Result<Option<Value>, String> {
@@ -747,8 +760,10 @@ impl Schedule {
         let target = check_target(draft.target.as_deref().unwrap_or_default())?;
         let attachments = check_attachments(draft.attachments)?;
         let contexts = check_contexts(draft.contexts)?;
-        let profile_id = check_profile(draft.profile)?;
-        check_one_choice(profile_id, contexts.as_ref())?;
+        let (profile_id, profile_bounds) = chain_of(
+            check_profile(draft.profile)?,
+            check_profile_bounds(draft.profile_bounds)?,
+        );
         let repositories = check_repositories(draft.repositories)?;
         let timing = parse_timing(draft.at.as_deref(), draft.recurrence, now)?;
         let id = ScheduleId::new();
@@ -766,7 +781,7 @@ impl Schedule {
             repositories,
             contexts,
             profile_id,
-            profile_bounds: Vec::new(),
+            profile_bounds,
             timing,
             state: ScheduleState::Active,
             paused_reason: None,
@@ -814,10 +829,17 @@ impl Schedule {
         if patch.contexts.is_some() {
             next.contexts = check_contexts(patch.contexts)?;
         }
+        // A new profile takes the bounds sent beside it; bounds sent alone
+        // are added to those it has, so a change never widens it.
+        let bounds = check_profile_bounds(patch.profile_bounds)?;
         if patch.profile.is_some() {
             next.profile_id = check_profile(patch.profile)?;
+            next.profile_bounds = bounds;
+        } else {
+            next.profile_bounds.extend(bounds);
         }
-        check_one_choice(next.profile_id, next.contexts.as_ref())?;
+        (next.profile_id, next.profile_bounds) =
+            chain_of(next.profile_id, std::mem::take(&mut next.profile_bounds));
         if patch.repositories.is_some() {
             next.repositories = check_repositories(patch.repositories)?;
         }
@@ -833,7 +855,8 @@ impl Schedule {
     }
 
     /// The input a run starts with: the schedule's input, its `contexts`,
-    /// `profile` (AEGIS ADR-140 D8) and `repositories` in the input's
+    /// `profile` and `profile_bounds` (AEGIS ADR-140 D8) and `repositories`
+    /// in the input's
     /// reserved keys, and no conversation (N7). A non-object input is wrapped as
     /// `{"input": <value>}`, as the starting tools wrap it.
     pub fn start_input(&self) -> Value {
@@ -847,15 +870,16 @@ impl Schedule {
             map.remove(REPOSITORIES_INPUT_KEY);
             map.remove(CONVERSATION_INPUT_KEY);
             map.remove(PROFILE_INPUT_KEY);
+            map.remove(PROFILE_BOUNDS_INPUT_KEY);
             if let Some(contexts) = &self.contexts {
                 map.insert(CONTEXTS_INPUT_KEY.to_string(), contexts.clone());
             }
-            if let Some(profile) = &self.profile_id {
-                map.insert(
-                    PROFILE_INPUT_KEY.to_string(),
-                    Value::String(profile.to_string()),
-                );
-            }
+        }
+        if input.is_object() {
+            ProfileChain::of(self.profile_id, self.profile_bounds.iter().copied())
+                .write_into(&mut input);
+        }
+        if let Value::Object(map) = &mut input {
             if let Some(repositories) = &self.repositories {
                 map.insert(REPOSITORIES_INPUT_KEY.to_string(), repositories.clone());
             }

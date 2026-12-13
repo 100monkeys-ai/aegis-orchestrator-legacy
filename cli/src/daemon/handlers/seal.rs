@@ -1068,8 +1068,8 @@ pub(crate) fn listing_credential(
     if !bearer.starts_with("aegis_") {
         return Ok((AttestingCredential::Interactive, None));
     }
-    let profile = match headers.get(PROFILE_HEADER) {
-        None => stored,
+    let named = match headers.get(PROFILE_HEADER) {
+        None => None,
         Some(value) => Some(
             value
                 .to_str()
@@ -1079,7 +1079,7 @@ pub(crate) fn listing_credential(
                 .ok_or(aegis_orchestrator_core::domain::execution::PROFILE_SHAPE)?,
         ),
     };
-    Ok((AttestingCredential::ApiKey { profile }, None))
+    Ok((AttestingCredential::ApiKey { profile: stored }, named))
 }
 
 /// `GET /v1/seal/tools`: the tools of the security context the request

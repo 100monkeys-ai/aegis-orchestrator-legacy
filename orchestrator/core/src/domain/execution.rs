@@ -269,8 +269,10 @@ pub const PROFILE_INPUT_KEY: &str = "profile";
 /// D10: one profile, never two).
 pub const PROFILE_SHAPE: &str = "'profile' must be one profile id";
 
-/// The refusal of a profile chosen beside raw bindings, or of two profiles
-/// (AEGIS ADR-140 D10).
+/// The refusal of a call's `_meta` naming a profile beside raw bindings, or
+/// two profiles (AEGIS ADR-140 D10, D12): one header carries one choice. A
+/// run or schedule may carry its profile with a subset of its bindings (D10,
+/// relaxed by the Updates, 2026-12-13).
 pub const PROFILE_WITH_CONTEXTS: &str =
     "Choose one profile, or choose connections without a profile; not both.";
 
@@ -345,10 +347,19 @@ impl ProfileChain {
     /// primary removed from the bounds; with no primary, the first bound
     /// becomes it.
     pub fn of(primary: Option<uuid::Uuid>, bounds: impl IntoIterator<Item = uuid::Uuid>) -> Self {
-        let _ = bounds;
+        let mut primary = primary;
+        let mut kept: Vec<uuid::Uuid> = Vec::new();
+        for bound in bounds {
+            match primary {
+                None => primary = Some(bound),
+                Some(first) if first == bound => {}
+                Some(_) if kept.contains(&bound) => {}
+                Some(_) => kept.push(bound),
+            }
+        }
         Self {
             primary,
-            bounds: Vec::new(),
+            bounds: kept,
         }
     }
 
@@ -364,7 +375,10 @@ impl ProfileChain {
 
     /// Every profile of the chain, the primary first.
     pub fn all(&self) -> Vec<uuid::Uuid> {
-        self.primary.into_iter().collect()
+        self.primary
+            .into_iter()
+            .chain(self.bounds.iter().copied())
+            .collect()
     }
 
     /// Whether the chain carries no profile.
@@ -375,16 +389,20 @@ impl ProfileChain {
     /// This chain bounded by `profile` too: it becomes the primary when the
     /// chain has none, else a bound (once).
     pub fn narrowed_by(self, profile: Option<uuid::Uuid>) -> Self {
-        let _ = profile;
-        self
+        match profile {
+            Some(profile) => Self::of(self.primary, self.bounds.into_iter().chain([profile])),
+            None => self,
+        }
     }
 
     /// This chain with `profile` chosen as its primary, the most specific
     /// choice: the former primary and bounds all bound it. `None` leaves the
     /// chain as it is.
     pub fn chosen(self, profile: Option<uuid::Uuid>) -> Self {
-        let _ = profile;
-        self
+        match profile {
+            Some(profile) => Self::of(Some(profile), self.all()),
+            None => self,
+        }
     }
 
     /// Read the chain an input object carries in [`PROFILE_INPUT_KEY`] and
@@ -395,14 +413,43 @@ impl ProfileChain {
             .get(PROFILE_INPUT_KEY)
             .map(read_profile_value)
             .transpose()?;
-        Ok(Self::of(primary, []))
+        let bounds = match input.get(PROFILE_BOUNDS_INPUT_KEY) {
+            None => Vec::new(),
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .map(|item| read_profile_value(item).map_err(|_| PROFILE_BOUNDS_SHAPE))
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => return Err(PROFILE_BOUNDS_SHAPE),
+        };
+        Ok(Self::of(primary, bounds))
     }
 
     /// Write the chain into an input object's reserved keys, replacing any
     /// it held; an empty chain removes both, and no bounds removes
     /// [`PROFILE_BOUNDS_INPUT_KEY`].
     pub fn write_into(&self, input: &mut serde_json::Value) {
-        let _ = input;
+        let serde_json::Value::Object(map) = input else {
+            return;
+        };
+        map.remove(PROFILE_INPUT_KEY);
+        map.remove(PROFILE_BOUNDS_INPUT_KEY);
+        if let Some(primary) = self.primary {
+            map.insert(
+                PROFILE_INPUT_KEY.to_string(),
+                serde_json::Value::String(primary.to_string()),
+            );
+        }
+        if !self.bounds.is_empty() {
+            map.insert(
+                PROFILE_BOUNDS_INPUT_KEY.to_string(),
+                serde_json::Value::Array(
+                    self.bounds
+                        .iter()
+                        .map(|bound| serde_json::Value::String(bound.to_string()))
+                        .collect(),
+                ),
+            );
+        }
     }
 }
 
@@ -420,17 +467,12 @@ pub fn contexts_chosen(contexts: Option<&serde_json::Value>) -> bool {
     matches!(contexts, Some(serde_json::Value::Object(map)) if !map.is_empty())
 }
 
-/// AEGIS ADR-140 D10 over an input object: a `profile` must be one profile
-/// id, and is never carried beside a non-empty `contexts`.
+/// AEGIS ADR-140 D6 over an input object: a `profile` must be one profile
+/// id and `profile_bounds` a list of them. Beside them a non-empty
+/// `contexts` may name a subset of the profiles' bindings (D10, relaxed by
+/// the Updates, 2026-12-13), which the start checks against the profiles.
 pub fn check_profile_choice(input: &serde_json::Value) -> Result<(), &'static str> {
-    let Some(profile) = input.get(PROFILE_INPUT_KEY) else {
-        return Ok(());
-    };
-    read_profile_value(profile)?;
-    if contexts_chosen(input.get(CONTEXTS_INPUT_KEY)) {
-        return Err(PROFILE_WITH_CONTEXTS);
-    }
-    Ok(())
+    ProfileChain::from_input(input).map(|_| ())
 }
 
 /// The refusal of a `contexts` value of any shape but S11a's, before
@@ -604,16 +646,40 @@ impl ExecutionContexts {
     /// D10, relaxed by the Updates, 2026-12-13): what a call naming its own
     /// connections may not name beside its profile.
     pub fn outside(&self, bound: &ExecutionContexts) -> Vec<(String, String)> {
-        let _ = bound;
-        Vec::new()
+        let mut outside = Vec::new();
+        for (server, choice) in &self.choices {
+            let ServerChoice::Bindings(chosen) = choice else {
+                continue;
+            };
+            let allowed = match bound.server(server) {
+                ServerChoice::Bindings(allowed) => allowed,
+                _ => Vec::new(),
+            };
+            for binding in chosen {
+                if !allowed.contains(binding) {
+                    outside.push((server.clone(), binding.0.to_string()));
+                }
+            }
+        }
+        outside
     }
 
     /// These choices with `own`'s applied over them (AEGIS ADR-140 D10,
     /// relaxed by the Updates, 2026-12-13): each server `own` names takes
     /// `own`'s choice, every other server keeps this one's.
     pub fn overlaid_by(&self, own: &ExecutionContexts) -> ExecutionContexts {
-        let _ = own;
-        self.clone()
+        let mut choices = self.choices.clone();
+        for (server, choice) in &own.choices {
+            choices.insert(server.clone(), choice.clone());
+        }
+        ExecutionContexts { choices }
+    }
+
+    /// These choices without `server`.
+    pub fn without(&self, server: &str) -> ExecutionContexts {
+        let mut choices = self.choices.clone();
+        choices.remove(server);
+        ExecutionContexts { choices }
     }
 
     /// The choices as a `contexts` value: `null` for none, a list of
@@ -641,7 +707,10 @@ impl ExecutionInput {
     /// D-b revised item 4 (d)): its `profile` and its `profile_bounds`; an
     /// unreadable value names none.
     pub fn profile_chain(&self) -> ProfileChain {
-        ProfileChain::of(self.profile(), [])
+        // A `profile_bounds` that cannot be read bounds the run by a
+        // profile no person holds, so it fails closed rather than widening.
+        ProfileChain::from_input(&self.input)
+            .unwrap_or_else(|_| ProfileChain::of(self.profile(), [uuid::Uuid::nil()]))
     }
 
     /// The dispatch's credential choices (Zaru ADR-0055 D14).

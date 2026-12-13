@@ -1258,6 +1258,7 @@ mod postgres {
     const MIGRATION_036: &str = include_str!("../../../cli/migrations/036_tool_approvals.sql");
     const MIGRATION_048: &str = include_str!("../../../cli/migrations/048_schedules.sql");
     const MIGRATION_050: &str = include_str!("../../../cli/migrations/050_profile_scoping.sql");
+    const MIGRATION_089: &str = include_str!("../../../cli/migrations/089_profile_bounds.sql");
 
     /// The two run tables as migration 001 made them, in the columns this
     /// migration touches.
@@ -1362,11 +1363,18 @@ mod postgres {
         assert!(wrong.is_empty(), "{wrong:#?}");
 
         // The store reads and writes the columns of every migration it
-        // ships: 050 adds `schedules.profile_id` (AEGIS ADR-140 D8).
+        // ships: 050 adds `schedules.profile_id` (AEGIS ADR-140 D8), 089
+        // its `profile_bounds`.
         pool.execute(MIGRATION_050).await.expect("migration 050");
+        pool.execute(MIGRATION_089).await.expect("migration 089");
+        pool.execute(MIGRATION_089)
+            .await
+            .expect("migration 089 applied a second time");
         let store = PostgresScheduleRepository::new(pool.clone());
         // Times at a whole second, as PostgreSQL keeps microseconds.
         let mut schedule = scheduled("agent", "mail-triage");
+        schedule.profile_id = Some(uuid::Uuid::new_v4());
+        schedule.profile_bounds = vec![uuid::Uuid::new_v4()];
         schedule.created_at = at(0);
         schedule.updated_at = at(0);
         store.insert(&schedule).await.expect("insert");

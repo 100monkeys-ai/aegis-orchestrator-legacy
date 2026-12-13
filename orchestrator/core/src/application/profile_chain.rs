@@ -26,8 +26,27 @@
 use serde_json::Value;
 
 use crate::application::profile_service::{ProfileError, RunProfiles};
-use crate::domain::execution::{DroppedConnection, ExecutionContexts, ProfileChain};
+use crate::domain::execution::{
+    contexts_chosen, contexts_outside_profile, DroppedConnection, ExecutionContexts, ProfileChain,
+    ServerChoice, CONNECTION_NOT_IN_EVERY_PROFILE, CONTEXTS_INPUT_KEY,
+};
 use crate::domain::tenant::TenantId;
+
+/// The refusal when no profile store is wired to read a run's profiles.
+fn unavailable() -> ChainRefusal {
+    ChainRefusal::Refused(crate::domain::profile::UNAVAILABLE_REFUSAL.to_string())
+}
+
+/// One profile's active bindings, read as `person`'s.
+async fn bindings_of(
+    profiles: &dyn RunProfiles,
+    tenant: &TenantId,
+    person: Option<&str>,
+    profile: uuid::Uuid,
+) -> Result<ExecutionContexts, ChainRefusal> {
+    let map = profiles.contexts_of(tenant, person, profile).await?;
+    Ok(ExecutionContexts::from_value(Some(&Value::Object(map))))
+}
 
 /// The refusal of a profile on a platform-wide agent or workflow: it is
 /// no person's, so no person's profile can bound it.
@@ -77,8 +96,15 @@ pub async fn chain_contexts(
     person: Option<&str>,
     chain: &ProfileChain,
 ) -> Result<ExecutionContexts, ChainRefusal> {
-    let _ = (profiles, tenant, person, chain);
-    Ok(ExecutionContexts::default())
+    let mut each = chain.all().into_iter();
+    let Some(first) = each.next() else {
+        return Ok(ExecutionContexts::default());
+    };
+    let mut held = bindings_of(profiles, tenant, person, first).await?;
+    for bound in each {
+        held = held.narrowed_by(&bindings_of(profiles, tenant, person, bound).await?);
+    }
+    Ok(held)
 }
 
 /// The start of a run on `input` (an object): its chain, read from the
@@ -95,8 +121,47 @@ pub async fn resolve_start(
     definition: Option<uuid::Uuid>,
     input: &mut Value,
 ) -> Result<Vec<DroppedConnection>, ChainRefusal> {
-    let _ = (profiles, tenant, person, definition, input);
-    Ok(Vec::new())
+    let chain = ProfileChain::from_input(input)
+        .map_err(|sentence| ChainRefusal::Refused(sentence.to_string()))?
+        .narrowed_by(definition);
+    if chain.is_empty() {
+        return Ok(Vec::new());
+    }
+    let profiles = profiles.ok_or_else(unavailable)?;
+    let held = chain_contexts(profiles, tenant, person, &chain).await?;
+    let own = input.get(CONTEXTS_INPUT_KEY);
+    let (contexts, dropped) = if contexts_chosen(own) {
+        let own = ExecutionContexts::from_value(own);
+        let dropped: Vec<DroppedConnection> = own
+            .outside(&held)
+            .into_iter()
+            .map(|(server, binding_id)| DroppedConnection {
+                server,
+                binding_id,
+                reason: CONNECTION_NOT_IN_EVERY_PROFILE.to_string(),
+            })
+            .collect();
+        // The servers the input names take its choice, narrowed to what
+        // the chain holds; one left with no binding at all is left out,
+        // never given the chain's others in its place.
+        let kept = own.narrowed_by(&held);
+        let mut contexts = held.overlaid_by(&kept);
+        for (server, choice) in own.servers() {
+            if matches!(choice, ServerChoice::Bindings(_))
+                && kept.server(server) == ServerChoice::NotGiven
+            {
+                contexts = contexts.without(server);
+            }
+        }
+        (contexts, dropped)
+    } else {
+        (held, Vec::new())
+    };
+    if let Value::Object(map) = input {
+        map.insert(CONTEXTS_INPUT_KEY.to_string(), contexts.to_value());
+    }
+    chain.write_into(input);
+    Ok(dropped)
 }
 
 /// The refusal of a call that names its own `contexts` beside `chain`
@@ -111,8 +176,25 @@ pub async fn contexts_outside_chain(
     chain: &ProfileChain,
     contexts: Option<&Value>,
 ) -> Result<Option<String>, ChainRefusal> {
-    let _ = (profiles, tenant, person, chain, contexts);
-    Ok(None)
+    let Some(primary) = chain.primary() else {
+        return Ok(None);
+    };
+    if !contexts_chosen(contexts) {
+        return Ok(None);
+    }
+    let profiles = profiles.ok_or_else(unavailable)?;
+    let held = chain_contexts(profiles, tenant, person, chain).await?;
+    if ExecutionContexts::from_value(contexts)
+        .outside(&held)
+        .is_empty()
+    {
+        return Ok(None);
+    }
+    let name = profiles
+        .name_of(tenant, person, primary)
+        .await
+        .unwrap_or_else(|| primary.to_string());
+    Ok(Some(contexts_outside_profile(&name)))
 }
 
 /// Whether a definition may be saved naming `profile`: never on a
@@ -124,8 +206,19 @@ pub async fn check_definition_profile(
     profile: Option<uuid::Uuid>,
     platform_wide: bool,
 ) -> Result<(), String> {
-    let _ = (profiles, tenant, person, profile, platform_wide);
-    Ok(())
+    let Some(profile) = profile else {
+        return Ok(());
+    };
+    if platform_wide {
+        return Err(DEFINITION_PROFILE_ON_PLATFORM.to_string());
+    }
+    let profiles =
+        profiles.ok_or_else(|| crate::domain::profile::UNAVAILABLE_REFUSAL.to_string())?;
+    match profiles.contexts_of(tenant, person, profile).await {
+        Ok(_) => Ok(()),
+        Err(ProfileError::NotFound) => Err(DEFINITION_PROFILE_NOT_YOURS.to_string()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[cfg(test)]

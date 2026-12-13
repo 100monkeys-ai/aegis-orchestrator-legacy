@@ -68,6 +68,7 @@ pub fn schedule_view(view: &ScheduleView) -> Value {
         "attachments": s.attachments,
         "contexts": s.contexts,
         "profile_id": s.profile_id.map(|p| p.to_string()),
+        "profile_bounds": s.profile_bounds.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
         "repositories": s.repositories,
         "at": at,
         "recurrence": recurrence,
@@ -144,22 +145,53 @@ impl ToolInvocationService {
         caller_identity: Option<&UserIdentity>,
         scope: &TenantScope,
         call_contexts: Option<&ExecutionContexts>,
-        // The profile the call carries (AEGIS ADR-140 D7): a run's record's,
-        // else the call's `_meta.profile` or its key's, which a `create`
-        // carrying neither `profile` nor `contexts` takes before the
-        // contexts it resolved into; a schedule made inside a profiled run
-        // starts its runs on the run's profile (ADR-140 Updates,
-        // 2026-12-13, D-b revised item 1 (f)).
-        run_profile: Option<uuid::Uuid>,
+        // The profiles the call carries (AEGIS ADR-140 D7): a run's
+        // record's, else the call's `_meta.profile` or its key's. A `create`
+        // carries them; one or an `update` naming its own `profile` has it
+        // bounded by them; a schedule made or changed inside a profiled run
+        // is never wider than the run (ADR-140 Updates, 2026-12-13, D-b
+        // revised items 1 (f) and 4 (d)).
+        run_chain: &crate::domain::execution::ProfileChain,
     ) -> Result<ToolInvocationResult, SealSessionError> {
+        use crate::domain::execution::{PROFILE_BOUNDS_INPUT_KEY, PROFILE_INPUT_KEY};
         let tenant = Self::enforce_tenant_arg(args, scope)?;
+        let names_profile = args.get(PROFILE_INPUT_KEY).is_some_and(|p| !p.is_null());
+        let names_contexts = args.get("contexts").is_some();
+        if !run_chain.is_empty() && args.is_object() {
+            let named = args
+                .get(PROFILE_INPUT_KEY)
+                .and_then(|value| crate::domain::execution::read_profile_value(value).ok());
+            match tool_name {
+                "aegis.schedule.create" => {
+                    // A `profile` that is not one profile id is left for the
+                    // schedule's own sentence.
+                    if !names_profile || named.is_some() {
+                        run_chain.clone().chosen(named).write_into(args);
+                    }
+                }
+                "aegis.schedule.update" if names_profile && named.is_some() => {
+                    run_chain.clone().chosen(named).write_into(args);
+                }
+                "aegis.schedule.update"
+                    if args.get(PROFILE_INPUT_KEY).is_some() || names_contexts =>
+                {
+                    // A schedule's profile left as it is, its new choice
+                    // bounded by every profile of the call.
+                    args[PROFILE_BOUNDS_INPUT_KEY] = json!(run_chain
+                        .all()
+                        .iter()
+                        .map(|profile| profile.to_string())
+                        .collect::<Vec<_>>());
+                }
+                _ => {}
+            }
+        }
         if tool_name == "aegis.schedule.create"
-            && args.get("contexts").is_none()
-            && args.get("profile").is_none()
+            && run_chain.is_empty()
+            && !names_contexts
+            && !names_profile
         {
-            if let Some(profile) = run_profile {
-                args["profile"] = json!(profile.to_string());
-            } else if let Some(contexts) = call_contexts {
+            if let Some(contexts) = call_contexts {
                 // S7: a session whose execution has a record ignores the
                 // call's `_meta.contexts`.
                 let has_record = self
