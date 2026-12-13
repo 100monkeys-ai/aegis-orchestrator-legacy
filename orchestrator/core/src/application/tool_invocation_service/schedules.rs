@@ -660,7 +660,7 @@ mod tests {
             _: uuid::Uuid,
         ) -> Result<serde_json::Map<String, Value>, crate::application::profile_service::ProfileError>
         {
-            Ok(serde_json::Map::new())
+            Ok(json!({ "imap": [BINDING] }).as_object().unwrap().clone())
         }
         async fn admission_of(
             &self,
@@ -736,6 +736,53 @@ mod tests {
         assert!(
             matches!(&created, Err(e) if e.to_string().contains("but it runs under profile")),
             "a create naming another profile in a profiled run was not refused: {created:?}"
+        );
+    }
+
+    /// Inside a run on a profile, `aegis.schedule.create` or `update` naming
+    /// its own `contexts` is refused, and the schedule keeps the run's
+    /// profile: a binding the profile does not choose, and (under ADR-140
+    /// D10, one choice per schedule) a subset of the ones it does.
+    #[tokio::test]
+    async fn a_schedule_naming_its_own_connections_in_a_profiled_run_is_refused() {
+        let (h, schedules) = in_a_profiled_run().await;
+        let run = h.session_for(h.profiled_execution).await;
+        let contexts = json!({ "imap": BINDING });
+        let made = h
+            .route_tool(&run, "aegis.schedule.create", draft(json!({})), None)
+            .await
+            .expect("create answers");
+        let id = made["schedule"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no schedule made: {made}"))
+            .to_string();
+        let refused = |answer: &Result<Value, SealSessionError>| matches!(answer, Err(e) if e.to_string().contains("names its own connections"));
+
+        for contexts in [json!({ "imap": OTHER_BINDING }), contexts.clone()] {
+            let updated = h
+                .route_tool(
+                    &run,
+                    "aegis.schedule.update",
+                    json!({ "schedule_id": id, "contexts": contexts }),
+                    None,
+                )
+                .await;
+            assert!(refused(&updated), "{contexts}: {updated:?}");
+            let created = h
+                .route_tool(
+                    &run,
+                    "aegis.schedule.create",
+                    draft(json!({ "name": "Another", "contexts": contexts })),
+                    None,
+                )
+                .await;
+            assert!(refused(&created), "{contexts}: {created:?}");
+        }
+        let stored = stored(&schedules, &id).await;
+        assert_eq!(
+            (stored.profile_id, stored.contexts),
+            (Some(uuid::Uuid::parse_str(RUN_PROFILE).unwrap()), None),
+            "the refused update changed the schedule"
         );
     }
 

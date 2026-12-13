@@ -393,6 +393,8 @@ async fn a_runs_only_tool_is_admitted_in_a_run_only_on_a_profile_listing_it() {
 
 const WORKFLOW_RUN: &str = "aegis.workflow.run";
 const TASK_EXECUTE: &str = "aegis.task.execute";
+/// The one binding "Fundraising" chooses.
+const FUNDRAISING_BINDING: &str = "7c1d1c1e-2d3a-4b5c-8d7e-9f0a1b2c3d4e";
 
 /// `USER`'s two profiles: "Fundraising", whose list names
 /// `aegis.host_state.plan` and the two starting tools, and "100monkeys",
@@ -434,7 +436,14 @@ impl RunProfiles for TwoProfiles {
         id: uuid::Uuid,
     ) -> Result<serde_json::Map<String, Value>, ProfileError> {
         self.tools_of(person, id)?;
-        Ok(serde_json::Map::new())
+        Ok(if id == self.fundraising {
+            json!({ "imap": [FUNDRAISING_BINDING] })
+                .as_object()
+                .unwrap()
+                .clone()
+        } else {
+            serde_json::Map::new()
+        })
     }
     async fn admission_of(
         &self,
@@ -628,4 +637,69 @@ async fn a_key_naming_its_own_profile_starts_as_before() {
         .await
         .expect("the gated start answers");
     assert_eq!(task["status"], "approval_pending", "{task}");
+}
+
+/// Whether `answer` is the refusal of a call naming its own connections
+/// while it runs under a profile.
+fn names_its_own_connections(answer: &Result<Value, SealSessionError>) -> bool {
+    matches!(answer, Err(e) if e.to_string().contains("names its own connections"))
+}
+
+/// A key on "Fundraising" whose starting call names its own `contexts`
+/// with a binding the profile does not choose is refused before anything
+/// starts, is held or asks its person; an empty `contexts` names none and
+/// starts as before.
+#[tokio::test]
+async fn a_key_naming_its_own_connections_starts_nothing() {
+    let (h, fundraising, _) = on_two_profiles().await;
+    let contexts = json!({ "imap": "4f6b1c1e-2d3a-4b5c-8d7e-9f0a1b2c3d4e" });
+    let run = keyed_start(
+        &h,
+        fundraising,
+        fundraising,
+        WORKFLOW_RUN,
+        json!({ "name": "triage", "contexts": contexts }),
+    )
+    .await;
+    assert!(names_its_own_connections(&run), "{run:?}");
+    let mut args = h.args("b-1");
+    args["contexts"] = contexts.clone();
+    let token = h
+        .session_by(
+            ExecutionId::new(),
+            crate::domain::seal_session::AttestingCredential::ApiKey {
+                profile: Some(fundraising),
+            },
+        )
+        .await;
+    let task = h.route_tool(&token, TASK_EXECUTE, args, None).await;
+    assert!(names_its_own_connections(&task), "{task:?}");
+    assert!(h.started().is_empty(), "a run started: {:?}", h.started());
+    assert!(h.rows().await.is_empty(), "its person was asked");
+
+    let mut empty = h.args("b-1");
+    empty["contexts"] = json!({});
+    let plain = h
+        .route_tool(&token, TASK_EXECUTE, empty, None)
+        .await
+        .expect("an empty contexts starts as before");
+    assert_eq!(plain["status"], "approval_pending", "{plain}");
+}
+
+/// Under ADR-140 D10 a run or schedule keeps a profile or raw bindings,
+/// never both, so even a `contexts` naming only a binding the key's profile
+/// chooses would leave the profile behind: refused the same way.
+#[tokio::test]
+async fn a_key_naming_a_subset_of_its_profiles_connections_is_refused_too() {
+    let (h, fundraising, _) = on_two_profiles().await;
+    let run = keyed_start(
+        &h,
+        fundraising,
+        fundraising,
+        WORKFLOW_RUN,
+        json!({ "name": "triage", "contexts": { "imap": FUNDRAISING_BINDING } }),
+    )
+    .await;
+    assert!(names_its_own_connections(&run), "{run:?}");
+    assert!(h.started().is_empty() && h.rows().await.is_empty());
 }
