@@ -59,9 +59,6 @@ pub struct KeyFacts {
     /// The profile stored for the key, which governs every call it makes.
     #[serde(default)]
     pub profile: Option<uuid::Uuid>,
-    /// The workspace the key acts in.
-    #[serde(default)]
-    pub workspace: Option<String>,
 }
 
 /// Ask the orchestrator what the API key `client` presents is. The key is
