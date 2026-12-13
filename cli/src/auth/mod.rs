@@ -355,8 +355,93 @@ mod tests {
             roles: vec![],
             scopes: vec![],
             login,
-            chosen_profile: None,
+            chosen_profiles: Default::default(),
         }
+    }
+
+    const OTHER_TEAM: &str = "t-00000000-0000-4000-8000-000000000000";
+
+    fn chosen(id: &str, name: &str) -> ChosenProfile {
+        ChosenProfile {
+            id: uuid::Uuid::parse_str(id).unwrap(),
+            name: Some(name.to_string()),
+        }
+    }
+
+    /// The profile chosen in one workspace is kept beside another's: each
+    /// workspace names its own, and switching keeps each tenant's choice.
+    #[test]
+    fn each_workspace_keeps_its_own_profile() {
+        let mut s = session(LoginKind::Device, chrono::Utc::now());
+        let fundraising = chosen("5b0c1d2e-3f40-4152-8364-758697a8b9ca", "Fundraising");
+        let monkeys = chosen("07993000-0000-4000-8000-000000000000", "100monkeys");
+        set_profile_in(&mut s, None, Some(fundraising.clone()));
+        set_profile_in(&mut s, Some(TEAM), Some(monkeys.clone()));
+        assert_eq!(profile_in(&s, None), Some(fundraising.clone()));
+        assert_eq!(profile_in(&s, Some(TEAM)), Some(monkeys.clone()));
+        // Switching away and back keeps each choice.
+        s.workspace = Some(TEAM.to_string());
+        assert_eq!(profile_in(&s, s.workspace.as_deref()), Some(monkeys));
+        s.workspace = None;
+        assert_eq!(
+            profile_in(&s, s.workspace.as_deref()),
+            Some(fundraising.clone())
+        );
+        // Clearing one workspace's choice leaves the other's.
+        set_profile_in(&mut s, Some(TEAM), None);
+        assert_eq!(profile_in(&s, Some(TEAM)), None);
+        assert_eq!(profile_in(&s, None), Some(fundraising));
+    }
+
+    /// A workspace with no choice of its own names no profile, whatever
+    /// another tenant chose: no call ever names another tenant's profile.
+    #[test]
+    fn a_workspace_never_names_another_tenants_profile() {
+        let mut s = session(LoginKind::Device, chrono::Utc::now());
+        set_profile_in(
+            &mut s,
+            Some(TEAM),
+            Some(chosen("07993000-0000-4000-8000-000000000000", "100monkeys")),
+        );
+        assert_eq!(profile_in(&s, Some(OTHER_TEAM)), None);
+        assert_eq!(profile_in(&s, None), None);
+        set_profile_in(
+            &mut s,
+            None,
+            Some(chosen(
+                "5b0c1d2e-3f40-4152-8364-758697a8b9ca",
+                "Fundraising",
+            )),
+        );
+        assert_eq!(profile_in(&s, Some(OTHER_TEAM)), None);
+    }
+
+    /// Switching to a workspace with no profile chosen says so in exactly one
+    /// line; one with a profile chosen says nothing more.
+    #[test]
+    fn switching_to_a_workspace_with_no_profile_prints_one_line() {
+        assert_eq!(
+            no_profile_notice("the team workspace 100monkeys.ai"),
+            "No profile chosen for the team workspace 100monkeys.ai; the account's defaults apply. Choose one with `aegis profile use`."
+        );
+        let mut s = session(LoginKind::Device, chrono::Utc::now());
+        let notice = switch_notice(&s, Some(TEAM), "the team workspace 100monkeys.ai")
+            .expect("a notice for a workspace with no profile");
+        assert!(!notice.contains('\n'), "{notice}");
+        assert_eq!(
+            notice,
+            no_profile_notice("the team workspace 100monkeys.ai")
+        );
+        set_profile_in(
+            &mut s,
+            Some(TEAM),
+            Some(chosen("07993000-0000-4000-8000-000000000000", "100monkeys")),
+        );
+        assert_eq!(
+            switch_notice(&s, Some(TEAM), "the team workspace 100monkeys.ai"),
+            None
+        );
+        assert!(switch_notice(&s, None, "your personal workspace").is_some());
     }
 
     /// An API key is presented as stored and never refreshed; a device

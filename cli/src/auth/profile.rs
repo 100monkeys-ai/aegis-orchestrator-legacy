@@ -225,27 +225,42 @@ mod tests {
         assert_eq!(serde_json::to_string(&profile).unwrap(), PROFILE_FIXTURE);
     }
 
-    /// A session holds the profile chosen with `aegis profile use`, by id
-    /// and name, and how it signed in; both are kept as stored.
+    /// A session holds the profile chosen with `aegis profile use` per
+    /// workspace, keyed by the team's tenant id or `personal`, by id and
+    /// name, and how it signed in; all are kept as stored.
     #[test]
-    fn a_session_keeps_its_chosen_profile_and_login_kind() {
+    fn a_session_keeps_each_workspaces_profile_and_its_login_kind() {
         let mut profile: AegisProfile = serde_json::from_str(PROFILE_FIXTURE).unwrap();
         assert_eq!(profile.login, LoginKind::Device);
-        assert!(profile.chosen_profile.is_none());
+        assert!(profile.chosen_profiles.is_empty());
         profile.login = LoginKind::ApiKey;
-        profile.chosen_profile = Some(ChosenProfile {
-            id: uuid::Uuid::parse_str("5b0c1d2e-3f40-4152-8364-758697a8b9ca").unwrap(),
-            name: Some("Fundraising".to_string()),
-        });
+        let team = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
+        profile.chosen_profiles.insert(
+            team.to_string(),
+            ChosenProfile {
+                id: uuid::Uuid::parse_str("5b0c1d2e-3f40-4152-8364-758697a8b9ca").unwrap(),
+                name: Some("Fundraising".to_string()),
+            },
+        );
+        profile.chosen_profiles.insert(
+            "personal".to_string(),
+            ChosenProfile {
+                id: uuid::Uuid::parse_str("07993000-0000-4000-8000-000000000000").unwrap(),
+                name: None,
+            },
+        );
         let stored = serde_json::to_string(&profile).unwrap();
         let read: AegisProfile = serde_json::from_str(&stored).unwrap();
         assert_eq!(read.login, LoginKind::ApiKey);
-        assert_eq!(read.chosen_profile, profile.chosen_profile);
+        assert_eq!(read.chosen_profiles, profile.chosen_profiles);
         let value: serde_json::Value = serde_json::from_str(&stored).unwrap();
         assert_eq!(value["login"], "api_key");
         assert_eq!(
-            value["chosen_profile"],
-            serde_json::json!({"id": "5b0c1d2e-3f40-4152-8364-758697a8b9ca", "name": "Fundraising"})
+            value["chosen_profiles"],
+            serde_json::json!({
+                team: {"id": "5b0c1d2e-3f40-4152-8364-758697a8b9ca", "name": "Fundraising"},
+                "personal": {"id": "07993000-0000-4000-8000-000000000000"},
+            })
         );
     }
 }
