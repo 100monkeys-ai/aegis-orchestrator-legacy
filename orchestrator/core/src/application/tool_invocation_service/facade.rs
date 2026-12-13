@@ -60,7 +60,7 @@ impl ProfileRefusal {
             Self::NotAdmitted(access) => {
                 let needs = RefusalNeeds::profile(Some(profile));
                 let needs = match access {
-                    Some(access) => needs.with_aegis_access(*access),
+                    Some(access) => needs.with_aegis_access(access),
                     None => needs,
                 };
                 SealSessionError::InvalidArguments(sentence.clone())
