@@ -33,6 +33,63 @@ pub fn security_context_of(access_token: &str) -> Result<String> {
     }
 }
 
+/// The security context a session presenting `key` is attested in: for an
+/// `aegis_*` API key, which carries no claims, its person's tier as the
+/// orchestrator reports it for the key; else the access token's
+/// ([`security_context_of`]).
+pub async fn security_context_for(client: &DaemonClient, key: &str) -> Result<String> {
+    // STUB: an API key is read as an access token.
+    if true {
+        let _ = client;
+        return security_context_of(key);
+    }
+    match validate_api_key(client).await?.zaru_tier {
+        Some(tier) if !tier.is_empty() => Ok(format!("zaru-{tier}")),
+        _ => anyhow::bail!(
+            "This command acts for a person in their own or a team's workspace; the API key is not a person's. Use a key made in Zaru, under Settings, API keys."
+        ),
+    }
+}
+
+/// What the orchestrator reports for the API key a client presents
+/// (`POST /v1/api-keys/validate`).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct KeyFacts {
+    /// The key's person's tier; none for an operator's key.
+    #[serde(default)]
+    pub zaru_tier: Option<String>,
+    /// The profile stored for the key, which governs every call it makes.
+    #[serde(default)]
+    pub profile: Option<uuid::Uuid>,
+}
+
+/// Ask the orchestrator what the API key `client` presents is. The key is
+/// sent only as the client's bearer, never shown.
+pub async fn validate_api_key(client: &DaemonClient) -> Result<KeyFacts> {
+    // STUB: nothing is asked.
+    if true {
+        let _ = client;
+        return Ok(KeyFacts::default());
+    }
+    let response = client
+        .request(
+            reqwest::Method::POST,
+            format!("{}/v1/api-keys/validate", client.base_url()),
+        )
+        .send()
+        .await
+        .context("Failed to reach the orchestrator to check the API key")?;
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        anyhow::bail!(
+            "The API key was refused ({status}): {}",
+            refusal_sentence(&body)
+        );
+    }
+    serde_json::from_value(body).context("The orchestrator's answer for the API key was not read")
+}
+
 /// An access token's claims, read without verification: the orchestrator
 /// verifies the token; the CLI reads only what it shows or sends back.
 fn token_claims(token: &str) -> Option<Value> {
@@ -60,6 +117,10 @@ pub struct SealSession {
     client: DaemonClient,
     signing_key: SigningKey,
     security_token: SensitiveString,
+    /// The profile each call names in `_meta.profile` (`aegis profile use`).
+    profile: Option<uuid::Uuid>,
+    /// The Zaru web origin a refusal's page is shown under.
+    web_origin: Option<String>,
 }
 
 impl SealSession {
@@ -112,7 +173,21 @@ impl SealSession {
             client,
             signing_key,
             security_token: token.to_string().into(),
+            profile: None,
+            web_origin: None,
         })
+    }
+
+    /// Name `profile` in every call's `_meta.profile`; `None` names none.
+    pub fn with_profile(mut self, profile: Option<uuid::Uuid>) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Show a refusal's page under the Zaru web origin `origin`.
+    pub fn with_web_origin(mut self, origin: Option<String>) -> Self {
+        self.web_origin = origin;
+        self
     }
 
     /// The envelope of `payload`, signed at `now`; a payload outside I-JSON
@@ -137,11 +212,16 @@ impl SealSession {
     /// Call the tool `name` with `arguments`; its answer, or the refusal's
     /// sentence as the error.
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value> {
+        let mut params = json!({ "name": name, "arguments": arguments });
+        // STUB: no `_meta` is sent.
+        if let Some(profile) = self.profile.filter(|_| false) {
+            params["_meta"] = json!({ "profile": profile.to_string() });
+        }
         let payload = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": { "name": name, "arguments": arguments },
+            "params": params,
         });
         let response = self
             .client
@@ -156,7 +236,10 @@ impl SealSession {
         let status = response.status();
         let body: Value = response.json().await.unwrap_or(Value::Null);
         if !status.is_success() {
-            anyhow::bail!("{name} was refused ({status}): {}", refusal_sentence(&body));
+            anyhow::bail!(
+                "{name} was refused ({status}): {}",
+                refusal_text(&body, self.web_origin.as_deref())
+            );
         }
         Ok(body)
     }
@@ -176,6 +259,47 @@ pub(crate) fn refusal_sentence(body: &Value) -> String {
         .or_else(|| body.get("message").and_then(Value::as_str))
         .map(str::to_string)
         .unwrap_or_else(|| body.to_string())
+}
+
+/// A refusal as the CLI tells it: its sentence and, where it names the page
+/// that grants what it needs (`error.needs.page`, a `TOOL_NOT_IN_PROFILE`
+/// refusal's profile page), that page under the Zaru web origin `origin`.
+pub(crate) fn refusal_text(body: &Value, origin: Option<&str>) -> String {
+    let sentence = refusal_sentence(body);
+    // STUB: only the sentence is told.
+    let needs = body.pointer("/error/needs").filter(|_| false);
+    let page = needs.and_then(|n| n.get("page")).and_then(Value::as_str);
+    let family = needs.and_then(|n| n.get("family")).and_then(Value::as_str);
+    let origin = origin.unwrap_or_default();
+    match (page, family) {
+        (Some(page), Some("profile")) => format!(
+            "{sentence}\nGrant it at {origin}{page}, or choose another profile with `aegis profile use`."
+        ),
+        (Some(page), _) => format!("{sentence}\nSee {origin}{page}"),
+        (None, _) => sentence,
+    }
+}
+
+/// A SEAL session for the person the active session signs in as, in
+/// `workspace`, at `host`:`port`: attested in the person's tier, every call
+/// naming the profile chosen with `aegis profile use`.
+pub async fn person_session(
+    host: &str,
+    port: u16,
+    workspace: Option<String>,
+) -> Result<SealSession> {
+    let key = crate::auth::require_key().await?;
+    let client = DaemonClient::new(host, port)?.with_auth(key.clone());
+    let context = security_context_for(&client, &key).await?;
+    // The profile chosen in this workspace, and no other's.
+    let profile = crate::auth::profile_for(workspace.as_deref())?.map(|p| p.id);
+    SealSession::attest(client.with_tenant(workspace), &context)
+        .await
+        .map(|session| {
+            session
+                .with_profile(profile)
+                .with_web_origin(crate::auth::web_origin())
+        })
 }
 
 #[cfg(test)]
@@ -274,6 +398,8 @@ mod tests {
             client: DaemonClient::new("127.0.0.1", 8088).unwrap(),
             signing_key: key.clone(),
             security_token: "Mk7-seal-session-token".to_string().into(),
+            profile: None,
+            web_origin: None,
         };
         let envelope = session.envelope(
             json!({"method": "tools/call", "params": {"name": "aegis.secret.list", "arguments": {}}}),

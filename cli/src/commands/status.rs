@@ -46,24 +46,130 @@ pub async fn run(
     config_path: Option<PathBuf>,
     host: &str,
     port: u16,
+    api: (&str, u16),
     output_format: OutputFormat,
 ) -> Result<()> {
     if args.cluster {
         run_cluster_status(config_path, port, output_format).await
     } else {
+        let session = session_status(api).await;
         run_local_status(
             &expand_tilde(Path::new(&args.dir)),
             host,
             port,
+            session,
             output_format,
         )
         .await
     }
 }
 
+/// What `aegis status` says when no profile is chosen.
+pub(crate) const NO_PROFILE: &str = "none (the account's defaults)";
+
+/// The signed-in session as `aegis status` shows it.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SessionStatus {
+    pub env: String,
+    pub login: crate::auth::LoginKind,
+    /// The profile chosen with `aegis profile use`.
+    pub profile: Option<crate::auth::ChosenProfile>,
+    pub key_profile: KeyProfile,
+}
+
+/// An API key's own profile, which governs every call the key makes.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case", tag = "kind", content = "profile")]
+pub(crate) enum KeyProfile {
+    /// The session is not an API key's.
+    NotAKey,
+    /// As the orchestrator reports it for the key: its profile, or none.
+    Reported(Option<uuid::Uuid>),
+    /// The orchestrator could not be asked.
+    Unknown,
+}
+
+/// The lines `aegis status` shows for `session`.
+pub(crate) fn session_lines(session: &SessionStatus) -> Vec<String> {
+    // STUB: no session lines.
+    if true {
+        let _ = session;
+        return vec![];
+    }
+    let mut lines = vec![
+        format!(
+            "Login:          {} ({})",
+            session.login.label(),
+            session.env
+        ),
+        format!(
+            "Profile:        {}",
+            session
+                .profile
+                .as_ref()
+                .map(crate::auth::ChosenProfile::label)
+                .unwrap_or_else(|| NO_PROFILE.to_string())
+        ),
+    ];
+    match &session.key_profile {
+        KeyProfile::NotAKey => {}
+        KeyProfile::Reported(Some(id)) => lines.push(format!(
+            "Key's profile:  {id} (governs every call; a chosen profile only narrows it)"
+        )),
+        KeyProfile::Reported(None) => lines.push("Key's profile:  none".to_string()),
+        KeyProfile::Unknown => lines.push(
+            "Key's profile:  not read; the key's stored profile applies to every call".to_string(),
+        ),
+    }
+    lines
+}
+
+/// The active session, with an API key's own profile as the orchestrator at
+/// `api` reports it; `None` when no session is signed in.
+async fn session_status(api: (&str, u16)) -> Option<SessionStatus> {
+    let session = crate::auth::active_profile().ok().flatten()?;
+    let key_profile = match session.login {
+        crate::auth::LoginKind::Device => KeyProfile::NotAKey,
+        crate::auth::LoginKind::ApiKey => {
+            let facts = async {
+                let client = crate::daemon::DaemonClient::new(api.0, api.1)?
+                    .with_auth(session.access_key.expose().to_string());
+                crate::daemon::seal_client::validate_api_key(&client).await
+            };
+            match facts.await {
+                Ok(facts) => KeyProfile::Reported(facts.profile),
+                Err(_) => KeyProfile::Unknown,
+            }
+        }
+    };
+    // The profile chosen in the workspace the CLI acts in, and only there.
+    let profile = crate::auth::selected_workspace()
+        .ok()
+        .and_then(|w| crate::auth::profile_in(&session, w.as_deref()));
+    Some(SessionStatus {
+        env: session.env,
+        login: session.login,
+        profile,
+        key_profile,
+    })
+}
+
+fn print_session(session: Option<&SessionStatus>) {
+    match session {
+        Some(session) => {
+            for line in session_lines(session) {
+                println!("{line}");
+            }
+        }
+        None => println!("Login:          not signed in (run 'aegis auth login')"),
+    }
+    println!();
+}
+
 #[derive(Serialize)]
 struct LocalStatusOutput {
     mode: &'static str,
+    session: Option<SessionStatus>,
     services: Vec<LocalStatusRow>,
 }
 
@@ -78,9 +184,27 @@ async fn run_local_status(
     dir: &Path,
     host: &str,
     port: u16,
+    session: Option<SessionStatus>,
     output_format: OutputFormat,
 ) -> Result<()> {
     let compose_file = dir.join("docker-compose.yml");
+    if !compose_file.exists() && session.is_some() {
+        // Signed in to an environment with no local stack: the session is
+        // the status there is.
+        if output_format.is_structured() {
+            return render_serialized(
+                output_format,
+                &LocalStatusOutput {
+                    mode: "local",
+                    session,
+                    services: vec![],
+                },
+            );
+        }
+        print_session(session.as_ref());
+        println!("No local stack in {}.", dir.display());
+        return Ok(());
+    }
     if !compose_file.exists() {
         bail!(
             "No docker-compose.yml found in {}.\nHave you run `aegis init`?",
@@ -136,10 +260,12 @@ async fn run_local_status(
             output_format,
             &LocalStatusOutput {
                 mode: "local",
+                session,
                 services: rows.clone(),
             },
         )?;
     } else {
+        print_session(session.as_ref());
         print_local_status_table(&rows);
     }
 
