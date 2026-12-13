@@ -213,6 +213,7 @@ pub(crate) async fn list_tool_approvals_handler(
     tenant: Option<Extension<TenantId>>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, Refusal> {
+    let began = std::time::Instant::now();
     scope_guard.require("tool_approval:read")?;
     let caller = caller(identity.as_deref(), tenant.as_deref())?;
     let service = service(&state)?;
@@ -269,6 +270,7 @@ pub(crate) async fn list_tool_approvals_handler(
     if let Some(next) = next {
         body["next"] = Value::String(next);
     }
+    aegis_orchestrator_core::infrastructure::server_timing::close_handler(began);
     Ok(Json(body))
 }
 
@@ -509,7 +511,10 @@ mod tests {
             .split(", ")
             .map(|entry| {
                 let (label, dur) = entry.split_once(";dur=").unwrap_or((entry, ""));
-                assert!(dur.parse::<f64>().is_ok(), "{entry} carries no duration: {timing}");
+                assert!(
+                    dur.parse::<f64>().is_ok(),
+                    "{entry} carries no duration: {timing}"
+                );
                 label
             })
             .collect();
@@ -526,7 +531,10 @@ mod tests {
         let (status, headers, _) =
             send_with_headers(&f.base, &Method::GET, "/v1/tool-approvals", &None, None).await;
         assert_eq!(status, 401);
-        assert!(headers.get("server-timing").is_none(), "an unauthenticated caller got timings");
+        assert!(
+            headers.get("server-timing").is_none(),
+            "an unauthenticated caller got timings"
+        );
 
         let (status, headers, body) = send_with_headers(
             &f.base,
@@ -537,7 +545,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200, "{body}");
-        assert!(headers.get("server-timing").is_none(), "a route that did not ask got timings");
+        assert!(
+            headers.get("server-timing").is_none(),
+            "a route that did not ask got timings"
+        );
     }
 
     /// `limit` pages the list newest first, ties by id: following `next` as

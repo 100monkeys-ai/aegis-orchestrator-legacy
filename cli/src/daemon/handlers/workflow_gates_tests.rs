@@ -1610,10 +1610,19 @@ async fn the_listing_answers_its_stages_in_server_timing_to_an_authenticated_cal
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    for stage in ["auth;dur=", "tier;dur=", "tenant;dur=", "query;dur=", "total;dur="] {
+    for stage in [
+        "auth;dur=",
+        "tier;dur=",
+        "tenant;dur=",
+        "query;dur=",
+        "total;dur=",
+    ] {
         assert!(timing.contains(stage), "no {stage} in {timing:?}");
     }
-    assert!(!timing.contains("decrypt"), "the gates decrypt nothing: {timing:?}");
+    assert!(
+        !timing.contains("decrypt"),
+        "the gates decrypt nothing: {timing:?}"
+    );
 
     let (status, headers, _) = send_with_headers(
         &world.base,

@@ -98,7 +98,9 @@ tokio::task_local! {
 fn with<R>(f: impl FnOnce(&mut Timing) -> R) -> Option<R> {
     TIMING
         .try_with(|timing| {
-            let mut timing = timing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut timing = timing
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             f(&mut timing)
         })
         .ok()
@@ -141,7 +143,9 @@ pub fn publish() {
 pub async fn server_timing_layer(request: Request, next: Next) -> Response {
     let timing = Arc::new(Mutex::new(Timing::new(Instant::now())));
     let mut response = TIMING.scope(timing.clone(), next.run(request)).await;
-    let timing = timing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let timing = timing
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(value) = timing.header(timing.start.elapsed()) {
         if let Ok(value) = HeaderValue::from_str(&value) {
             response.headers_mut().append("server-timing", value);
@@ -180,7 +184,7 @@ mod tests {
         let mut timing = Timing::new(Instant::now());
         timing.authenticated = authenticated;
         timing.published = published;
-        timing.add(AUTH, Duration::from_micros(1_250));
+        timing.add(AUTH, Duration::from_micros(1_300));
         timing.add(QUERY, Duration::from_millis(40));
         timing
     }
