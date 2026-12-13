@@ -64,10 +64,10 @@ pub enum HostStateError {
 }
 
 /// A host whose edge daemon refuses an attested call: a daemon from before
-/// the attested hand-off, which an apply handed to another member needs.
-/// The plan reports it per host and the apply refuses the host with it.
-pub const OLD_DAEMON: &str = "This host's edge daemon is too old to take an apply handed to it \
-     by another member; upgrade the daemon on this host, then plan again.";
+/// the attested hand-off. Every plan and apply is attested, so the plan
+/// reports it per host and the apply refuses the host with it.
+pub const OLD_DAEMON: &str = "This host's edge daemon is too old to take an attested plan or \
+     apply; upgrade the daemon on this host, then run it again.";
 
 /// The daemon's own refusal of an attested call, as a daemon from before
 /// the attested hand-off words it.
