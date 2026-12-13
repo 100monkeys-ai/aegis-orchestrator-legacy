@@ -179,11 +179,12 @@ async fn suspended_colony(
     let status = match state.team_access.colony(tenant_id) {
         Some(status) => status,
         None => {
+            let read_at = state.team_access.generation();
             let team_repo = state.team_repo.as_ref()?;
             match team_repo.find_by_tenant_id(tenant_id).await {
                 Ok(team) => {
                     let status = team.map(|team| (team.id, team.status));
-                    state.team_access.remember_colony(tenant_id, status);
+                    state.team_access.remember_colony(tenant_id, status, read_at);
                     status
                 }
                 Err(e) => {
@@ -261,6 +262,7 @@ async fn consumer_team_switch(
         publish_switch(state, identity, base_tenant, &access, via);
         return Ok(access.tenant_id);
     }
+    let read_at = state.team_access.generation();
     let (Some(team_repo), Some(membership_repo)) =
         (state.team_repo.as_ref(), state.membership_repo.as_ref())
     else {
@@ -288,7 +290,7 @@ async fn consumer_team_switch(
             };
             state
                 .team_access
-                .remember_member(&identity.sub, team_slug.as_str(), access.clone());
+                .remember_member(&identity.sub, team_slug.as_str(), access.clone(), read_at);
             publish_switch(state, identity, base_tenant, &access, via);
             Ok(access.tenant_id)
         }

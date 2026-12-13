@@ -32,7 +32,7 @@ use super::person_tier::{PersonTierError, PersonTiers};
 use crate::domain::iam::ZaruTier;
 use crate::domain::team::{TeamEvent, TeamId, TeamStatus};
 use crate::domain::tenant::TenantId;
-use crate::infrastructure::event_bus::{DomainEvent, EventBusError, EventReceiver};
+use crate::infrastructure::event_bus::{DomainEvent, EventBus, EventBusError, EventReceiver};
 
 /// How long the request path remembers a person's tier and their access to a
 /// team.
@@ -127,7 +127,13 @@ impl TeamAccessCache {
         fresh(entry.1, self.ttl).then(|| entry.0.clone())
     }
 
-    pub fn remember_member(&self, sub: &str, slug: &str, access: TeamAccess) {
+    /// The cache's generation, read before the lookup whose answer is
+    /// to be remembered.
+    pub fn generation(&self) -> u64 {
+        0
+    }
+
+    pub fn remember_member(&self, sub: &str, slug: &str, access: TeamAccess, _read_at: u64) {
         self.members.insert(
             (sub.to_string(), slug.to_string()),
             (access, Instant::now()),
@@ -141,7 +147,7 @@ impl TeamAccessCache {
         fresh(entry.1, self.ttl).then_some(entry.0)
     }
 
-    pub fn remember_colony(&self, tenant_id: &TenantId, status: ColonyStatus) {
+    pub fn remember_colony(&self, tenant_id: &TenantId, status: ColonyStatus, _read_at: u64) {
         self.colonies
             .insert(tenant_id.clone(), (status, Instant::now()));
     }
@@ -167,9 +173,18 @@ impl TeamAccessCache {
     }
 }
 
-/// Forget what a team event on this node changes, until the bus closes. A
-/// receiver that lagged (events were dropped) forgets everything.
-pub async fn forget_on_team_events(
+/// Forget what a team event changes, until the bus closes. A receiver that
+/// lagged (events were dropped) forgets everything.
+pub fn forget_on_team_events(
+    bus: &EventBus,
+    tiers: Option<Arc<CachedPersonTiers>>,
+    access: Arc<TeamAccessCache>,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let events = bus.subscribe();
+    forget_on(events, tiers, access)
+}
+
+async fn forget_on(
     mut events: EventReceiver,
     tiers: Option<Arc<CachedPersonTiers>>,
     access: Arc<TeamAccessCache>,
@@ -222,7 +237,7 @@ fn forget(event: &TeamEvent, tiers: Option<&CachedPersonTiers>, access: &TeamAcc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::infrastructure::event_bus::EventBus;
+    use crate::infrastructure::event_bus::{EventBus, EventOrigin};
     use chrono::Utc;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Mutex;
@@ -297,7 +312,7 @@ mod tests {
     fn a_membership_is_remembered_per_person_and_slug_until_forgotten() {
         let cache = TeamAccessCache::new(Duration::from_secs(30));
         let team = TeamId::new();
-        cache.remember_member("u1", "t-a", access(team));
+        cache.remember_member("u1", "t-a", access(team), cache.generation());
         assert_eq!(cache.member("u1", "t-a"), Some(access(team)));
         assert_eq!(cache.member("u2", "t-a"), None);
         cache.forget_member("u1", &team);
@@ -309,8 +324,8 @@ mod tests {
         let cache = TeamAccessCache::new(Duration::from_secs(30));
         let team = TeamId::new();
         let tenant = access(team).tenant_id;
-        cache.remember_member("u1", "t-a", access(team));
-        cache.remember_colony(&tenant, Some((team, TeamStatus::Active)));
+        cache.remember_member("u1", "t-a", access(team), cache.generation());
+        cache.remember_colony(&tenant, Some((team, TeamStatus::Active)), cache.generation());
         cache.forget_team(&team);
         assert_eq!(cache.member("u1", "t-a"), None);
         assert_eq!(cache.colony(&tenant), None);
@@ -320,8 +335,8 @@ mod tests {
     fn nothing_is_remembered_past_the_ttl() {
         let cache = TeamAccessCache::new(Duration::ZERO);
         let team = TeamId::new();
-        cache.remember_member("u1", "t-a", access(team));
-        cache.remember_colony(&access(team).tenant_id, None);
+        cache.remember_member("u1", "t-a", access(team), cache.generation());
+        cache.remember_colony(&access(team).tenant_id, None, cache.generation());
         assert_eq!(cache.member("u1", "t-a"), None);
         assert_eq!(cache.colony(&access(team).tenant_id), None);
     }
@@ -337,15 +352,18 @@ mod tests {
         let cache = Arc::new(TeamAccessCache::new(Duration::from_secs(30)));
         let team = TeamId::new();
         let other = TeamId::new();
-        cache.remember_member("u1", "t-a", access(team));
-        cache.remember_colony(&access(other).tenant_id, Some((other, TeamStatus::Active)));
+        cache.remember_member("u1", "t-a", access(team), cache.generation());
+        cache.remember_colony(
+            &access(other).tenant_id,
+            Some((other, TeamStatus::Active)),
+            cache.generation(),
+        );
         tiers.tier_of("u1").await.unwrap();
         tokio::spawn(forget_on_team_events(
-            bus.subscribe(),
+            &bus,
             Some(tiers.clone()),
             cache.clone(),
         ));
-        tokio::task::yield_now().await;
 
         bus.publish_team_event(TeamEvent::MembershipRevoked {
             team_id: team,
@@ -371,5 +389,197 @@ mod tests {
         assert_eq!(cache.colony(&access(other).tenant_id), None);
         tiers.tier_of("u1").await.unwrap();
         assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+    }
+
+    /// Wait until `done` holds, for at most a second.
+    async fn eventually(done: impl Fn() -> bool) {
+        for _ in 0..100 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_revocation_relayed_from_a_peer_is_forgotten_at_once() {
+        let bus = EventBus::new(16);
+        let source = table(Some(ZaruTier::Business));
+        let tiers = Arc::new(CachedPersonTiers::new(
+            source.clone(),
+            Duration::from_secs(30),
+        ));
+        let cache = Arc::new(TeamAccessCache::new(Duration::from_secs(30)));
+        let team = TeamId::new();
+        let other = TeamId::new();
+        cache.remember_member("u1", "t-a", access(team), cache.generation());
+        cache.remember_colony(
+            &access(other).tenant_id,
+            Some((other, TeamStatus::Active)),
+            cache.generation(),
+        );
+        tiers.tier_of("u1").await.unwrap();
+        tokio::spawn(forget_on_team_events(
+            &bus,
+            Some(tiers.clone()),
+            cache.clone(),
+        ));
+
+        let peer = |seq| EventOrigin {
+            node_id: uuid::Uuid::new_v4(),
+            incarnation: 1,
+            seq,
+        };
+        bus.publish_relayed(
+            DomainEvent::Team(TeamEvent::MembershipRevoked {
+                team_id: team,
+                user_id: "u1".into(),
+                revoked_by: "owner".into(),
+                revoked_at: Utc::now(),
+            }),
+            peer(1),
+        );
+        bus.publish_relayed(
+            DomainEvent::Team(TeamEvent::StatusChanged {
+                team_id: other,
+                previous: TeamStatus::Active,
+                current: TeamStatus::Suspended,
+                changed_at: Utc::now(),
+            }),
+            peer(2),
+        );
+        eventually(|| {
+            cache.member("u1", "t-a").is_none() && cache.colony(&access(other).tenant_id).is_none()
+        })
+        .await;
+        assert_eq!(
+            cache.member("u1", "t-a"),
+            None,
+            "a membership revoked on a peer is still let through on this node"
+        );
+        assert_eq!(
+            cache.colony(&access(other).tenant_id),
+            None,
+            "a team suspended on a peer still reads active on this node"
+        );
+        tiers.tier_of("u1").await.unwrap();
+        assert_eq!(
+            source.reads.load(Ordering::SeqCst),
+            2,
+            "a tier forgotten on a peer is still remembered on this node"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_relay_resync_forgets_everything() {
+        let bus = EventBus::new(16);
+        let source = table(Some(ZaruTier::Business));
+        let tiers = Arc::new(CachedPersonTiers::new(
+            source.clone(),
+            Duration::from_secs(30),
+        ));
+        let cache = Arc::new(TeamAccessCache::new(Duration::from_secs(30)));
+        let team = TeamId::new();
+        cache.remember_member("u1", "t-a", access(team), cache.generation());
+        tiers.tier_of("u1").await.unwrap();
+        tokio::spawn(forget_on_team_events(
+            &bus,
+            Some(tiers.clone()),
+            cache.clone(),
+        ));
+
+        // Relayed events may have been missed (a gap, a dropped stream).
+        bus.request_resync();
+        eventually(|| cache.member("u1", "t-a").is_none()).await;
+        assert_eq!(
+            cache.member("u1", "t-a"),
+            None,
+            "after a relay gap a membership is still remembered"
+        );
+        tiers.tier_of("u1").await.unwrap();
+        assert_eq!(
+            source.reads.load(Ordering::SeqCst),
+            2,
+            "after a relay gap a tier is still remembered"
+        );
+    }
+
+    #[test]
+    fn a_team_lookup_that_began_before_a_forget_is_not_remembered() {
+        let cache = TeamAccessCache::new(Duration::from_secs(30));
+        let team = TeamId::new();
+        let tenant = access(team).tenant_id;
+
+        // Start a read, forget, finish the read.
+        let read_at = cache.generation();
+        cache.forget_member("u1", &team);
+        cache.remember_member("u1", "t-a", access(team), read_at);
+        assert_eq!(
+            cache.member("u1", "t-a"),
+            None,
+            "a membership read before its revocation was remembered after it"
+        );
+
+        let read_at = cache.generation();
+        cache.forget_team(&team);
+        cache.remember_colony(&tenant, Some((team, TeamStatus::Active)), read_at);
+        assert_eq!(
+            cache.colony(&tenant),
+            None,
+            "a status read before its change was remembered after it"
+        );
+
+        // A read that began after the forget is remembered.
+        cache.remember_member("u1", "t-a", access(team), cache.generation());
+        assert_eq!(cache.member("u1", "t-a"), Some(access(team)));
+    }
+
+    /// A tier table whose read waits until it is let go.
+    struct Gate {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        reads: AtomicU32,
+    }
+
+    #[async_trait]
+    impl PersonTiers for Gate {
+        async fn tier_of(&self, _: &str) -> Result<ZaruTier, PersonTierError> {
+            let n = self.reads.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            Ok(ZaruTier::Business)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tier_read_that_began_before_a_forget_is_not_remembered() {
+        let gate = Arc::new(Gate {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            reads: AtomicU32::new(0),
+        });
+        let tiers = Arc::new(CachedPersonTiers::new(
+            gate.clone(),
+            Duration::from_secs(30),
+        ));
+
+        // Start a read, forget, finish the read.
+        let read = tokio::spawn({
+            let tiers = tiers.clone();
+            async move { tiers.tier_of("u1").await }
+        });
+        gate.started.notified().await;
+        tiers.forget("u1");
+        gate.release.notify_one();
+        read.await.unwrap().unwrap();
+
+        tiers.tier_of("u1").await.unwrap();
+        assert_eq!(
+            gate.reads.load(Ordering::SeqCst),
+            2,
+            "a tier read before it was forgotten was remembered after"
+        );
     }
 }
