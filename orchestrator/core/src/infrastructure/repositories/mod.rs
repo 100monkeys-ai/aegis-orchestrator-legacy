@@ -76,6 +76,7 @@ pub mod postgres_vault_audit;
 pub mod postgres_vault_delete_queue;
 pub mod postgres_vault_owners;
 pub mod postgres_volume;
+pub mod postgres_volume_lease;
 pub mod postgres_webhook_source;
 pub use postgres_api_key::PostgresApiKeyRepository;
 pub use postgres_canvas::PostgresCanvasSessionRepository;
@@ -87,6 +88,8 @@ pub use postgres_script::PostgresScriptRepository;
 pub use postgres_team::{PgMembershipRepository, PgTeamInvitationRepository, PgTeamRepository};
 pub mod postgres_workflow;
 pub mod postgres_workflow_execution;
+#[cfg(test)]
+pub(crate) mod test_db;
 
 use crate::domain::agent::AgentStatus;
 use crate::domain::agent::{Agent, AgentId, AgentScope};
