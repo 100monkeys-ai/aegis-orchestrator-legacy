@@ -1360,7 +1360,11 @@ mod tests {
         );
     }
 
-    struct FailingAppendRepo;
+    /// A store whose append fails, or never answers when `hang`, as a
+    /// statement waiting on a lock does.
+    struct FailingAppendRepo {
+        hang: bool,
+    }
 
     #[async_trait]
     impl WorkflowExecutionRepository for FailingAppendRepo {
@@ -1422,6 +1426,9 @@ mod tests {
             _payload: serde_json::Value,
             _iteration_number: Option<u8>,
         ) -> Result<(), RepositoryError> {
+            if self.hang {
+                std::future::pending::<()>().await;
+            }
             Err(RepositoryError::Database("append failed".to_string()))
         }
 
@@ -1459,6 +1466,44 @@ mod tests {
         ) -> Result<Vec<crate::domain::workflow::WorkflowExecution>, RepositoryError> {
             Ok(vec![])
         }
+    }
+
+    /// An event whose handling waits on something that never answers (run
+    /// f6e31891's publish on 2026-12-13 waited ten minutes on core) ends at
+    /// its deadline with [`EventDeadlineExceeded`], naming the event, so the
+    /// route answers and the worker retries.
+    #[tokio::test]
+    async fn an_event_whose_handling_never_finishes_ends_at_its_deadline() {
+        let listener = TemporalEventListener::new(
+            Arc::new(EventBus::new(16)),
+            Arc::new(FailingAppendRepo { hang: true }),
+        );
+        let payload = TemporalEventPayload {
+            event_type: "WorkflowStateEntered".to_string(),
+            execution_id: "f6e31891-0000-4000-8000-000000000000".to_string(),
+            temporal_sequence_number: 7,
+            workflow_id: Some("123e4567-e89b-12d3-a456-426614174000".to_string()),
+            state_name: Some("REFRESH".to_string()),
+            timestamp: "2026-12-13T10:28:53Z".to_string(),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            listener.handle_event_within(payload, std::time::Duration::from_millis(100)),
+        )
+        .await
+        .expect("handling ran past its deadline");
+        let error = outcome.expect_err("an event that never finished was handled");
+        let exceeded = error
+            .downcast_ref::<EventDeadlineExceeded>()
+            .unwrap_or_else(|| panic!("not a deadline error: {error:#}"));
+        assert_eq!(exceeded.event_type, "WorkflowStateEntered");
+        assert_eq!(
+            exceeded.execution_id,
+            "f6e31891-0000-4000-8000-000000000000"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[tokio::test]
@@ -1553,7 +1598,7 @@ mod tests {
     #[tokio::test]
     async fn test_handle_event_does_not_publish_when_append_fails() {
         let event_bus = Arc::new(EventBus::new(16));
-        let listener = TemporalEventListener::new(event_bus.clone(), Arc::new(FailingAppendRepo));
+        let listener = TemporalEventListener::new(event_bus.clone(), Arc::new(FailingAppendRepo { hang: false }));
         let mut receiver = event_bus.subscribe();
 
         let payload = TemporalEventPayload {
