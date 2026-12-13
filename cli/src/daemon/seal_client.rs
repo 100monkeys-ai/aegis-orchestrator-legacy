@@ -536,6 +536,33 @@ mod tests {
         assert_eq!(plain, "No.");
     }
 
+    /// A stored profile core no longer finds in the workspace is refused
+    /// with core's sentence and how to choose another; the CLI never falls
+    /// back to no profile.
+    #[test]
+    fn a_gone_profile_is_told_with_cores_sentence_and_how_to_choose() {
+        let gone = json!({
+            "status": "invalid_arguments",
+            "error": {
+                "code": "INVALID_ARGUMENTS",
+                "message": "The profile chosen for this run no longer exists.",
+                "context": null,
+                "tool": "aegis.secret.list",
+                "needs": {"family": "profile", "page": "/vault/profiles"},
+            }
+        });
+        let told = refusal_text(&gone, Some("https://ask.myzaru.com"));
+        assert!(
+            told.starts_with("The profile chosen for this run no longer exists."),
+            "{told}"
+        );
+        assert!(
+            told.contains("https://ask.myzaru.com/vault/profiles"),
+            "{told}"
+        );
+        assert!(told.contains("aegis profile use"), "{told}");
+    }
+
     /// The call's error carries the same text.
     #[tokio::test]
     async fn a_refused_call_errs_with_the_sentence_and_page() {

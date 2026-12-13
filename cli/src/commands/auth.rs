@@ -424,7 +424,7 @@ mod logout_tests {
             roles: vec![],
             scopes: vec![],
             login: Default::default(),
-            chosen_profile: None,
+            chosen_profiles: Default::default(),
         };
 
         revoke_session_at(
