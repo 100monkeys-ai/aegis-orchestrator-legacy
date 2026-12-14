@@ -726,6 +726,7 @@ mod tests {
                 security_context: Some("zaru-pro".to_string()),
                 principal_subject: Some("user-123".to_string()),
                 user_id: Some("user-123".to_string()),
+                caller_identity_kind: None,
                 workload_id: Some("zaru-session-42".to_string()),
                 zaru_tier: Some("pro".to_string()),
                 tenant_id: TenantId::consumer(),
@@ -754,6 +755,61 @@ mod tests {
         assert_eq!(saved_session.zaru_tier.as_deref(), Some("pro"));
     }
 
+    /// AEGIS security-audits/014 §5, B's caveat: the session records the
+    /// identity kind of the caller the route authenticated, so dispatch can
+    /// rebuild an operator as an operator.
+    #[tokio::test]
+    async fn attestation_records_the_callers_kind_on_the_session() {
+        let security_context_repo = Arc::new(InMemorySecurityContextRepository::new());
+        security_context_repo
+            .save(test_context("aegis-system-operator"))
+            .await
+            .unwrap();
+        let seal_session_repo = Arc::new(InMemorySealSessionRepository::new());
+        let issuer =
+            Arc::new(SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "aegis-orchestrator").unwrap());
+        let verifier = SecurityTokenVerifier::new(
+            TEST_RSA_PUBLIC_PEM,
+            "aegis-orchestrator",
+            &["aegis-agents"],
+        )
+        .unwrap();
+        let service =
+            AttestationServiceImpl::new(security_context_repo, seal_session_repo.clone(), issuer);
+        let operator = crate::domain::iam::IdentityKind::Operator {
+            aegis_role: crate::domain::iam::AegisRole::Operator,
+        };
+
+        let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+        let response = service
+            .attest(AttestationRequest {
+                agent_id: None,
+                execution_id: None,
+                container_id: None,
+                public_key_pem: STANDARD.encode(signing_key.verifying_key().as_bytes()),
+                security_context: Some("aegis-system-operator".to_string()),
+                principal_subject: None,
+                user_id: Some("operator-sub".to_string()),
+                caller_identity_kind: Some(operator.clone()),
+                workload_id: None,
+                zaru_tier: None,
+                tenant_id: TenantId::system(),
+                realm: RealmKind::System,
+                task_summary: None,
+                attested_by: crate::domain::seal_session::AttestingCredential::Interactive,
+            })
+            .await
+            .unwrap();
+
+        let token = verifier.verify(response.security_token.expose()).unwrap();
+        let saved_session = seal_session_repo
+            .find_active_by_agent(&AgentId::from_string(&token.claims.sub).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved_session.caller_identity_kind, Some(operator));
+    }
+
     #[tokio::test]
     async fn attest_rejects_unknown_explicit_security_context() {
         let security_context_repo = Arc::new(InMemorySecurityContextRepository::new());
@@ -777,6 +833,7 @@ mod tests {
                 security_context: Some("zaru-enterprise".to_string()),
                 principal_subject: Some("user-456".to_string()),
                 user_id: Some("user-456".to_string()),
+                caller_identity_kind: None,
                 workload_id: Some("zaru-session-99".to_string()),
                 zaru_tier: Some("enterprise".to_string()),
                 tenant_id: TenantId::consumer(),
@@ -817,6 +874,7 @@ mod tests {
                 security_context: Some("zaru-pro".to_string()),
                 principal_subject: None,
                 user_id: None,
+                caller_identity_kind: None,
                 workload_id: None,
                 zaru_tier: None,
                 tenant_id: TenantId::system(),
@@ -862,6 +920,7 @@ mod tests {
                 security_context: Some("research-safe".to_string()),
                 principal_subject: None,
                 user_id: None,
+                caller_identity_kind: None,
                 workload_id: None,
                 zaru_tier: None,
                 tenant_id: TenantId::consumer(),
@@ -909,6 +968,7 @@ mod tests {
                 security_context: Some("tenant-acme-corp-research".to_string()),
                 principal_subject: None,
                 user_id: None,
+                caller_identity_kind: None,
                 workload_id: None,
                 zaru_tier: None,
                 tenant_id: wrong_tenant,
@@ -958,6 +1018,7 @@ mod tests {
                 security_context: Some("tenant-acme-corp-research".to_string()),
                 principal_subject: None,
                 user_id: None,
+                caller_identity_kind: None,
                 workload_id: None,
                 zaru_tier: None,
                 tenant_id: correct_tenant,
@@ -1011,6 +1072,7 @@ mod tests {
                     security_context: Some("zaru-pro".to_string()),
                     principal_subject: None,
                     user_id: None,
+                    caller_identity_kind: None,
                     workload_id: None,
                     zaru_tier: Some("pro".to_string()),
                     tenant_id: TenantId::consumer(),

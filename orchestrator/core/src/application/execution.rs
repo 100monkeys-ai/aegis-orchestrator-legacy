@@ -3407,6 +3407,110 @@ mod tests {
         assert_eq!(execution.initiating_user_sub.as_deref(), Some("u-person"));
     }
 
+    fn operator_caller() -> UserIdentity {
+        caller(
+            "u-operator",
+            crate::domain::iam::IdentityKind::Operator {
+                aegis_role: crate::domain::iam::AegisRole::Operator,
+            },
+        )
+    }
+
+    /// AEGIS security-audits/014 §5, B's caveat: a run an operator starts
+    /// records the operator's kind with its person, and a child run inherits
+    /// it as it inherits the person.
+    #[tokio::test]
+    async fn an_operators_start_records_the_operator_kind_and_its_child_inherits_it() {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("executor", None, None);
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
+        input.workflow_execution_id = None;
+        let operator = operator_caller();
+        let id = service
+            .start_execution(
+                agent.id,
+                input.clone(),
+                "aegis-system-operator".to_string(),
+                Some(&operator),
+            )
+            .await
+            .unwrap();
+        let execution = service.get_execution_unscoped(id).await.unwrap();
+        assert_eq!(execution.initiating_user_sub.as_deref(), Some("u-operator"));
+        assert_eq!(
+            execution.initiating_user_kind,
+            Some(operator.identity_kind.clone())
+        );
+        let child =
+            crate::domain::execution::Execution::new_child(agent.id, input, 3, &execution).unwrap();
+        assert_eq!(child.initiating_user_kind, Some(operator.identity_kind));
+    }
+
+    /// A run with no person records no kind: a service account's own start,
+    /// and a workflow's agent state the worker starts for the workflow's
+    /// starter (whose kind the workflow execution does not record), rebuild
+    /// as they always did.
+    #[tokio::test]
+    async fn a_run_with_no_person_or_a_workflows_agent_state_records_no_kind() {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("executor", None, None);
+        let (workflows, workflow_execution_id) =
+            workflow_started_by(&tenant_id, Some("u-starter")).await;
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let service = service.with_workflow_executions(workflows);
+        let mut own = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
+        own.workflow_execution_id = None;
+        for input in [
+            own,
+            workflow_step_input(VolumeId::new(), workflow_execution_id),
+        ] {
+            let id = service
+                .start_execution(
+                    agent.id,
+                    input,
+                    "test-ctx".to_string(),
+                    Some(&temporal_worker()),
+                )
+                .await
+                .unwrap();
+            let execution = service.get_execution_unscoped(id).await.unwrap();
+            assert_eq!(execution.initiating_user_kind, None);
+        }
+    }
+
+    /// The kind recorded is the authenticated caller's, never a value the
+    /// run's input names.
+    #[tokio::test]
+    async fn the_recorded_kind_of_a_run_is_never_taken_from_its_input() {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("executor", None, None);
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let person = caller(
+            "u-person",
+            crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::Free,
+                tenant_id: tenant_id.clone(),
+            },
+        );
+        let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
+        input.workflow_execution_id = None;
+        input.input = serde_json::json!({
+            "tenant_id": "zaru-consumer",
+            "identity_kind": { "Operator": { "aegis_role": "Admin" } },
+            "initiating_user_kind": { "Operator": { "aegis_role": "Admin" } },
+        });
+        let id = service
+            .start_execution(agent.id, input, "test-ctx".to_string(), Some(&person))
+            .await
+            .unwrap();
+        let execution = service.get_execution_unscoped(id).await.unwrap();
+        assert_eq!(execution.initiating_user_kind, Some(person.identity_kind));
+    }
+
     /// T2: a manifest volume at the workflow workspace's mount path is not
     /// created for a workflow execution; the workflow's workspace takes its
     /// place, so the Agent state and the later ContainerRun see one volume.
