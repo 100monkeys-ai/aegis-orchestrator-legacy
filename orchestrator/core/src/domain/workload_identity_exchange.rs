@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::domain::repository::RepositoryError;
+use crate::domain::secrets::SensitiveString;
 use crate::domain::shared_kernel::TenantId;
 use crate::domain::workload_identity::{
     validate_claim_rules, Binding, BindingSpec, IssuerKind, RegistryStatus,
@@ -208,7 +209,8 @@ impl From<RefusalReason> for ExchangeRefusal {
 /// A well-formed exchange request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExchangeRequest {
-    pub subject_token: String,
+    /// The caller's subject token; its Debug is redacted.
+    pub subject_token: SensitiveString,
     /// The tenant whose issuers and bindings decide.
     pub audience: TenantId,
     /// The binding `scope=binding:<name>` names.
@@ -289,7 +291,7 @@ pub fn parse_exchange_form(
         }
     };
     Ok(ExchangeRequest {
-        subject_token: subject_token.to_string(),
+        subject_token: SensitiveString::new(subject_token),
         audience,
         binding,
     })
