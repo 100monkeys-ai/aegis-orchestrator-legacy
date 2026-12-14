@@ -1,7 +1,7 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! The caller's recorded identity kind (AEGIS security-audits/014 §5, B's
-//! caveat; migration 092) against a real PostgreSQL, with the migrations
+//! caveat; migration 094) against a real PostgreSQL, with the migrations
 //! this binary ships.
 //!
 //! CI starts a PostgreSQL and sets `AEGIS_TEST_POSTGRES_URL` to a database a
@@ -10,7 +10,7 @@
 //! elsewhere the tests say they were skipped and pass.
 //!
 //! They cover: an execution's recorded kind round-trips through the
-//! repository, and a row with none (written before migration 092) reads
+//! repository, and a row with none (written before migration 094) reads
 //! with none; a SEAL session's recorded kind round-trips through its body,
 //! and a body written before it was recorded reads with none.
 
