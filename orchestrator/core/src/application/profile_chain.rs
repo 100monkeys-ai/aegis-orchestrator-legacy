@@ -165,10 +165,9 @@ pub async fn resolve_start(
 }
 
 /// The refusal of a call that names its own `contexts` beside `chain`
-/// (AEGIS ADR-140 D10, relaxed): `Some` with the sentence naming the
-/// chain's primary profile when a binding it names is not held by every
-/// profile of the chain; `None` when every one is, or it names none, or
-/// the chain is empty.
+/// (AEGIS ADR-140 D10, relaxed): `Some` with the sentence naming the first
+/// profile of the chain that does not hold a binding it names; `None` when
+/// every profile holds every one, or it names none, or the chain is empty.
 pub async fn contexts_outside_chain(
     profiles: Option<&dyn RunProfiles>,
     tenant: &TenantId,
@@ -176,25 +175,26 @@ pub async fn contexts_outside_chain(
     chain: &ProfileChain,
     contexts: Option<&Value>,
 ) -> Result<Option<String>, ChainRefusal> {
-    let Some(primary) = chain.primary() else {
-        return Ok(None);
-    };
-    if !contexts_chosen(contexts) {
+    if chain.primary().is_none() || !contexts_chosen(contexts) {
         return Ok(None);
     }
     let profiles = profiles.ok_or_else(unavailable)?;
-    let held = chain_contexts(profiles, tenant, person, chain).await?;
-    if ExecutionContexts::from_value(contexts)
-        .outside(&held)
-        .is_empty()
-    {
-        return Ok(None);
+    let chosen = ExecutionContexts::from_value(contexts);
+    // The refusal names the profile of the chain that does not hold the
+    // binding, the first such in the chain's order (the coordinator's
+    // ruling on #599): the definition's, when it is the one.
+    for profile in chain.all() {
+        let held = bindings_of(profiles, tenant, person, profile).await?;
+        if chosen.outside(&held).is_empty() {
+            continue;
+        }
+        let name = profiles
+            .name_of(tenant, person, profile)
+            .await
+            .unwrap_or_else(|| profile.to_string());
+        return Ok(Some(contexts_outside_profile(&name)));
     }
-    let name = profiles
-        .name_of(tenant, person, primary)
-        .await
-        .unwrap_or_else(|| primary.to_string());
-    Ok(Some(contexts_outside_profile(&name)))
+    Ok(None)
 }
 
 /// Whether a definition may be saved naming `profile`: never on a

@@ -1801,7 +1801,13 @@ impl ToolInvocationService {
             let named = args
                 .get(crate::domain::execution::PROFILE_INPUT_KEY)
                 .and_then(|value| crate::domain::execution::read_profile_value(value).ok());
-            let chain = run_chain.clone().chosen(named);
+            // The definition the call starts is part of the chain too, so
+            // a connection its own profile does not hold is refused here,
+            // naming it, before anything starts or asks its person.
+            let definition = self
+                .definition_profile_of(&tool_name, &args, tenant_id)
+                .await;
+            let chain = run_chain.clone().chosen(named).narrowed_by(definition);
             let person = if in_run {
                 run_person.clone()
             } else {
