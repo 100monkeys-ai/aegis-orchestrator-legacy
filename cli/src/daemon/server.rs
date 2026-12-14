@@ -367,18 +367,47 @@ pub(crate) fn pg_connect_options(
     url.expose().parse()
 }
 
+/// How long a pooled connection may sit unused before the pool checks it
+/// with a ping on its next use. A connection used more recently goes
+/// straight to its query: from a member, a ping is a WAN round trip
+/// (AEGIS ADR-152; about 33 ms to PlanetScale).
+pub(crate) const POOL_CHECK_AFTER_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// An unused connection is closed after this, under PlanetScale's
+/// PgBouncer `server_idle_timeout` (600 s).
+pub(crate) const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// No connection is kept longer than this, under PgBouncer's
+/// `server_lifetime` (3600 s) and PlanetScale's 24-hour bound on any one
+/// connection.
+pub(crate) const POOL_MAX_LIFETIME: std::time::Duration = std::time::Duration::from_secs(1800);
+
 /// The core's database pool: the options every core connects with.
 pub(crate) fn core_pool_options(max_connections: u32) -> sqlx::postgres::PgPoolOptions {
-    core_pool_options_checking_after(max_connections, std::time::Duration::from_secs(30))
+    core_pool_options_checking_after(max_connections, POOL_CHECK_AFTER_IDLE)
 }
 
-/// [`core_pool_options`], with a connection unused for `_stale_after`
-/// checked before it is used.
+/// [`core_pool_options`], with a connection unused for `check_after`
+/// pinged before it is used, and replaced when the ping fails; one used
+/// more recently is not pinged.
 pub(crate) fn core_pool_options_checking_after(
     max_connections: u32,
-    _stale_after: std::time::Duration,
+    check_after: std::time::Duration,
 ) -> sqlx::postgres::PgPoolOptions {
-    sqlx::postgres::PgPoolOptions::new().max_connections(max_connections)
+    use sqlx::Connection;
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(max_connections)
+        .idle_timeout(POOL_IDLE_TIMEOUT)
+        .max_lifetime(POOL_MAX_LIFETIME)
+        .test_before_acquire(false)
+        .before_acquire(move |conn, meta| {
+            Box::pin(async move {
+                if meta.idle_for >= check_after {
+                    conn.ping().await?;
+                }
+                Ok(true)
+            })
+        })
 }
 
 #[cfg(test)]
