@@ -450,6 +450,9 @@ impl AttestationServiceImpl {
             request.workload_id.clone(),
             request.zaru_tier.clone(),
         );
+        // AEGIS security-audits/014 §5, B's caveat: the authenticated
+        // caller's identity kind, as the route resolved it.
+        session = session.with_caller_identity_kind(request.caller_identity_kind.clone());
         // Zaru ADR-0071 D1 (c): the credential that attested the session.
         session = session.with_attesting_credential(request.attested_by);
         if let Some(escalation) = operator_escalation {

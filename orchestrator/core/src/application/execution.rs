@@ -1478,6 +1478,18 @@ pub(crate) fn person_sub(identity: Option<&UserIdentity>) -> Option<String> {
     })
 }
 
+/// The identity kind of `identity` when it is the person an execution acts
+/// for ([`person_sub`]), recorded with them at start (AEGIS
+/// security-audits/014 §5, B's caveat); `None` otherwise. A workflow's agent
+/// state the worker starts acts for the workflow's starter, whose kind the
+/// workflow execution does not record, so it records none and its caller
+/// rebuilds as before.
+pub(crate) fn person_kind(
+    identity: Option<&UserIdentity>,
+) -> Option<crate::domain::iam::IdentityKind> {
+    person_sub(identity).and(identity.map(|id| id.identity_kind.clone()))
+}
+
 /// A new execution refused because this node is draining (ADR-152 D5.9).
 /// Retryable: another node takes it.
 #[derive(Debug, thiserror::Error)]
@@ -9308,6 +9320,9 @@ impl StandardExecutionService {
         execution.initiating_user_sub = self
             .acting_user_sub(identity, &tenant_id, persisted_input.workflow_execution_id)
             .await?;
+        // With the person, their identity kind, from the authenticated
+        // caller only (AEGIS security-audits/014 §5, B's caveat).
+        execution.initiating_user_kind = person_kind(identity);
         // AEGIS ADR-132 Update (13) S11f: every chosen binding is the
         // person's own active one before anything is recorded.
         self.refuse_unusable_contexts(

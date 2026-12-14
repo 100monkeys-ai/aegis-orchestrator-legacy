@@ -650,6 +650,9 @@ where
                 escalation_id: escalation.id,
                 aegis_role: escalation.aegis_role.clone(),
             }),
+            // No kind: the key's identity is an operator only for as long
+            // as its escalation, which the session carries and re-checks on
+            // every call (D19). Recording it would outlive the escalation.
             caller_identity_kind: None,
         });
     }
@@ -668,7 +671,7 @@ where
             _ => None,
         },
         escalation: None,
-        caller_identity_kind: None,
+        caller_identity_kind: Some(identity.identity_kind.clone()),
     })
 }
 

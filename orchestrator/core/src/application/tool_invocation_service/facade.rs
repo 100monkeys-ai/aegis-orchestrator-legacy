@@ -1048,20 +1048,28 @@ impl ToolInvocationService {
             .await?;
 
         // 5. Build caller identity from the session's user_id, if present.
-        //    Its tier is the person's (AEGIS ADR-081, Update of 2026-12-12).
+        //    An operator recorded at attestation is rebuilt an operator
+        //    (AEGIS security-audits/014 §5, B's caveat); every other caller
+        //    is rebuilt a consumer, as before, its tier the person's (AEGIS
+        //    ADR-081, Update of 2026-12-12).
         let seal_caller_identity: Option<crate::domain::iam::UserIdentity> =
             match session.user_id.as_ref() {
-                Some(uid) => Some(crate::domain::iam::UserIdentity {
-                    sub: uid.clone(),
-                    realm_slug: "zaru-consumer".to_string(),
-                    email: None,
-                    email_verified: false,
-                    name: None,
-                    identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
-                        zaru_tier: self.person_tier(uid, &security_context).await?,
-                        tenant_id: tenant_id.clone(),
+                Some(uid) => Some(
+                    match recorded_operator(session.caller_identity_kind.as_ref()) {
+                        Some(operator) => operator_caller(uid, operator),
+                        None => crate::domain::iam::UserIdentity {
+                            sub: uid.clone(),
+                            realm_slug: "zaru-consumer".to_string(),
+                            email: None,
+                            email_verified: false,
+                            name: None,
+                            identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
+                                zaru_tier: self.person_tier(uid, &security_context).await?,
+                                tenant_id: tenant_id.clone(),
+                            },
+                        },
                     },
-                }),
+                ),
                 None => None,
             };
 
@@ -1459,19 +1467,25 @@ impl ToolInvocationService {
         // none (AEGIS ADR-132's Update, G2; `execution::person_sub`). A row
         // written before that rule may still hold the worker's subject.
         // Its tier is set below, once the security context is loaded.
-        let mut caller_identity: Option<crate::domain::iam::UserIdentity> = execution
-            .initiating_user_sub
-            .as_ref()
-            .map(|sub| crate::domain::iam::UserIdentity {
-                sub: sub.clone(),
-                realm_slug: "zaru-consumer".to_string(),
-                email: None,
-                email_verified: false,
-                name: None,
-                identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
-                    zaru_tier: crate::domain::iam::ZaruTier::Free,
-                    tenant_id: execution.tenant_id.clone(),
-                },
+        // An operator recorded with the person at start is rebuilt an
+        // operator (AEGIS security-audits/014 §5, B's caveat); every other
+        // person is rebuilt a consumer, as before.
+        let mut caller_identity: Option<crate::domain::iam::UserIdentity> =
+            execution.initiating_user_sub.as_ref().map(|sub| {
+                match recorded_operator(execution.initiating_user_kind.as_ref()) {
+                    Some(operator) => operator_caller(sub, operator),
+                    None => crate::domain::iam::UserIdentity {
+                        sub: sub.clone(),
+                        realm_slug: "zaru-consumer".to_string(),
+                        email: None,
+                        email_verified: false,
+                        name: None,
+                        identity_kind: crate::domain::iam::IdentityKind::ConsumerUser {
+                            zaru_tier: crate::domain::iam::ZaruTier::Free,
+                            tenant_id: execution.tenant_id.clone(),
+                        },
+                    },
+                }
             });
 
         let security_context = self
@@ -1497,8 +1511,12 @@ impl ToolInvocationService {
                 ))
             })?;
 
-        // The person's tier (AEGIS ADR-081, Update of 2026-12-12).
-        if let Some(identity) = caller_identity.as_mut() {
+        // The person's tier (AEGIS ADR-081, Update of 2026-12-12); an
+        // operator has none.
+        if let Some(identity) = caller_identity
+            .as_mut()
+            .filter(|identity| !is_operator(&identity.identity_kind))
+        {
             let tier = self
                 .person_tier(&identity.sub, &security_context)
                 .await
@@ -4711,6 +4729,39 @@ pub enum ImageGenerateError {
     /// The provider, the volume or the record failed.
     #[error("{0}")]
     Failed(String),
+}
+
+/// The operator kind a session or run recorded for its caller, if it
+/// recorded one (AEGIS security-audits/014 §5, B's caveat). The kind is
+/// recorded only from the authenticated identity: at attestation by
+/// `/v1/seal/attest`, at start from the starting caller. Any other recorded
+/// kind, and none, rebuilds the caller as a consumer, as before (fail
+/// closed): only the operator gate needed the real kind, and widening what a
+/// service account or a tenant user may do on the SEAL path is not this
+/// change's to decide.
+fn recorded_operator(
+    recorded: Option<&crate::domain::iam::IdentityKind>,
+) -> Option<crate::domain::iam::IdentityKind> {
+    recorded.filter(|kind| is_operator(kind)).cloned()
+}
+
+fn is_operator(kind: &crate::domain::iam::IdentityKind) -> bool {
+    matches!(kind, crate::domain::iam::IdentityKind::Operator { .. })
+}
+
+/// The caller `sub` rebuilt as the operator its session or run recorded.
+fn operator_caller(
+    sub: &str,
+    operator: crate::domain::iam::IdentityKind,
+) -> crate::domain::iam::UserIdentity {
+    crate::domain::iam::UserIdentity {
+        sub: sub.to_string(),
+        realm_slug: "aegis-system".to_string(),
+        email: None,
+        email_verified: false,
+        name: None,
+        identity_kind: operator,
+    }
 }
 
 #[cfg(test)]
