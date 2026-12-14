@@ -166,7 +166,7 @@ pub const OWN_UNFINISHED_SQL: &str = r#"
             "#;
 
 /// The identity kind recorded with an execution's person (AEGIS
-/// security-audits/014 §5, B's caveat; migration 092). A row written before
+/// security-audits/014 §5, B's caveat; migration 094). A row written before
 /// it holds none; a value that does not read as a kind is treated as none,
 /// so its caller rebuilds as before (fail closed).
 fn recorded_kind(value: Option<serde_json::Value>) -> Option<crate::domain::iam::IdentityKind> {
