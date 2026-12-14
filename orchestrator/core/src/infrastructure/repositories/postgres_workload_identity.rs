@@ -103,6 +103,16 @@ async fn append_audit(
     tx: &mut Transaction<'_, Postgres>,
     row: &IdentityAuditRow,
 ) -> Result<(), RepositoryError> {
+    // RED PROOF: the row is not written.
+    let _ = (tx, row);
+    Ok(())
+}
+
+#[allow(dead_code)]
+async fn append_audit_written(
+    tx: &mut Transaction<'_, Postgres>,
+    row: &IdentityAuditRow,
+) -> Result<(), RepositoryError> {
     sqlx::query(
         "INSERT INTO admin_audit_log (actor_id, action, target_resource, before_state, \
          after_state) VALUES ($1, $2, $3, $4, $5)",

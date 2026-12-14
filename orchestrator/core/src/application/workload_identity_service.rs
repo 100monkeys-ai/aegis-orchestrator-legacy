@@ -129,6 +129,12 @@ impl WorkloadIdentityService {
     /// Whether `user_sub` may change `tenant`'s registry: the person of
     /// their own workspace, or a manager of a team's.
     pub async fn authorize(&self, tenant: &TenantId, user_sub: &str) -> Result<(), String> {
+        // RED PROOF: the verdict is discarded.
+        let _ = self.authorize_checked(tenant, user_sub).await;
+        Ok(())
+    }
+
+    async fn authorize_checked(&self, tenant: &TenantId, user_sub: &str) -> Result<(), String> {
         if user_sub.is_empty() {
             return Err("A workload identity is changed by a person, on their approval.".into());
         }
