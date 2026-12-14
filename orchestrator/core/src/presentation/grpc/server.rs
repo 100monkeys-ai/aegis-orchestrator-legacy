@@ -42,9 +42,16 @@ use crate::presentation::metrics_middleware::GrpcMetricsLayer;
 // Generated protobuf code lives in infrastructure::aegis_runtime_proto (ADR-042)
 // so that both the server and the CortexGrpcClient client share the same Rust types.
 use crate::infrastructure::aegis_runtime_proto::aegis_runtime_server::{
-    AegisRuntime, AegisRuntimeServer,
+    AegisRuntime, AegisRuntimeServer, SERVICE_NAME as AEGIS_RUNTIME_SERVICE,
 };
 use crate::infrastructure::aegis_runtime_proto::*;
+
+/// The path gRPC serves an AegisRuntime RPC at, `/<package>.<Service>/<Method>`,
+/// built from the service name tonic generates from the proto, so it is the
+/// path a caller dials and the one `spec.grpc_auth.exempt_methods` matches.
+fn method_path(method: &str) -> String {
+    format!("/{AEGIS_RUNTIME_SERVICE}/{method}")
+}
 
 /// Normalizes the maximum number of attempts for running a container step.
 /// Treats `0` (the proto3 default for unset fields) as `1`, since at least
@@ -255,13 +262,16 @@ impl AegisRuntimeService {
     ///
     /// For service-account callers, the `x-tenant-id` delegation is applied
     /// on top of the interceptor-derived value via `tenant_id_from_request`.
+    ///
+    /// `method` is the RPC's name as the proto declares it (`ExecuteAgent`);
+    /// the path checked against `exempt_methods` is [`method_path`] of it.
     async fn authorize<T>(
         &self,
         request: &Request<T>,
         method: &str,
     ) -> Result<Option<(UserIdentity, TenantId, ScopeGuard)>, Status> {
         if let Some(interceptor) = &self.grpc_auth {
-            return validate_grpc_request(interceptor, request, method).await;
+            return validate_grpc_request(interceptor, request, &method_path(method)).await;
         }
 
         Ok(None)
@@ -340,9 +350,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<ExecuteAgentRequest>,
     ) -> Result<Response<Self::ExecuteAgentStream>, Status> {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/ExecuteAgent")
-            .await?;
+        let auth = self.authorize(&request, "ExecuteAgent").await?;
         let (identity, tenant_id, scope_guard) = match auth {
             Some((id, tid, sg)) => {
                 // For service accounts, apply x-tenant-id delegation on top of the
@@ -661,9 +669,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<ExecuteSystemCommandRequest>,
     ) -> Result<Response<ExecuteSystemCommandResponse>, Status> {
-        let _identity = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/ExecuteSystemCommand")
-            .await?;
+        let _identity = self.authorize(&request, "ExecuteSystemCommand").await?;
         let req = request.into_inner();
 
         // Execute command using tokio::process::Command
@@ -710,9 +716,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<ValidateRequest>,
     ) -> Result<Response<ValidateResponse>, Status> {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/ValidateWithJudges")
-            .await?;
+        let auth = self.authorize(&request, "ValidateWithJudges").await?;
         let tenant_id = match auth {
             Some((_id, tid, _sg)) => tid,
             None => Self::tenant_id_from_request(None, &request),
@@ -827,9 +831,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<AttestAgentRequest>,
     ) -> Result<Response<AttestAgentResponse>, Status> {
-        let _identity = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/AttestAgent")
-            .await?;
+        let _identity = self.authorize(&request, "AttestAgent").await?;
         let req = request.into_inner();
 
         let attestation_service = self.attestation_service.as_ref().ok_or_else(|| {
@@ -871,9 +873,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<InvokeToolRequest>,
     ) -> Result<Response<InvokeToolResponse>, Status> {
-        let _identity = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/InvokeTool")
-            .await?;
+        let _identity = self.authorize(&request, "InvokeTool").await?;
 
         // The SEAL protocol requires 'protocol' and 'timestamp' fields for replay
         // protection and canonical signing (ADR-035 §3). The current protobuf schema
@@ -890,9 +890,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<IngestStimulusRequest>,
     ) -> Result<Response<IngestStimulusResponse>, Status> {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/IngestStimulus")
-            .await?;
+        let auth = self.authorize(&request, "IngestStimulus").await?;
         let (identity, tenant_id, scope_guard) = match auth {
             Some((id, tid, sg)) => {
                 let effective_tid = Self::tenant_id_from_request(Some(&id), &request);
@@ -943,9 +941,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<ExecuteContainerRunRequest>,
     ) -> Result<Response<ExecuteContainerRunResponse>, Status> {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/ExecuteContainerRun")
-            .await?;
+        let auth = self.authorize(&request, "ExecuteContainerRun").await?;
         // The tenant the step's run is read in (AEGIS ADR-141 F6): a
         // service account's delegation, by `x-tenant-id` or else the
         // request's own `tenant_id`; any other caller's own tenant.
@@ -1105,9 +1101,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<RunRepositoryActionRequest>,
     ) -> Result<Response<RunRepositoryActionResponse>, Status> {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/RunRepositoryAction")
-            .await?;
+        let auth = self.authorize(&request, "RunRepositoryAction").await?;
         let tenant_id = Self::step_tenant(auth, &request, "");
         let req = request.into_inner();
         let run = uuid::Uuid::parse_str(&req.workflow_execution_id).map_err(|e| {
@@ -1136,9 +1130,7 @@ impl AegisRuntime for AegisRuntimeService {
         request: Request<crate::infrastructure::aegis_runtime_proto::RunHostActionRequest>,
     ) -> Result<Response<crate::infrastructure::aegis_runtime_proto::RunHostActionResponse>, Status>
     {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/RunHostAction")
-            .await?;
+        let auth = self.authorize(&request, "RunHostAction").await?;
         let tenant_id = Self::step_tenant(auth, &request, "");
         let req = request.into_inner();
         let run = uuid::Uuid::parse_str(&req.workflow_execution_id).map_err(|e| {
@@ -1172,9 +1164,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<RunImageGenerateRequest>,
     ) -> Result<Response<RunImageGenerateResponse>, Status> {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/RunImageGenerate")
-            .await?;
+        let auth = self.authorize(&request, "RunImageGenerate").await?;
         let tenant_id = Self::step_tenant(auth, &request, "");
         let req = request.into_inner();
         let run = uuid::Uuid::parse_str(&req.workflow_execution_id).map_err(|e| {
@@ -1201,9 +1191,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<SearchAgentsRequest>,
     ) -> Result<Response<SearchAgentsResponse>, Status> {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/SearchAgents")
-            .await?;
+        let auth = self.authorize(&request, "SearchAgents").await?;
         let (identity, tenant_id, scope_guard) = match auth {
             Some((id, _tid, sg)) => {
                 let effective_tid = Self::tenant_id_from_request(Some(&id), &request);
@@ -1285,9 +1273,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<SearchWorkflowsRequest>,
     ) -> Result<Response<SearchWorkflowsResponse>, Status> {
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/SearchWorkflows")
-            .await?;
+        let auth = self.authorize(&request, "SearchWorkflows").await?;
         let (identity, tenant_id, scope_guard) = match auth {
             Some((id, _tid, sg)) => {
                 let effective_tid = Self::tenant_id_from_request(Some(&id), &request);
@@ -1365,9 +1351,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<CreateWorkspaceVolumeRequest>,
     ) -> Result<Response<CreateWorkspaceVolumeResponse>, Status> {
-        let _identity = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/CreateWorkspaceVolume")
-            .await?;
+        let _identity = self.authorize(&request, "CreateWorkspaceVolume").await?;
         let req = request.into_inner();
 
         let execution_id =
@@ -1454,9 +1438,7 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<DestroyWorkspaceVolumeRequest>,
     ) -> Result<Response<DestroyWorkspaceVolumeResponse>, Status> {
-        let _identity = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/DestroyWorkspaceVolume")
-            .await?;
+        let _identity = self.authorize(&request, "DestroyWorkspaceVolume").await?;
         let req = request.into_inner();
 
         if req.volume_id.is_empty() {
@@ -1536,9 +1518,7 @@ impl AegisRuntime for AegisRuntimeService {
         // string, which the Cortex service treats as "global") and read
         // patterns belonging to other tenants. Mirrors the SEAL-side fix
         // landed in 9a13cf4 — gRPC Cortex proxy was missed.
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/QueryCortexPatterns")
-            .await?;
+        let auth = self.authorize(&request, "QueryCortexPatterns").await?;
         let authenticated_tenant = match auth {
             Some((id, tid, _)) => {
                 let effective_tid = Self::tenant_id_from_request(Some(&id), &request);
@@ -1616,9 +1596,7 @@ impl AegisRuntime for AegisRuntimeService {
         // ADR-097: same shape as `query_cortex_patterns` — bind any
         // caller-supplied `req.tenant_id` to the authenticated tenant before
         // forwarding to Cortex.
-        let auth = self
-            .authorize(&request, "/aegis.v1.AegisRuntime/StoreCortexPattern")
-            .await?;
+        let auth = self.authorize(&request, "StoreCortexPattern").await?;
         let authenticated_tenant = match auth {
             Some((id, tid, _)) => {
                 let effective_tid = Self::tenant_id_from_request(Some(&id), &request);
@@ -1684,7 +1662,34 @@ impl AegisRuntime for AegisRuntimeService {
         &self,
         request: Request<InvokeOutputHandlerRequest>,
     ) -> Result<Response<InvokeOutputHandlerResponse>, Status> {
+        // Only the workflow worker's service account dispatches output
+        // handlers, and it acts in the tenant it delegates to by
+        // `x-tenant-id`. The body's `tenant_id` is never trusted on its own:
+        // one that names any other tenant is refused.
+        let auth = self.authorize(&request, "InvokeOutputHandler").await?;
+        let derived_tenant = match &auth {
+            Some((identity, _, _)) => {
+                if !matches!(identity.identity_kind, IdentityKind::ServiceAccount { .. }) {
+                    return Err(Status::permission_denied(
+                        "InvokeOutputHandler is callable only by a service account",
+                    ));
+                }
+                Some(Self::tenant_id_from_request(Some(identity), &request))
+            }
+            None => None,
+        };
         let req = request.into_inner();
+
+        let tenant_id = match derived_tenant {
+            Some(derived) => {
+                if !req.tenant_id.is_empty() && req.tenant_id != derived.as_str() {
+                    return Err(Status::permission_denied("tenant mismatch"));
+                }
+                derived
+            }
+            None => TenantId::new(&req.tenant_id)
+                .map_err(|e| Status::invalid_argument(format!("Invalid tenant_id: {e}")))?,
+        };
 
         let handler_config: crate::domain::output_handler::OutputHandlerConfig =
             serde_json::from_str(&req.handler_config_json).map_err(|e| {
@@ -1706,9 +1711,6 @@ impl AegisRuntime for AegisRuntimeService {
                     .map_err(|e| Status::invalid_argument(format!("Invalid execution_id: {e}")))?,
             )
         };
-
-        let tenant_id = TenantId::new(&req.tenant_id)
-            .map_err(|e| Status::invalid_argument(format!("Invalid tenant_id: {e}")))?;
 
         match svc
             .invoke(
@@ -3758,8 +3760,8 @@ mod tests {
             ValidatedIdentityToken, ZaruTier,
         };
 
-        struct StaticIdentityProvider {
-            identity: UserIdentity,
+        pub(super) struct StaticIdentityProvider {
+            pub(super) identity: UserIdentity,
         }
 
         #[async_trait]
@@ -3800,7 +3802,7 @@ mod tests {
             }
         }
 
-        fn tenant_a_identity() -> UserIdentity {
+        pub(super) fn tenant_a_identity() -> UserIdentity {
             let tenant_a =
                 TenantId::for_consumer_user("user-a-sub").expect("tenant A construction");
             UserIdentity {
@@ -3897,6 +3899,639 @@ mod tests {
                 tonic::Code::PermissionDenied,
                 "expected PermissionDenied (tenant mismatch), got {:?}",
                 err.code()
+            );
+        }
+    }
+
+    /// security-audits/016: `invoke_output_handler` was the one AegisRuntime
+    /// method that never authorized its caller, and it took the tenant to run
+    /// an output handler in from the request body. It is now callable only by
+    /// a service account, in the tenant that account delegates to.
+    mod invoke_output_handler_auth {
+        use super::cortex_proxy_tenant_isolation::StaticIdentityProvider;
+        use super::*;
+        use crate::application::output_handler_service::{
+            OutputHandlerError, OutputHandlerService,
+        };
+        use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+        use crate::domain::output_handler::OutputHandlerConfig;
+
+        /// Records the tenant each dispatch was made in.
+        #[derive(Default)]
+        struct RecordingOutputHandler {
+            tenants: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl OutputHandlerService for RecordingOutputHandler {
+            async fn invoke(
+                &self,
+                _config: &OutputHandlerConfig,
+                _final_output: &str,
+                _parent_execution_id: Option<&ExecutionId>,
+                tenant_id: &TenantId,
+                _intent: Option<&str>,
+            ) -> std::result::Result<Option<String>, OutputHandlerError> {
+                self.tenants.lock().unwrap().push(tenant_id.to_string());
+                Ok(Some("dispatched".to_string()))
+            }
+        }
+
+        fn worker_service_account() -> UserIdentity {
+            UserIdentity {
+                sub: "service-account-aegis-temporal-worker".to_string(),
+                realm_slug: "aegis-system".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ServiceAccount {
+                    client_id: "aegis-temporal-worker".to_string(),
+                },
+            }
+        }
+
+        fn consumer_user() -> UserIdentity {
+            UserIdentity {
+                sub: "user-a-sub".to_string(),
+                realm_slug: "zaru-consumer".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ConsumerUser {
+                    zaru_tier: ZaruTier::Free,
+                    tenant_id: TenantId::for_consumer_user("user-a-sub").expect("consumer tenant"),
+                },
+            }
+        }
+
+        fn service_with_auth(
+            caller: UserIdentity,
+        ) -> (AegisRuntimeService, Arc<RecordingOutputHandler>) {
+            let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+                execution_id: ExecutionId::new(),
+                stream_events: Vec::new(),
+                persisted_execution: None,
+                tenant_lookups: Mutex::new(Vec::new()),
+            });
+            let validation_service = test_validation_service(execution_service.clone());
+            let auth = GrpcIamAuthInterceptor::new(
+                Arc::new(StaticIdentityProvider { identity: caller }),
+                &crate::domain::node_config::GrpcAuthConfig {
+                    enabled: true,
+                    exempt_methods: vec![],
+                },
+            );
+            let handler = Arc::new(RecordingOutputHandler::default());
+            let service = AegisRuntimeService::new(execution_service, validation_service)
+                .with_grpc_auth(auth)
+                .with_output_handler_service(handler.clone());
+            (service, handler)
+        }
+
+        fn body(tenant_id: &str) -> InvokeOutputHandlerRequest {
+            InvokeOutputHandlerRequest {
+                execution_id: String::new(),
+                tenant_id: tenant_id.to_string(),
+                final_output: "hello".to_string(),
+                handler_config_json: serde_json::json!({
+                    "type": "webhook",
+                    "url": "http://localhost:9999/hook",
+                    "method": "POST",
+                    "headers": {},
+                    "required": false
+                })
+                .to_string(),
+                intent: None,
+            }
+        }
+
+        fn with_token(
+            mut request: Request<InvokeOutputHandlerRequest>,
+            delegated_tenant: Option<&str>,
+        ) -> Request<InvokeOutputHandlerRequest> {
+            request
+                .metadata_mut()
+                .insert("authorization", "Bearer test-token".parse().unwrap());
+            if let Some(tenant) = delegated_tenant {
+                request
+                    .metadata_mut()
+                    .insert("x-tenant-id", tenant.parse().unwrap());
+            }
+            request
+        }
+
+        #[tokio::test]
+        async fn invoke_output_handler_without_a_token_is_unauthenticated() {
+            let (service, handler) = service_with_auth(worker_service_account());
+
+            let result = service
+                .invoke_output_handler(Request::new(body("tenant-a")))
+                .await;
+
+            let code = result.as_ref().err().map(|status| status.code());
+            assert_eq!(
+                code,
+                Some(tonic::Code::Unauthenticated),
+                "a call with no token must be refused as unauthenticated"
+            );
+            assert!(handler.tenants.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_non_service_account_is_refused() {
+            let (service, handler) = service_with_auth(consumer_user());
+            let own_tenant = TenantId::for_consumer_user("user-a-sub")
+                .expect("consumer tenant")
+                .to_string();
+
+            let result = service
+                .invoke_output_handler(with_token(Request::new(body(&own_tenant)), None))
+                .await;
+
+            let code = result.as_ref().err().map(|status| status.code());
+            assert_eq!(
+                code,
+                Some(tonic::Code::PermissionDenied),
+                "a caller other than a service account must be refused, even in its own tenant"
+            );
+            assert!(handler.tenants.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_body_tenant_differing_from_the_delegated_tenant_is_refused() {
+            let (service, handler) = service_with_auth(worker_service_account());
+
+            let result = service
+                .invoke_output_handler(with_token(Request::new(body("tenant-b")), Some("tenant-a")))
+                .await;
+
+            let code = result.as_ref().err().map(|status| status.code());
+            assert_eq!(
+                code,
+                Some(tonic::Code::PermissionDenied),
+                "a body tenant other than the delegated tenant must be refused"
+            );
+            assert!(handler.tenants.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn the_worker_service_account_still_invokes_for_its_delegated_tenant() {
+            let (service, handler) = service_with_auth(worker_service_account());
+
+            let response = service
+                .invoke_output_handler(with_token(Request::new(body("tenant-a")), Some("tenant-a")))
+                .await
+                .expect("the worker's call, as it sends it today, must still be served");
+
+            assert!(response.get_ref().success);
+            assert_eq!(
+                *handler.tenants.lock().unwrap(),
+                vec!["tenant-a".to_string()],
+                "the handler must run in the delegated tenant"
+            );
+        }
+    }
+
+    /// security-audits/016 structural guard: auth on the AegisRuntime service
+    /// is per method, not a layer, so a handler that forgets to call
+    /// `self.authorize` runs with no token check at all. This reads the
+    /// `impl AegisRuntime for AegisRuntimeService` block out of this file,
+    /// lists every method in it (the compiler guarantees that is every RPC of
+    /// the service), and fails, naming each offender, unless every method
+    /// calls `self.authorize(&request, "<Method>")` with its own RPC name
+    /// before it consumes the request. `aegis_runtime_served_paths` proves
+    /// each such name is a method the generated server really serves.
+    mod aegis_runtime_auth_guard {
+        /// This file reduced to code: comments dropped, whitespace collapsed
+        /// (one space kept only between two identifier characters), string
+        /// and char literals kept verbatim. Each char carries whether it is
+        /// code (`true`) or inside a literal (`false`).
+        fn normalized(source: &str) -> Vec<(char, bool)> {
+            fn is_ident(c: char) -> bool {
+                c.is_alphanumeric() || c == '_'
+            }
+            let chars: Vec<char> = source.chars().collect();
+            let mut out: Vec<(char, bool)> = Vec::new();
+            let mut gap = false;
+            let mut i = 0;
+            let push_code = |out: &mut Vec<(char, bool)>, gap: &mut bool, c: char| {
+                if *gap {
+                    if let Some(&(prev, true)) = out.last() {
+                        if is_ident(prev) && is_ident(c) {
+                            out.push((' ', true));
+                        }
+                    }
+                    *gap = false;
+                }
+                out.push((c, true));
+            };
+            while i < chars.len() {
+                let c = chars[i];
+                let next = chars.get(i + 1).copied();
+                let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+                if c == '/' && next == Some('/') {
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                    gap = true;
+                    continue;
+                }
+                if c == '/' && next == Some('*') {
+                    let mut depth = 0usize;
+                    while i < chars.len() {
+                        if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                            depth += 1;
+                            i += 2;
+                        } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                            depth -= 1;
+                            i += 2;
+                            if depth == 0 {
+                                break;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    gap = true;
+                    continue;
+                }
+                if c.is_whitespace() {
+                    gap = true;
+                    i += 1;
+                    continue;
+                }
+                // Raw string: r"..", r#".."#, br#".."#.
+                let raw_prefix_ok = match prev {
+                    Some(p) if is_ident(p) => p == 'b' && (i < 2 || !is_ident(chars[i - 2])),
+                    _ => true,
+                };
+                if c == 'r' && raw_prefix_ok {
+                    let mut j = i + 1;
+                    while chars.get(j) == Some(&'#') {
+                        j += 1;
+                    }
+                    if chars.get(j) == Some(&'"') {
+                        let hashes = j - (i + 1);
+                        push_code(&mut out, &mut gap, 'r');
+                        for &h in &chars[i + 1..=j] {
+                            out.push((h, false));
+                        }
+                        let mut k = j + 1;
+                        loop {
+                            assert!(k < chars.len(), "unterminated raw string");
+                            out.push((chars[k], false));
+                            if chars[k] == '"'
+                                && (0..hashes).all(|h| chars.get(k + 1 + h) == Some(&'#'))
+                            {
+                                for &h in &chars[k + 1..k + 1 + hashes] {
+                                    out.push((h, false));
+                                }
+                                k += 1 + hashes;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        i = k;
+                        continue;
+                    }
+                }
+                if c == '"' {
+                    gap = false;
+                    out.push(('"', false));
+                    let mut k = i + 1;
+                    while k < chars.len() && chars[k] != '"' {
+                        if chars[k] == '\\' {
+                            out.push((chars[k], false));
+                            k += 1;
+                        }
+                        out.push((chars[k], false));
+                        k += 1;
+                    }
+                    out.push(('"', false));
+                    i = k + 1;
+                    continue;
+                }
+                if c == '\'' {
+                    // A char literal ('x' or '\n'), not a lifetime ('a).
+                    let end = if next == Some('\\') {
+                        (i + 2..chars.len()).find(|&k| chars[k] == '\'')
+                    } else if chars.get(i + 2) == Some(&'\'') {
+                        Some(i + 2)
+                    } else {
+                        None
+                    };
+                    if let Some(end) = end {
+                        gap = false;
+                        for &ch in &chars[i..=end] {
+                            out.push((ch, false));
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                push_code(&mut out, &mut gap, c);
+                i += 1;
+            }
+            out
+        }
+
+        /// Whether `needle` starts at `start` on a code character.
+        fn starts_at(code: &[(char, bool)], needle: &str, start: usize) -> bool {
+            code[start].1
+                && needle
+                    .chars()
+                    .enumerate()
+                    .all(|(offset, ch)| code.get(start + offset).map(|&(c, _)| c) == Some(ch))
+        }
+
+        /// The first position at or after `from` where `needle` starts on a
+        /// code character.
+        fn find_code(code: &[(char, bool)], needle: &str, from: usize) -> Option<usize> {
+            (from..code.len()).find(|&start| starts_at(code, needle, start))
+        }
+
+        /// The index of the `}` closing the `{` at `open`.
+        fn matching_brace(code: &[(char, bool)], open: usize) -> usize {
+            let mut depth = 0usize;
+            for (index, &(ch, is_code)) in code.iter().enumerate().skip(open) {
+                if !is_code {
+                    continue;
+                }
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return index;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("unbalanced braces from {open}");
+        }
+
+        pub(super) fn pascal_case(snake: &str) -> String {
+            snake
+                .split('_')
+                .map(|part| {
+                    let mut chars = part.chars();
+                    match chars.next() {
+                        Some(first) => first.to_uppercase().chain(chars).collect(),
+                        None => String::new(),
+                    }
+                })
+                .collect()
+        }
+
+        /// Every method of the AegisRuntime impl, with its body.
+        pub(super) fn aegis_runtime_methods(source: &str) -> Vec<(String, Vec<(char, bool)>)> {
+            let code = normalized(source);
+            let header = "impl AegisRuntime for AegisRuntimeService{";
+            let start = find_code(&code, header, 0).expect("the AegisRuntime impl block");
+            assert!(
+                find_code(&code, header, start + 1).is_none(),
+                "expected exactly one AegisRuntime impl block"
+            );
+            let open = start + header.chars().count() - 1;
+            let close = matching_brace(&code, open);
+
+            let mut methods = Vec::new();
+            let mut cursor = open + 1;
+            while cursor < close {
+                let (ch, is_code) = code[cursor];
+                if is_code && ch == '{' {
+                    // A brace at the impl's own depth that is not a method body.
+                    cursor = matching_brace(&code, cursor) + 1;
+                    continue;
+                }
+                let at_fn = is_code
+                    && starts_at(&code, "async fn ", cursor)
+                    && !code[cursor - 1].0.is_alphanumeric();
+                if !at_fn {
+                    cursor += 1;
+                    continue;
+                }
+                let name_start = cursor + "async fn ".len();
+                let name: String = code[name_start..]
+                    .iter()
+                    .map(|&(ch, _)| ch)
+                    .take_while(|&ch| ch.is_alphanumeric() || ch == '_')
+                    .collect();
+                let body_open = (name_start..close)
+                    .find(|&k| code[k] == ('{', true))
+                    .expect("method body");
+                let body_close = matching_brace(&code, body_open);
+                methods.push((name, code[body_open..=body_close].to_vec()));
+                cursor = body_close + 1;
+            }
+            methods
+        }
+
+        #[test]
+        fn every_aegis_runtime_method_authorizes() {
+            let methods = aegis_runtime_methods(include_str!("server.rs"));
+            assert!(
+                methods.len() >= 17,
+                "found only {} AegisRuntime methods; the scan has lost track of the impl block: {:?}",
+                methods.len(),
+                methods.iter().map(|(name, _)| name).collect::<Vec<_>>()
+            );
+            assert!(
+                methods
+                    .iter()
+                    .any(|(name, _)| name == "invoke_output_handler"),
+                "the scan must see invoke_output_handler"
+            );
+
+            let mut offenders = Vec::new();
+            for (name, body) in &methods {
+                let call = format!("self.authorize(&request,\"{}\")", pascal_case(name));
+                match find_code(body, &call, 0) {
+                    None => offenders.push(format!("{name}: never calls {call})")),
+                    Some(at) => {
+                        if let Some(consumed) = find_code(body, "request.into_inner()", 0) {
+                            if consumed < at {
+                                offenders.push(format!(
+                                    "{name}: consumes the request before it authorizes"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                offenders.is_empty(),
+                "every AegisRuntime method must authorize its caller (security-audits/016); offenders:\n  {}",
+                offenders.join("\n  ")
+            );
+        }
+    }
+
+    /// security-audits/016 §7: the method string `authorize` matches against
+    /// `spec.grpc_auth.exempt_methods` must be the path the server really
+    /// serves. These tests run the real server in process and dial each RPC
+    /// of the `impl AegisRuntime` block (the compiler holds that block to
+    /// exactly the generated service's RPCs) at
+    /// `/<generated SERVICE_NAME>/<Method>`, so a method the generated server
+    /// does not serve answers Unimplemented and fails them.
+    mod aegis_runtime_served_paths {
+        use super::aegis_runtime_auth_guard::{aegis_runtime_methods, pascal_case};
+        use super::cortex_proxy_tenant_isolation::{tenant_a_identity, StaticIdentityProvider};
+        use super::*;
+        use crate::domain::node_config::GrpcAuthConfig;
+        use tonic::codegen::http::uri::PathAndQuery;
+
+        /// Every AegisRuntime RPC, by the name its `impl` method is
+        /// PascalCased to.
+        fn served_methods() -> Vec<String> {
+            let methods: Vec<String> = aegis_runtime_methods(include_str!("server.rs"))
+                .into_iter()
+                .map(|(name, _)| pascal_case(&name))
+                .collect();
+            assert!(methods.len() >= 17, "lost the impl block: {methods:?}");
+            methods
+        }
+
+        /// The served path, built here from the generated name, independent
+        /// of `method_path`.
+        fn served_path(method: &str) -> String {
+            format!(
+                "/{}/{method}",
+                crate::infrastructure::aegis_runtime_proto::aegis_runtime_server::SERVICE_NAME
+            )
+        }
+
+        /// Start the main gRPC server with grpc_auth on and `exempt` exempt.
+        async fn serve(
+            exempt: Vec<String>,
+        ) -> (tonic::transport::Channel, tokio::sync::oneshot::Sender<()>) {
+            let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+                execution_id: ExecutionId::new(),
+                stream_events: vec![],
+                persisted_execution: None,
+                tenant_lookups: Mutex::new(Vec::new()),
+            });
+            let validation_service = test_validation_service(execution_service.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind an ephemeral loopback port");
+            let addr = listener.local_addr().expect("local_addr");
+            let config = GrpcServerConfig {
+                addr,
+                execution_service,
+                validation_service,
+                grpc_auth: Some(GrpcIamAuthInterceptor::new(
+                    Arc::new(StaticIdentityProvider {
+                        identity: tenant_a_identity(),
+                    }),
+                    &GrpcAuthConfig {
+                        enabled: true,
+                        exempt_methods: exempt,
+                    },
+                )),
+                attestation_service: None,
+                tool_invocation_service: None,
+                cortex_client: None,
+                run_container_step_use_case: None,
+                agent_service: None,
+                stimulus_service: None,
+                discovery_service: None,
+                volume_service: None,
+                output_handler_service: None,
+                fsal: None,
+                fuse_mount_client: None,
+                readiness: vec![],
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = serve_grpc_server(config, listener, Duration::from_millis(25), async {
+                    let _ = rx.await;
+                })
+                .await;
+            });
+            let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
+                .expect("valid URI")
+                .connect()
+                .await
+                .expect("connect to the main gRPC server");
+            (channel, tx)
+        }
+
+        /// Dial `path` with an empty message and no credential. `None` when
+        /// the call is still running after a few seconds: it got past the
+        /// auth gate, which answers at once.
+        async fn dial(channel: tonic::transport::Channel, path: &str) -> Option<tonic::Code> {
+            let mut grpc = tonic::client::Grpc::new(channel);
+            grpc.ready().await.expect("channel ready");
+            let path = PathAndQuery::try_from(path.to_string()).expect("a path");
+            let codec = tonic_prost::ProstCodec::<(), ()>::default();
+            let call = grpc.unary(Request::new(()), path, codec);
+            match timeout(Duration::from_secs(5), call).await {
+                Ok(Ok(_)) => Some(tonic::Code::Ok),
+                Ok(Err(status)) => Some(status.code()),
+                Err(_) => None,
+            }
+        }
+
+        #[test]
+        fn method_path_is_the_served_path() {
+            assert_eq!(
+                crate::infrastructure::aegis_runtime_proto::aegis_runtime_server::SERVICE_NAME,
+                "aegis.runtime.v1.AegisRuntime",
+                "the Temporal worker dials aegis.runtime.v1.AegisRuntime"
+            );
+            for method in served_methods() {
+                assert_eq!(method_path(&method), served_path(&method));
+            }
+        }
+
+        /// Every RPC is served at `/<SERVICE_NAME>/<Method>` and refuses a
+        /// caller with no token there; a method the service does not have
+        /// answers Unimplemented, so the probe tells the two apart.
+        #[tokio::test]
+        async fn every_aegis_runtime_method_is_served_and_gated_at_its_path() {
+            let (channel, _stop) = serve(vec![]).await;
+            assert_eq!(
+                dial(channel.clone(), &served_path("NoSuchMethod")).await,
+                Some(tonic::Code::Unimplemented),
+                "an unserved path must answer Unimplemented"
+            );
+            let mut offenders = Vec::new();
+            for method in served_methods() {
+                let got = dial(channel.clone(), &served_path(&method)).await;
+                if got != Some(tonic::Code::Unauthenticated) {
+                    offenders.push(format!("{method}: {got:?}"));
+                }
+            }
+            assert!(
+                offenders.is_empty(),
+                "every served AegisRuntime method must refuse a caller with no token; offenders:\n  {}",
+                offenders.join("\n  ")
+            );
+        }
+
+        /// An `exempt_methods` entry written as the served path exempts that
+        /// method: the call gets past the auth gate for every RPC.
+        #[tokio::test]
+        async fn exempting_the_served_path_exempts_the_method() {
+            let methods = served_methods();
+            let (channel, _stop) = serve(methods.iter().map(|m| served_path(m)).collect()).await;
+            let mut offenders = Vec::new();
+            for method in &methods {
+                let got = dial(channel.clone(), &served_path(method)).await;
+                if matches!(
+                    got,
+                    Some(tonic::Code::Unauthenticated | tonic::Code::Unimplemented)
+                ) && !(method == "InvokeTool" && got == Some(tonic::Code::Unimplemented))
+                {
+                    offenders.push(format!("{method}: {got:?}"));
+                }
+            }
+            assert!(
+                offenders.is_empty(),
+                "an exempt_methods entry naming the served path must exempt the method; offenders:\n  {}",
+                offenders.join("\n  ")
             );
         }
     }
