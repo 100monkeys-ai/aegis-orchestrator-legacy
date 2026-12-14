@@ -1241,7 +1241,7 @@ impl Execution {
             hierarchy,
             security_context_name: parent.security_context_name.clone(),
             initiating_user_sub: parent.initiating_user_sub.clone(),
-            initiating_user_kind: None,
+            initiating_user_kind: parent.initiating_user_kind.clone(),
             timeout_seconds: None,
         })
     }
