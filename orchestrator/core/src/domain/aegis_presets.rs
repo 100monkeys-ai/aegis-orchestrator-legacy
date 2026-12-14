@@ -203,7 +203,7 @@ impl AegisCatalogue {
     /// Whether `tool` is granted only by name, never in one click: a tool
     /// the catalogue marks operator-only, a member of the `secrets` preset,
     /// a reveal, a delete or removal, the land or push tools, a schedule's
-    /// out-of-turn run, a system tool, or the fleet's dispatch and cancel.
+    /// out-of-turn run, or a system tool.
     pub fn granted_by_name_only(&self, tool: &str) -> bool {
         (self.is_operator_only)(tool)
             || self.preset_of(tool) == Some(SECRETS_PRESET)
@@ -214,11 +214,6 @@ impl AegisCatalogue {
             || tool == "aegis.git.land"
             || tool == "aegis.git.push"
             || tool.starts_with("aegis.system.")
-            // Fail closed until AEGIS security-audits/014 settles it: their
-            // "Operator-tier" label is under review. The read-only
-            // `aegis.edge.fleet.list` stays one click.
-            || tool == "aegis.edge.fleet.invoke"
-            || tool == "aegis.edge.fleet.cancel"
     }
 }
 
@@ -262,8 +257,7 @@ pub struct AegisAccess {
     pub preset: Option<String>,
     /// Whether granting the preset grants the tool: false when `preset` is
     /// null, and for a tool granted only by name (an operator-only tool, a
-    /// `secrets` member, a reveal, a delete or removal, a system tool, or
-    /// the fleet's dispatch and cancel).
+    /// `secrets` member, a reveal, a delete or removal, or a system tool).
     pub one_click: bool,
     /// Present, `true`, when the profile has no `aegis` entry at all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
