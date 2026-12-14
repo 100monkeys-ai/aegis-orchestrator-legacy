@@ -1275,7 +1275,7 @@ mod tests {
     async fn every_edge_and_state_action_route_runs_an_envelope_through_seal() {
         use crate::api::rest::sealed::SEALED_ROUTES;
         const VALUE: &str = "11111111-2222-3333-4444-555555555555";
-        assert_eq!(SEALED_ROUTES.len(), 27);
+        assert_eq!(SEALED_ROUTES.len(), 30);
         for route in SEALED_ROUTES {
             let uri = route
                 .path
@@ -1331,7 +1331,7 @@ mod tests {
     async fn every_edge_and_state_action_route_refuses_a_bearer_without_an_envelope() {
         use crate::api::rest::sealed::SEALED_ROUTES;
         const VALUE: &str = "11111111-2222-3333-4444-555555555555";
-        assert_eq!(SEALED_ROUTES.len(), 27);
+        assert_eq!(SEALED_ROUTES.len(), 30);
         for route in SEALED_ROUTES {
             let uri = route
                 .path
@@ -1420,6 +1420,69 @@ mod tests {
             plain_paths.is_empty(),
             "bearer paths remain: {plain_paths:?}"
         );
+    }
+
+    /// The workspace's vault is listed, written and deleted through SEAL:
+    /// each route runs its own tool's call through the pipeline, which holds
+    /// the tool's card and audit, and refuses an envelope calling another.
+    #[tokio::test]
+    async fn a_workspace_secret_is_listed_written_and_deleted_through_seal() {
+        let routes = [
+            (
+                "/v1/vault/secrets/list",
+                "aegis.secret.list",
+                serde_json::json!({ "store": "workspace", "path": "github" }),
+            ),
+            (
+                "/v1/vault/secrets",
+                "aegis.secret.write",
+                serde_json::json!({
+                    "store": "workspace",
+                    "path": "github",
+                    "field": "token",
+                    "value": "v"
+                }),
+            ),
+            (
+                "/v1/vault/secrets/delete",
+                "aegis.secret.delete",
+                serde_json::json!({
+                    "store": "host_state",
+                    "path": "web/tls",
+                    "field": "key"
+                }),
+            ),
+        ];
+        for (uri, tool, arguments) in &routes {
+            let pipeline = Arc::new(RecordingPipeline::default());
+            let status = send(
+                sealed_router(pipeline.clone()),
+                "POST",
+                uri,
+                envelope(tool, arguments.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "POST {uri} did not run {tool}");
+            let calls = pipeline.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "POST {uri} ran {} sealed calls", calls.len());
+            assert_eq!(calls[0]["params"]["name"], *tool, "POST {uri}");
+            assert_eq!(calls[0]["params"]["arguments"], *arguments, "POST {uri}");
+        }
+        // A delete or a write signed for the list route never runs.
+        for (uri, _, _) in &routes[..1] {
+            for (_, other, arguments) in &routes[1..] {
+                let pipeline = Arc::new(RecordingPipeline::default());
+                let status = send(
+                    sealed_router(pipeline.clone()),
+                    "POST",
+                    uri,
+                    envelope(other, arguments.clone()),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{other} at {uri}");
+                assert!(pipeline.calls.lock().unwrap().is_empty());
+            }
+        }
     }
 
     /// An envelope signed for another resource, or calling another tool,
