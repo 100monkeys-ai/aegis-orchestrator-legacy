@@ -703,3 +703,76 @@ async fn a_key_naming_a_subset_of_its_profiles_connections_is_refused_too() {
     assert!(names_its_own_connections(&run), "{run:?}");
     assert!(h.started().is_empty() && h.rows().await.is_empty());
 }
+
+/// [`TwoProfiles`], counting every read of a profile's bindings: each
+/// `contexts_of`, `admission_of` or `resolution_of` lists its owner's
+/// bindings, a statement or more each, a WAN round trip from a member
+/// (AEGIS ADR-152).
+struct CountedProfiles {
+    inner: TwoProfiles,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl CountedProfiles {
+    fn read(&self) {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl RunProfiles for CountedProfiles {
+    async fn name_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Option<String> {
+        self.inner.name_of(tenant, person, id).await
+    }
+    async fn contexts_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<serde_json::Map<String, Value>, ProfileError> {
+        self.read();
+        self.inner.contexts_of(tenant, person, id).await
+    }
+    async fn admission_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<ProfileAdmission, ProfileError> {
+        self.read();
+        self.inner.admission_of(tenant, person, id).await
+    }
+}
+
+/// A call on a key bound to a profile reads that profile once: its
+/// connections (for the call's contexts) and its admission (for the tool)
+/// come from one read, not one each.
+#[tokio::test]
+async fn a_keys_profile_is_read_once_per_call() {
+    let mut h = harness().await;
+    let (fundraising, monkeys) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let counted = Arc::new(CountedProfiles {
+        inner: TwoProfiles {
+            fundraising,
+            monkeys,
+        },
+        reads: Default::default(),
+    });
+    h.service = h.service.with_profiles(counted.clone());
+
+    let answer = keyed(&h, Some(fundraising), None, PLAN).await;
+    assert!(
+        answer.is_ok(),
+        "a key on Fundraising, which lists {PLAN}, was refused: {answer:?}"
+    );
+    assert_eq!(
+        counted.reads.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "reads of the key's profile in one call"
+    );
+}
