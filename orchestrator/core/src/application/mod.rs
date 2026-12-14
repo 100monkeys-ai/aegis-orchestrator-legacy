@@ -54,6 +54,7 @@ pub mod goal_service;
 pub mod host_apply_handoff;
 pub mod host_state_service;
 pub mod lifecycle;
+pub mod machine_read_service;
 pub mod operator_escalation_service;
 pub mod person_tier;
 pub mod profile_chain;
