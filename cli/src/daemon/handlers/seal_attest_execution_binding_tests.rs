@@ -230,6 +230,7 @@ fn attestation(execution_id: Option<&ExecutionId>) -> AttestationRequest {
         security_context: Some("zaru-pro".to_string()),
         principal_subject: None,
         user_id: None,
+        caller_identity_kind: None,
         workload_id: None,
         zaru_tier: Some("pro".to_string()),
         tenant_id: TenantId::consumer(),

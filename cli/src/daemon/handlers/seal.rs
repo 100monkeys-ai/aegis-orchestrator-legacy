@@ -545,6 +545,10 @@ pub(crate) struct AttestBinding {
     /// attest-authority clauses).
     pub(crate) zaru_tier: Option<ZaruTier>,
     pub(crate) escalation: Option<SealOperatorEscalation>,
+    /// The identity kind of the authenticated caller, recorded on the session
+    /// (AEGIS security-audits/014 §5, B's caveat): the verified identity's,
+    /// never a value the body names.
+    pub(crate) caller_identity_kind: Option<IdentityKind>,
 }
 
 /// The team tenant a consumer's or tenant user's request acts in when it
@@ -646,6 +650,10 @@ where
                 escalation_id: escalation.id,
                 aegis_role: escalation.aegis_role.clone(),
             }),
+            // No kind: the key's identity is an operator only for as long
+            // as its escalation, which the session carries and re-checks on
+            // every call (D19). Recording it would outlive the escalation.
+            caller_identity_kind: None,
         });
     }
     let identity = caller.map(|c| &c.identity);
@@ -663,6 +671,7 @@ where
             _ => None,
         },
         escalation: None,
+        caller_identity_kind: Some(identity.identity_kind.clone()),
     })
 }
 
@@ -684,6 +693,7 @@ pub(crate) fn attestation_request(
         security_context: request.security_context.clone(),
         principal_subject: request.principal_subject.clone(),
         user_id: binding.user_id.clone(),
+        caller_identity_kind: binding.caller_identity_kind.clone(),
         workload_id: request.workload_id.clone(),
         zaru_tier: binding
             .zaru_tier
@@ -1577,6 +1587,7 @@ mod operator_escalation_attest_tests {
                     escalation_id: e.id,
                     aegis_role: AegisRole::Operator,
                 }),
+                caller_identity_kind: None,
             }
         );
         assert!(
@@ -1588,6 +1599,88 @@ mod operator_escalation_attest_tests {
             .is_ok(),
             "the operator context is admitted to the escalated session"
         );
+    }
+
+    /// AEGIS security-audits/014 §5, B's caveat: the kind recorded on the
+    /// session is the authenticated caller's, never one the body names. A
+    /// consumer whose body claims an operator's kind is recorded a consumer;
+    /// an operator (a role-bearing key or a system-realm token) is recorded an
+    /// operator whatever the body says.
+    #[tokio::test]
+    async fn the_recorded_kind_is_never_taken_from_the_request() {
+        let claimed_operator = serde_json::json!({ "Operator": { "aegis_role": "Admin" } });
+        let body: HttpAttestationRequest = serde_json::from_value(serde_json::json!({
+            "public_key": "k",
+            "security_context": "aegis-system-operator",
+            "tenant_id": home().as_str(),
+            "identity_kind": claimed_operator,
+            "caller_identity_kind": claimed_operator,
+            "realm": "System",
+        }))
+        .expect("a body naming a kind still parses; the field is ignored");
+        let consumer_kind = IdentityKind::ConsumerUser {
+            zaru_tier: ZaruTier::Pro,
+            tenant_id: home(),
+        };
+        let operator_kind = IdentityKind::Operator {
+            aegis_role: AegisRole::Readonly,
+        };
+        for (realm_slug, kind) in [
+            ("zaru-consumer", consumer_kind),
+            ("aegis-system", operator_kind),
+        ] {
+            let caller = AttestCaller {
+                identity: UserIdentity {
+                    sub: CONSUMER_SUB.to_string(),
+                    realm_slug: realm_slug.to_string(),
+                    email: None,
+                    email_verified: false,
+                    name: None,
+                    identity_kind: kind.clone(),
+                },
+                escalation: None,
+                key_workspace: None,
+            };
+            let binding = attest_binding(no_lookup(), Some(&caller), None, &body)
+                .await
+                .unwrap();
+            assert_eq!(binding.caller_identity_kind, Some(kind.clone()));
+            let sent = attestation_request(&body, &binding);
+            assert_eq!(sent.caller_identity_kind, Some(kind));
+        }
+    }
+
+    /// An escalated key's identity is an operator only for as long as its
+    /// escalation, which the session carries and re-checks on every call
+    /// (ADR-129 D14, D19): no kind is recorded for it, so the session never
+    /// outlives the escalation as an operator.
+    #[tokio::test]
+    async fn an_escalated_keys_session_records_no_kind() {
+        let e = escalation(AegisRole::Admin);
+        let caller = AttestCaller {
+            identity: UserIdentity {
+                sub: CONSUMER_SUB.to_string(),
+                realm_slug: "aegis-system".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::Operator {
+                    aegis_role: AegisRole::Admin,
+                },
+            },
+            escalation: Some((e, home().as_str().to_string())),
+            key_workspace: None,
+        };
+        let binding = attest_binding(
+            no_lookup(),
+            Some(&caller),
+            None,
+            &req("aegis-system-operator"),
+        )
+        .await
+        .unwrap();
+        assert!(binding.escalation.is_some());
+        assert_eq!(binding.caller_identity_kind, None);
     }
 
     #[tokio::test]
@@ -1722,6 +1815,7 @@ mod listing_person_tests {
                 escalation_id: uuid::Uuid::new_v4(),
                 aegis_role: aegis_orchestrator_core::domain::iam::AegisRole::Operator,
             }),
+            caller_identity_kind: None,
         }
     }
 

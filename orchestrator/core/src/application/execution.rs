@@ -1478,6 +1478,18 @@ pub(crate) fn person_sub(identity: Option<&UserIdentity>) -> Option<String> {
     })
 }
 
+/// The identity kind of `identity` when it is the person an execution acts
+/// for ([`person_sub`]), recorded with them at start (AEGIS
+/// security-audits/014 §5, B's caveat); `None` otherwise. A workflow's agent
+/// state the worker starts acts for the workflow's starter, whose kind the
+/// workflow execution does not record, so it records none and its caller
+/// rebuilds as before.
+pub(crate) fn person_kind(
+    identity: Option<&UserIdentity>,
+) -> Option<crate::domain::iam::IdentityKind> {
+    person_sub(identity).and(identity.map(|id| id.identity_kind.clone()))
+}
+
 /// A new execution refused because this node is draining (ADR-152 D5.9).
 /// Retryable: another node takes it.
 #[derive(Debug, thiserror::Error)]
@@ -3147,6 +3159,105 @@ mod tests {
         assert_eq!(execution.initiating_user_sub.as_deref(), Some("u-starter"));
     }
 
+    /// AEGIS security-audits/014: an agent whose manifest names the tenant
+    /// users' context, started for a consumer, is refused at start.
+    #[tokio::test]
+    async fn an_execution_whose_manifest_names_the_tenant_context_is_refused_for_a_consumer() {
+        let tenant_id = CoreTenantId::consumer();
+        let mut agent = make_agent("executor", None, None);
+        agent.manifest.spec.security_context = Some("aegis-tenant-user".to_string());
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let consumer = caller(
+            "u-consumer",
+            crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::Enterprise,
+                tenant_id: tenant_id.clone(),
+            },
+        );
+
+        let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
+        input.workflow_execution_id = None;
+        let err = service
+            .start_execution(
+                agent.id,
+                input,
+                "zaru-enterprise".to_string(),
+                Some(&consumer),
+            )
+            .await
+            .expect_err("a consumer's execution may not run in the tenant context");
+        assert!(
+            err.to_string().contains("aegis-tenant-user"),
+            "refusal: {err}"
+        );
+    }
+
+    /// A known limitation, pinned on purpose (AEGIS security-audits/014 §5,
+    /// security-audits/015): an agent whose manifest names the tenant users'
+    /// context is refused when a service account starts it (the Temporal
+    /// worker starting a workflow step) or when nobody does, because the
+    /// start is not yet attributed to the tenant user it acts for. 015
+    /// attributes workflow steps to their person; when it does, this test
+    /// changes with it.
+    #[tokio::test]
+    async fn a_service_account_start_of_an_aegis_tenant_manifest_is_refused_until_015_attributes_workflow_steps(
+    ) {
+        let tenant_id = CoreTenantId::consumer();
+        let mut agent = make_agent("executor", None, None);
+        agent.manifest.spec.security_context = Some("aegis-tenant-user".to_string());
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let worker = temporal_worker();
+        for identity in [Some(&worker), None] {
+            let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
+            input.workflow_execution_id = None;
+            let err = service
+                .start_execution(
+                    agent.id,
+                    input,
+                    "aegis-system-operator".to_string(),
+                    identity,
+                )
+                .await
+                .expect_err("a start with no tenant user is refused the tenant context");
+            assert!(
+                err.to_string().contains("aegis-tenant-user"),
+                "refusal: {err}"
+            );
+        }
+    }
+
+    /// The same agent started for a tenant user runs in the tenant context.
+    #[tokio::test]
+    async fn an_execution_whose_manifest_names_the_tenant_context_starts_for_a_tenant_user() {
+        let tenant_id = CoreTenantId::consumer();
+        let mut agent = make_agent("executor", None, None);
+        agent.manifest.spec.security_context = Some("aegis-tenant-user".to_string());
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
+        input.workflow_execution_id = None;
+        let tenant_user = caller(
+            "u-tenant",
+            crate::domain::iam::IdentityKind::TenantUser {
+                tenant_slug: "acme".to_string(),
+            },
+        );
+
+        let id = service
+            .start_execution(
+                agent.id,
+                input,
+                "aegis-tenant-user".to_string(),
+                Some(&tenant_user),
+            )
+            .await
+            .expect("a tenant user's execution runs in its own context");
+        let execution = service.get_execution_unscoped(id).await.unwrap();
+        assert_eq!(execution.security_context_name, "aegis-tenant-user");
+    }
+
     /// A service account is never the user an execution acts for: with no
     /// workflow (or one started by no person) the execution has no user, so
     /// a tool that needs one is refused, never run as the worker.
@@ -3226,6 +3337,110 @@ mod tests {
             .unwrap();
         let execution = service.get_execution_unscoped(id).await.unwrap();
         assert_eq!(execution.initiating_user_sub.as_deref(), Some("u-person"));
+    }
+
+    fn operator_caller() -> UserIdentity {
+        caller(
+            "u-operator",
+            crate::domain::iam::IdentityKind::Operator {
+                aegis_role: crate::domain::iam::AegisRole::Operator,
+            },
+        )
+    }
+
+    /// AEGIS security-audits/014 §5, B's caveat: a run an operator starts
+    /// records the operator's kind with its person, and a child run inherits
+    /// it as it inherits the person.
+    #[tokio::test]
+    async fn an_operators_start_records_the_operator_kind_and_its_child_inherits_it() {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("executor", None, None);
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
+        input.workflow_execution_id = None;
+        let operator = operator_caller();
+        let id = service
+            .start_execution(
+                agent.id,
+                input.clone(),
+                "aegis-system-operator".to_string(),
+                Some(&operator),
+            )
+            .await
+            .unwrap();
+        let execution = service.get_execution_unscoped(id).await.unwrap();
+        assert_eq!(execution.initiating_user_sub.as_deref(), Some("u-operator"));
+        assert_eq!(
+            execution.initiating_user_kind,
+            Some(operator.identity_kind.clone())
+        );
+        let child =
+            crate::domain::execution::Execution::new_child(agent.id, input, 3, &execution).unwrap();
+        assert_eq!(child.initiating_user_kind, Some(operator.identity_kind));
+    }
+
+    /// A run with no person records no kind: a service account's own start,
+    /// and a workflow's agent state the worker starts for the workflow's
+    /// starter (whose kind the workflow execution does not record), rebuild
+    /// as they always did.
+    #[tokio::test]
+    async fn a_run_with_no_person_or_a_workflows_agent_state_records_no_kind() {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("executor", None, None);
+        let (workflows, workflow_execution_id) =
+            workflow_started_by(&tenant_id, Some("u-starter")).await;
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let service = service.with_workflow_executions(workflows);
+        let mut own = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
+        own.workflow_execution_id = None;
+        for input in [
+            own,
+            workflow_step_input(VolumeId::new(), workflow_execution_id),
+        ] {
+            let id = service
+                .start_execution(
+                    agent.id,
+                    input,
+                    "test-ctx".to_string(),
+                    Some(&temporal_worker()),
+                )
+                .await
+                .unwrap();
+            let execution = service.get_execution_unscoped(id).await.unwrap();
+            assert_eq!(execution.initiating_user_kind, None);
+        }
+    }
+
+    /// The kind recorded is the authenticated caller's, never a value the
+    /// run's input names.
+    #[tokio::test]
+    async fn the_recorded_kind_of_a_run_is_never_taken_from_its_input() {
+        let tenant_id = CoreTenantId::consumer();
+        let agent = make_agent("executor", None, None);
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let person = caller(
+            "u-person",
+            crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::Free,
+                tenant_id: tenant_id.clone(),
+            },
+        );
+        let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
+        input.workflow_execution_id = None;
+        input.input = serde_json::json!({
+            "tenant_id": "zaru-consumer",
+            "identity_kind": { "Operator": { "aegis_role": "Admin" } },
+            "initiating_user_kind": { "Operator": { "aegis_role": "Admin" } },
+        });
+        let id = service
+            .start_execution(agent.id, input, "test-ctx".to_string(), Some(&person))
+            .await
+            .unwrap();
+        let execution = service.get_execution_unscoped(id).await.unwrap();
+        assert_eq!(execution.initiating_user_kind, Some(person.identity_kind));
     }
 
     /// T2: a manifest volume at the workflow workspace's mount path is not
@@ -8990,6 +9205,16 @@ impl StandardExecutionService {
         Self::refuse_malformed_repositories(&input)?;
         Self::refuse_unfilled_context(&agent, &input)?;
 
+        // AEGIS security-audits/014: a manifest's aegis-tenant-* context runs
+        // only for a tenant user, whoever registered the agent.
+        if let Some(manifest_context) = agent.manifest.spec.security_context.as_deref() {
+            crate::domain::security_context::refuse_tenant_context_unless_tenant_user(
+                manifest_context,
+                identity.map(|id| &id.identity_kind),
+            )
+            .map_err(|refusal| anyhow!("Forbidden: {refusal}"))?;
+        }
+
         // ADR-102: Use manifest-declared security_context if present; otherwise use caller's context.
         let security_context_name = agent
             .manifest
@@ -9095,6 +9320,9 @@ impl StandardExecutionService {
         execution.initiating_user_sub = self
             .acting_user_sub(identity, &tenant_id, persisted_input.workflow_execution_id)
             .await?;
+        // With the person, their identity kind, from the authenticated
+        // caller only (AEGIS security-audits/014 §5, B's caveat).
+        execution.initiating_user_kind = person_kind(identity);
         // AEGIS ADR-132 Update (13) S11f: every chosen binding is the
         // person's own active one before anything is recorded.
         self.refuse_unusable_contexts(

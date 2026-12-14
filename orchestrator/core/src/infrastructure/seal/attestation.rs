@@ -56,6 +56,10 @@ pub struct AttestationRequest {
     pub principal_subject: Option<String>,
     /// Optional upstream end-user identifier for consumer-facing Zaru sessions.
     pub user_id: Option<String>,
+    /// The identity kind of the authenticated caller (AEGIS security-audits/014
+    /// §5, B's caveat), recorded on the session. Set by the route from the
+    /// verified identity, never from the body; `None` when the route has none.
+    pub caller_identity_kind: Option<crate::domain::iam::IdentityKind>,
     /// Optional upstream workload identifier for audit correlation.
     pub workload_id: Option<String>,
     /// Optional upstream Zaru tier string used to derive the security context.

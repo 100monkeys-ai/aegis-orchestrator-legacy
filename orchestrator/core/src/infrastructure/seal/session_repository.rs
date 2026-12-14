@@ -100,6 +100,10 @@ struct StoredSession {
     security_context: crate::domain::security_context::SecurityContext,
     principal_subject: Option<String>,
     user_id: Option<String>,
+    /// The attesting caller's identity kind (AEGIS security-audits/014 §5,
+    /// B's caveat). A body written before it was recorded has none.
+    #[serde(default)]
+    caller_identity_kind: Option<crate::domain::iam::IdentityKind>,
     workload_id: Option<String>,
     zaru_tier: Option<String>,
     tenant_id: String,
@@ -173,6 +177,7 @@ impl PostgresSealSessionRepository {
             security_context: stored.security_context,
             principal_subject: stored.principal_subject,
             user_id: stored.user_id,
+            caller_identity_kind: stored.caller_identity_kind,
             workload_id: stored.workload_id,
             zaru_tier: stored.zaru_tier,
             tenant_id: crate::domain::tenant::TenantId::from_string(&stored.tenant_id)
@@ -205,6 +210,7 @@ impl SealSessionRepository for PostgresSealSessionRepository {
             security_context: session.security_context.clone(),
             principal_subject: session.principal_subject.clone(),
             user_id: session.user_id.clone(),
+            caller_identity_kind: session.caller_identity_kind.clone(),
             workload_id: session.workload_id.clone(),
             zaru_tier: session.zaru_tier.clone(),
             tenant_id: session.tenant_id.as_str().to_string(),
