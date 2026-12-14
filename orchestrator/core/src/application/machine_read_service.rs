@@ -21,10 +21,11 @@
 //! 7. The audit row, before the answer. A failed write is
 //!    `vault_unavailable`, and no value is answered.
 //!
-//! The value is a [`SensitiveString`] until the answer's body is built. It
-//! is never logged, traced, published or audited: the row carries the KV
-//! version and the subject token's fingerprint, never a function of the
-//! value.
+//! The value is a
+//! [`SensitiveString`](crate::domain::secrets::SensitiveString) until the
+//! answer's body is built. It is never logged, traced, published or
+//! audited: the row carries the KV version and the subject token's
+//! fingerprint, never a function of the value.
 
 use std::sync::Arc;
 
