@@ -292,15 +292,28 @@ impl AttestationServiceImpl {
                 )
             })?;
 
-        // 2. Generate Claims
+        // 2. Generate Claims. A machine token's session ends no later than
+        // the token (AEGIS ADR-164 W6).
+        let now = chrono::Utc::now();
+        let mut expires = now + chrono::Duration::seconds(3600); // 1 hour expiration
+        if let Some(workload) = &request.workload {
+            if workload.not_after <= now {
+                anyhow::bail!("the machine token has expired");
+            }
+            expires = expires.min(workload.not_after);
+        }
         let mut claims = AttestationTokenClaims {
             agent_id: agent_id.0.to_string(),
             execution_id: execution_id.0.to_string(),
             security_context: security_context.name.clone(),
             iss: None, // Filled by issuer
-            // aud, exp and iat: the issuer's, from spec.seal.
+            // aud and iat: the issuer's, from spec.seal. exp too, unless a
+            // machine token caps the session at the token (AEGIS ADR-164 W6).
             aud: None,
-            exp: None,
+            exp: request
+                .workload
+                .as_ref()
+                .map(|_| expires.timestamp()),
             iat: None,
             nbf: None,
             jti: Some(uuid::Uuid::new_v4().to_string()),
@@ -458,6 +471,11 @@ impl AttestationServiceImpl {
         session = session.with_attesting_credential(request.attested_by);
         if let Some(escalation) = operator_escalation {
             session = session.with_operator_escalation(escalation);
+        }
+        if let Some(workload) = request.workload {
+            session = session
+                .with_workload(workload.initiator)
+                .ending_by(workload.not_after);
         }
         self.seal_session_repo.save(session).await?;
 
@@ -722,6 +740,7 @@ mod tests {
         let signing_key = SigningKey::from_bytes(&[9u8; 32]);
         let response = service
             .attest(AttestationRequest {
+                workload: None,
                 agent_id: None,
                 execution_id: None,
                 container_id: None,
@@ -769,8 +788,14 @@ mod tests {
             .await
             .unwrap();
         let seal_session_repo = Arc::new(InMemorySealSessionRepository::new());
-        let issuer =
-            Arc::new(SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "aegis-orchestrator").unwrap());
+        let issuer = Arc::new(
+            SecurityTokenIssuer::new(
+                TEST_RSA_PRIVATE_PEM,
+                "aegis-orchestrator",
+                &crate::domain::node_config::SealConfig::default(),
+            )
+            .unwrap(),
+        );
         let verifier = SecurityTokenVerifier::new(
             TEST_RSA_PUBLIC_PEM,
             "aegis-orchestrator",
@@ -786,6 +811,7 @@ mod tests {
         let signing_key = SigningKey::from_bytes(&[9u8; 32]);
         let response = service
             .attest(AttestationRequest {
+                workload: None,
                 agent_id: None,
                 execution_id: None,
                 container_id: None,
@@ -829,6 +855,7 @@ mod tests {
 
         let response = service
             .attest(AttestationRequest {
+                workload: None,
                 agent_id: None,
                 execution_id: None,
                 container_id: None,
@@ -870,6 +897,7 @@ mod tests {
         let signing_key = SigningKey::from_bytes(&[9u8; 32]);
         let response = service
             .attest(AttestationRequest {
+                workload: None,
                 agent_id: None,
                 execution_id: None,
                 container_id: None,
@@ -916,6 +944,7 @@ mod tests {
         let signing_key = SigningKey::from_bytes(&[9u8; 32]);
         let response = service
             .attest(AttestationRequest {
+                workload: None,
                 agent_id: None,
                 execution_id: None,
                 container_id: None,
@@ -964,6 +993,7 @@ mod tests {
         let signing_key = SigningKey::from_bytes(&[9u8; 32]);
         let response = service
             .attest(AttestationRequest {
+                workload: None,
                 agent_id: None,
                 execution_id: None,
                 container_id: None,
@@ -1014,6 +1044,7 @@ mod tests {
         let signing_key = SigningKey::from_bytes(&[9u8; 32]);
         let response = service
             .attest(AttestationRequest {
+                workload: None,
                 agent_id: None,
                 execution_id: None,
                 container_id: None,
@@ -1068,6 +1099,7 @@ mod tests {
             let signing_key = SigningKey::from_bytes(&[11u8; 32]);
             let response = service
                 .attest(AttestationRequest {
+                    workload: None,
                     agent_id: None,
                     execution_id: None,
                     container_id: None,
@@ -1119,5 +1151,95 @@ mod tests {
             None,
             "a 257-character non-ASCII task_summary is over the limit and must be dropped"
         );
+    }
+
+    /// AEGIS ADR-164 W6: a machine token's session is the workload's, under
+    /// the binding's context, and ends no later than the token: its SEAL
+    /// token's `exp` and the session's `expires_at` are at most the token's
+    /// `exp`. A token already expired attests nothing.
+    #[tokio::test]
+    async fn a_workloads_session_ends_no_later_than_its_machine_token() {
+        use crate::domain::workload_identity_exchange::{MachineTokenBinding, WorkloadInitiator};
+        use crate::infrastructure::seal::attestation::AttestedWorkload;
+        let security_context_repo = Arc::new(InMemorySecurityContextRepository::new());
+        security_context_repo
+            .save(test_context("zaru-pro"))
+            .await
+            .unwrap();
+        let seal_session_repo = Arc::new(InMemorySealSessionRepository::new());
+        let issuer = Arc::new(
+            SecurityTokenIssuer::new(
+                TEST_RSA_PRIVATE_PEM,
+                "aegis-orchestrator",
+                &crate::domain::node_config::SealConfig::default(),
+            )
+            .unwrap(),
+        );
+        let verifier = SecurityTokenVerifier::new(
+            TEST_RSA_PUBLIC_PEM,
+            "aegis-orchestrator",
+            &["aegis-agents"],
+        )
+        .unwrap();
+        let service =
+            AttestationServiceImpl::new(security_context_repo, seal_session_repo.clone(), issuer);
+        let initiator = WorkloadInitiator {
+            binding: MachineTokenBinding {
+                id: uuid::Uuid::new_v4(),
+                revision: 2,
+            },
+            issuer: uuid::Uuid::new_v4(),
+            src: serde_json::json!({ "sha": "0123abcd" }),
+        };
+        let tenant = TenantId::consumer();
+        let sub = initiator.subject(&tenant);
+        let request = |not_after: chrono::DateTime<chrono::Utc>| AttestationRequest {
+            workload: Some(AttestedWorkload {
+                initiator: initiator.clone(),
+                not_after,
+            }),
+            agent_id: None,
+            execution_id: None,
+            container_id: None,
+            public_key_pem: STANDARD.encode(
+                SigningKey::from_bytes(&[7u8; 32])
+                    .verifying_key()
+                    .as_bytes(),
+            ),
+            security_context: Some("zaru-pro".to_string()),
+            principal_subject: Some(sub.clone()),
+            user_id: Some(sub.clone()),
+            caller_identity_kind: Some(initiator.identity(&sub, &tenant).identity_kind),
+            workload_id: None,
+            zaru_tier: Some("pro".to_string()),
+            tenant_id: tenant.clone(),
+            realm: RealmKind::Consumer,
+            task_summary: None,
+            attested_by: crate::domain::seal_session::AttestingCredential::Workload {
+                profile: uuid::Uuid::new_v4(),
+                binding: initiator.binding.id,
+            },
+        };
+
+        let token_exp = chrono::Utc::now() + chrono::Duration::seconds(300);
+        let response = service.attest(request(token_exp)).await.unwrap();
+        let token = verifier.verify(response.security_token.expose()).unwrap();
+        assert!(
+            token.claims.exp.unwrap() <= token_exp.timestamp(),
+            "the SEAL token outlives the machine token"
+        );
+        let saved = seal_session_repo
+            .find_active_by_agent(&AgentId::from_string(&token.claims.sub).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(saved.expires_at <= token_exp, "{}", saved.expires_at);
+        assert_eq!(saved.workload.as_ref(), Some(&initiator));
+        assert_eq!(saved.user_id.as_deref(), Some(sub.as_str()));
+
+        let expired = service
+            .attest(request(chrono::Utc::now() - chrono::Duration::seconds(1)))
+            .await;
+        assert!(expired.is_err(), "an expired machine token attested");
     }
 }

@@ -71,6 +71,48 @@ impl TeamManagers for MembershipTeamManagers {
     }
 }
 
+/// Whether `user_sub` may change `tenant`'s workload identities: the person
+/// of their own workspace, or a manager of a team's. The same people answer
+/// a workload's calls (AEGIS ADR-164 W9).
+async fn authorize_person(
+    managers: &dyn TeamManagers,
+    tenant: &TenantId,
+    user_sub: &str,
+) -> Result<(), String> {
+    if user_sub.is_empty() {
+        return Err("A workload identity is changed by a person, on their approval.".into());
+    }
+    if tenant.is_team() {
+        return match managers.manages(tenant, user_sub).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(MANAGERS_ONLY.to_string()),
+            Err(e) => Err(store_failed(e)),
+        };
+    }
+    if tenant.as_str().starts_with("u-")
+        && TenantId::for_consumer_user(user_sub).ok().as_ref() == Some(tenant)
+    {
+        return Ok(());
+    }
+    Err("Workload identities belong to a person's or a team's workspace, changed by its person or its managers.".to_string())
+}
+
+/// Who answers a workload's call (AEGIS ADR-164 W9): exactly those
+/// [`WorkloadIdentityService::authorize`] admits, a personal workspace's
+/// person or a team's managers.
+pub struct RegistryApprovers {
+    pub managers: Arc<dyn TeamManagers>,
+}
+
+#[async_trait]
+impl crate::application::tool_approval_service::WorkloadApprovers for RegistryApprovers {
+    async fn may_answer(&self, tenant: &TenantId, user_sub: &str) -> bool {
+        authorize_person(self.managers.as_ref(), tenant, user_sub)
+            .await
+            .is_ok()
+    }
+}
+
 /// Which change a call makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistryChangeKind {
@@ -129,22 +171,7 @@ impl WorkloadIdentityService {
     /// Whether `user_sub` may change `tenant`'s registry: the person of
     /// their own workspace, or a manager of a team's.
     pub async fn authorize(&self, tenant: &TenantId, user_sub: &str) -> Result<(), String> {
-        if user_sub.is_empty() {
-            return Err("A workload identity is changed by a person, on their approval.".into());
-        }
-        if tenant.is_team() {
-            return match self.managers.manages(tenant, user_sub).await {
-                Ok(true) => Ok(()),
-                Ok(false) => Err(MANAGERS_ONLY.to_string()),
-                Err(e) => Err(store_failed(e)),
-            };
-        }
-        if tenant.as_str().starts_with("u-")
-            && TenantId::for_consumer_user(user_sub).ok().as_ref() == Some(tenant)
-        {
-            return Ok(());
-        }
-        Err("Workload identities belong to a person's or a team's workspace, changed by its person or its managers.".to_string())
+        authorize_person(self.managers.as_ref(), tenant, user_sub).await
     }
 
     fn parse_issuer(&self, tenant: &TenantId, args: &Value) -> Result<IssuerSpec, String> {

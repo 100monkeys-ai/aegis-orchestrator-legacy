@@ -300,9 +300,15 @@ mod tests {
             })
             .await
             .unwrap();
+        // A Keycloak REST route beside it: one no machine token reaches
+        // (AEGIS ADR-164 W6).
         let router = machine_read_router(MachineReadState {
             service: Some(Arc::new(service)),
-        });
+        })
+        .route(
+            "/v1/executions",
+            axum::routing::get(|| async { "a Keycloak route answered" }),
+        );
         (serve_connected(router, Some(keycloak())).await, token)
     }
 
@@ -371,5 +377,21 @@ mod tests {
             assert_eq!(challenge.as_deref(), Some("Bearer error=\"invalid_token\""));
             assert_eq!(body["error"], "invalid_token");
         }
+    }
+
+    /// A machine token is no Keycloak token: a REST route behind the
+    /// Keycloak middleware refuses it 401, and answers nothing of its own.
+    #[tokio::test]
+    async fn a_machine_token_is_refused_on_a_keycloak_rest_route() {
+        let (base, token) = node().await;
+        let resp = reqwest::Client::new()
+            .get(format!("{base}/v1/executions"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("loopback request");
+        assert_eq!(resp.status().as_u16(), 401);
+        let body = resp.text().await.unwrap_or_default();
+        assert!(!body.contains("a Keycloak route answered"), "{body}");
     }
 }

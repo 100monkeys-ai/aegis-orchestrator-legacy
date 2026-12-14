@@ -145,7 +145,9 @@ fn member_tenant(
         IdentityKind::ConsumerUser { .. } | IdentityKind::TenantUser { .. } => Ok(tenant
             .cloned()
             .unwrap_or_else(|| tenant_id_from_identity(Some(identity)))),
-        IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. } => Err(refusal(
+        IdentityKind::Operator { .. }
+        | IdentityKind::ServiceAccount { .. }
+        | IdentityKind::Workload { .. } => Err(refusal(
             StatusCode::FORBIDDEN,
             "A workspace's workload identities are read by its members.",
         )),

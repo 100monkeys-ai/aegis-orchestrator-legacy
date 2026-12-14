@@ -139,6 +139,7 @@ fn identity_tenant(identity: &UserIdentity) -> TenantId {
             TenantId::from_realm_slug(tenant_slug).unwrap_or_else(|_| TenantId::system())
         }
         IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. } => TenantId::system(),
+        IdentityKind::Workload { tenant_id, .. } => tenant_id.clone(),
     }
 }
 
@@ -602,7 +603,9 @@ pub(crate) async fn attest_team_tenant(
             .await
             .map(Some)
         }
-        IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. } => Ok(None),
+        IdentityKind::Operator { .. }
+        | IdentityKind::ServiceAccount { .. }
+        | IdentityKind::Workload { .. } => Ok(None),
     }
 }
 
@@ -687,6 +690,7 @@ pub(crate) fn attestation_request(
     binding: &AttestBinding,
 ) -> aegis_orchestrator_core::infrastructure::seal::attestation::AttestationRequest {
     aegis_orchestrator_core::infrastructure::seal::attestation::AttestationRequest {
+        workload: None,
         agent_id: request.agent_id.clone(),
         execution_id: request.execution_id.clone(),
         container_id: request.container_id.clone(),
@@ -735,6 +739,12 @@ pub(crate) async fn attest_seal_handler(
         has_authorization_header = headers.get("authorization").is_some(),
         "attestation request received"
     );
+
+    // AEGIS ADR-164 W6: a machine token attests its workload's session, and
+    // nothing else; every other credential goes on as before.
+    if let Some(token) = machine_bearer(&headers) {
+        return attest_workload(&state, token, &request).await;
+    }
 
     // Authenticate the caller. /v1/seal/attest is exempt from the global
     // `iam_auth_middleware` because the orchestrator must accept BOTH
@@ -812,6 +822,130 @@ pub(crate) async fn attest_seal_handler(
         }
         Err(e) => attest_failure_response(&e, &tenant_for_log),
     }
+}
+
+/// The Bearer value of `headers` when it is a machine token
+/// (`typ` `aegis-machine+jwt`), read before anything is verified.
+fn machine_bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|token| {
+            aegis_orchestrator_core::application::workload_attest::is_machine_token(token)
+        })
+}
+
+/// `/v1/seal/attest` for a machine token (AEGIS ADR-164 W6, W8): the
+/// token verified and its binding read as it stands; the session attested
+/// in the binding's workspace under the binding's security context only,
+/// ending no later than the token; then its `identity.session_attested`
+/// row. A context other than the binding's is refused as any context the
+/// caller may not attest; a workspace other than the binding's, 403. The
+/// body's agent, execution and container are not read: a workload's session
+/// is no container's. When the row cannot be written the session's token is
+/// never answered, so the session is never used.
+async fn attest_workload(
+    state: &AppState,
+    token: &str,
+    request: &HttpAttestationRequest,
+) -> axum::response::Response {
+    use aegis_orchestrator_core::application::workload_attest::WorkloadAttestRefusal;
+    let unauthenticated = |message: &str| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response()
+    };
+    let Some(attestor) = state.workload_attestor.as_ref() else {
+        return unauthenticated("The credential presented could not be authenticated.");
+    };
+    let admitted = match attestor.admit(token).await {
+        Ok(admitted) => admitted,
+        Err(WorkloadAttestRefusal::Invalid(why)) => {
+            tracing::info!(target: "aegis::seal::attest", why, "machine token refused");
+            return unauthenticated("The credential presented could not be authenticated.");
+        }
+        Err(WorkloadAttestRefusal::Withdrawn) => {
+            return unauthenticated(
+                aegis_orchestrator_core::application::workload_session::BINDING_WITHDRAWN,
+            );
+        }
+        Err(WorkloadAttestRefusal::Unavailable(e)) => {
+            tracing::warn!(target: "aegis::seal::attest", error = %e, "a machine token could not be checked");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": "The workload's binding could not be read; try again.",
+                })),
+            )
+                .into_response();
+        }
+    };
+    let tenant_for_log = admitted.tenant.as_str().to_string();
+    if let Some(named) = request.tenant_id.as_deref() {
+        if named != admitted.tenant.as_str() {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "A workload attests only in its binding's workspace.",
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(named) = request.security_context.as_deref() {
+        if named != admitted.security_context() {
+            let refused = anyhow::Error::new(ContextNotEntitled {
+                reason: format!(
+                    "workload binding {} attests only '{}', not '{named}'",
+                    admitted.binding.id,
+                    admitted.security_context()
+                ),
+            });
+            return attest_failure_response(&refused, &tenant_for_log);
+        }
+    }
+    let internal_req = admitted.attestation_request(
+        request.public_key.clone(),
+        request.workload_id.clone(),
+        request.task_summary.clone(),
+    );
+    let res = match state
+        .attestation_service
+        .attest_with_escalation(internal_req, None)
+        .await
+    {
+        Ok(res) => res,
+        Err(e) => return attest_failure_response(&e, &tenant_for_log),
+    };
+    if let Err(e) = attestor.record(&admitted, res.session_id.as_deref()).await {
+        tracing::error!(
+            target: "aegis::seal::attest",
+            tenant_id = %tenant_for_log,
+            error = %e,
+            "a workload's session could not be recorded; its token is withheld"
+        );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "The workload's session could not be recorded; try again.",
+            })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": res.status,
+            "security_token": res.security_token,
+            "expires_at": res.expires_at,
+            "session_id": res.session_id,
+        })),
+    )
+        .into_response()
 }
 
 /// The answer of `/v1/seal/attest` to a failed attestation. A context the
@@ -1134,7 +1268,12 @@ pub(crate) async fn list_seal_tools_handler(
             // one chosen for the key.
             let stored = match attested {
                 AttestingCredential::ApiKey { profile } => profile,
-                AttestingCredential::Interactive | AttestingCredential::Issued => None,
+                // A machine token is no listing's credential: it attests
+                // only (AEGIS ADR-164 W5). An issued container token is not
+                // one either.
+                AttestingCredential::Interactive
+                | AttestingCredential::Issued
+                | AttestingCredential::Workload { .. } => None,
             };
             let (credential, narrowed_by) = match listing_credential(&headers, stored) {
                 Ok(listing) => listing,
@@ -2021,4 +2160,34 @@ pub(crate) async fn seal_jwks_handler(State(state): State<Arc<AppState>>) -> imp
         [(header::CACHE_CONTROL, "public, max-age=300")],
         Json(state.seal_jwks.as_ref().clone()),
     )
+}
+
+#[cfg(test)]
+mod workload_branch_tests {
+    //! AEGIS ADR-164 W6: which credentials `/v1/seal/attest` hands to the
+    //! workload branch. Only a machine token's; an `aegis_` key and a
+    //! person's JWT go on to the branches they always took.
+    use super::*;
+    use base64::Engine;
+
+    fn bearer(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {value}").parse().unwrap());
+        headers
+    }
+
+    fn jwt_of_typ(typ: &str) -> String {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::json!({ "alg": "RS256", "typ": typ }).to_string());
+        format!("{header}.e30.c2ln")
+    }
+
+    #[test]
+    fn only_a_machine_token_takes_the_workload_branch() {
+        let machine = jwt_of_typ("aegis-machine+jwt");
+        assert_eq!(machine_bearer(&bearer(&machine)), Some(machine.as_str()));
+        assert_eq!(machine_bearer(&bearer(&jwt_of_typ("JWT"))), None);
+        assert_eq!(machine_bearer(&bearer("aegis_0123456789abcdef")), None);
+        assert_eq!(machine_bearer(&HeaderMap::new()), None);
+    }
 }

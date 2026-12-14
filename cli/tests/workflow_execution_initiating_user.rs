@@ -125,6 +125,8 @@ async fn insert_workflow(pool: &PgPool) -> Uuid {
 fn execution(workflow: Uuid, starter: Option<&str>) -> WorkflowExecution {
     let now = Utc::now();
     WorkflowExecution {
+        initiating_user_kind: None,
+        workload_initiator: None,
         id: ExecutionId::new(),
         workflow_id: WorkflowId(workflow),
         tenant_id: TenantId::new(TENANT).unwrap(),
@@ -200,7 +202,11 @@ async fn a_row_from_before_migration_041_reads_as_it_did_with_no_starter() {
     .await
     .unwrap();
 
-    db.apply(41).await;
+    // Migration 041, then every later one, as a node upgrading applies
+    // them, the repository reading the columns they add.
+    for migration in MIGRATOR.iter().filter(|m| m.version >= 41) {
+        db.apply(migration.version).await;
+    }
 
     let repo = PostgresWorkflowExecutionRepository::new(db.pool.clone());
     let read = repo
