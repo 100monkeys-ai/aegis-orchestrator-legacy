@@ -536,13 +536,17 @@ mod tests {
         assert!(wrong.is_empty(), "excluded tools offered: {wrong:?}");
     }
 
-    /// The fleet's dispatch and cancel answer no one click until AEGIS
-    /// security-audits/014 settles their "Operator-tier" label; the
-    /// fleet's read-only listing still does.
+    /// The fleet's dispatch and cancel are one click from the
+    /// `infrastructure` preset, like the fleet's read-only listing: the
+    /// catalogue does not mark them operator-only.
     #[test]
-    fn fleet_invoke_and_cancel_are_never_one_click() {
+    fn fleet_invoke_and_cancel_are_one_click() {
         let id = Uuid::new_v4();
-        for tool in ["aegis.edge.fleet.invoke", "aegis.edge.fleet.cancel"] {
+        for tool in [
+            "aegis.edge.fleet.invoke",
+            "aegis.edge.fleet.cancel",
+            "aegis.edge.fleet.list",
+        ] {
             let access = AegisAccess::new(tool, id, None, false);
             assert_eq!(
                 (
@@ -550,15 +554,14 @@ mod tests {
                     access.one_click,
                     access.suggested_presets
                 ),
-                (Some("infrastructure"), false, Vec::<String>::new()),
-                "{tool} answered one click"
+                (
+                    Some("infrastructure"),
+                    true,
+                    vec!["infrastructure".to_string()]
+                ),
+                "{tool} did not answer one click"
             );
         }
-        let list = AegisAccess::new("aegis.edge.fleet.list", id, None, false);
-        assert_eq!(
-            (list.preset.as_deref(), list.one_click),
-            (Some("infrastructure"), true)
-        );
     }
 
     /// A test catalogue whose `ops` preset holds an operator-only tool and
