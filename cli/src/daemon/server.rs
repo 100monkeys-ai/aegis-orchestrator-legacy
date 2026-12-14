@@ -367,6 +367,24 @@ pub(crate) fn pg_connect_options(
     url.expose().parse()
 }
 
+/// The core's database pool: the options every core connects with.
+pub(crate) fn core_pool_options(max_connections: u32) -> sqlx::postgres::PgPoolOptions {
+    core_pool_options_checking_after(max_connections, std::time::Duration::from_secs(30))
+}
+
+/// [`core_pool_options`], with a connection unused for `_stale_after`
+/// checked before it is used.
+pub(crate) fn core_pool_options_checking_after(
+    max_connections: u32,
+    _stale_after: std::time::Duration,
+) -> sqlx::postgres::PgPoolOptions {
+    sqlx::postgres::PgPoolOptions::new().max_connections(max_connections)
+}
+
+#[cfg(test)]
+#[path = "pool_round_trips_tests.rs"]
+mod pool_round_trips_tests;
+
 pub(crate) async fn connect_postgres(config: &NodeConfigManifest) -> Result<Option<PgPool>> {
     // Initialize repositories — resolve database URL from config (spec.database)
     let database_url: Option<SensitiveUrl> =
@@ -396,8 +414,7 @@ pub(crate) async fn connect_postgres(config: &NodeConfigManifest) -> Result<Opti
         info!(url = %url.redacted(), "Initializing repositories with PostgreSQL");
         let connected = match pg_connect_options(url) {
             Ok(options) => {
-                sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(db_max_connections)
+                core_pool_options(db_max_connections)
                     .connect_with(options)
                     .await
             }
