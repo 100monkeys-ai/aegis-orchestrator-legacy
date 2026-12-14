@@ -372,7 +372,7 @@ impl WriteBack {
                 sizes.push((guard.bytes, *volume, queue.clone()));
             }
         }
-        sizes.sort_by(|a, b| b.0.cmp(&a.0));
+        sizes.sort_by_key(|(bytes, _, _)| std::cmp::Reverse(*bytes));
         for (_, volume, queue) in sizes {
             if self.host_bytes() < MAX_HOST_BYTES {
                 break;
