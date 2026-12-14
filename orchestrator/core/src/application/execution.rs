@@ -3181,6 +3181,41 @@ mod tests {
         );
     }
 
+    /// A known limitation, pinned on purpose (AEGIS security-audits/014 §5,
+    /// security-audits/015): an agent whose manifest names the tenant users'
+    /// context is refused when a service account starts it (the Temporal
+    /// worker starting a workflow step) or when nobody does, because the
+    /// start is not yet attributed to the tenant user it acts for. 015
+    /// attributes workflow steps to their person; when it does, this test
+    /// changes with it.
+    #[tokio::test]
+    async fn a_service_account_start_of_an_aegis_tenant_manifest_is_refused_until_015_attributes_workflow_steps(
+    ) {
+        let tenant_id = CoreTenantId::consumer();
+        let mut agent = make_agent("executor", None, None);
+        agent.manifest.spec.security_context = Some("aegis-tenant-user".to_string());
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let worker = temporal_worker();
+        for identity in [Some(&worker), None] {
+            let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
+            input.workflow_execution_id = None;
+            let err = service
+                .start_execution(
+                    agent.id,
+                    input,
+                    "aegis-system-operator".to_string(),
+                    identity,
+                )
+                .await
+                .expect_err("a start with no tenant user is refused the tenant context");
+            assert!(
+                err.to_string().contains("aegis-tenant-user"),
+                "refusal: {err}"
+            );
+        }
+    }
+
     /// The same agent started for a tenant user runs in the tenant context.
     #[tokio::test]
     async fn an_execution_whose_manifest_names_the_tenant_context_starts_for_a_tenant_user() {
