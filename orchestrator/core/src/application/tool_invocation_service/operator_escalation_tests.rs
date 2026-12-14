@@ -465,6 +465,8 @@ async fn harness_with(role_lookup: Option<Arc<StubRoleLookup>>) -> Harness {
         .save_for_tenant(
             &other(),
             &crate::domain::workflow::WorkflowExecution {
+                initiating_user_kind: None,
+                workload_initiator: None,
                 id: other_workflow_execution,
                 workflow_id: crate::domain::workflow::WorkflowId::new(),
                 tenant_id: other(),

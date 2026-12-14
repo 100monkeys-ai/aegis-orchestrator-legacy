@@ -478,6 +478,78 @@ pub fn machine_subject(tenant: &TenantId, issuer_id: Uuid) -> String {
     format!("wi:{}:{issuer_id}", tenant.as_str())
 }
 
+/// The realm a workload's identity names: none of Keycloak's.
+pub const WORKLOAD_REALM: &str = "workload";
+
+/// The workload behind a SEAL session its machine token attested, and behind
+/// every run that session starts (W6, W9, W12): the binding at the revision
+/// the token named, the issuer, and the source claims (`src`: for GitHub the
+/// repository, commit, ref, workflow and run, and the run's URL when the
+/// issuer has a template). Recorded on the session, on each run it starts
+/// and on each call of theirs waiting for a person; never a token and never
+/// a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkloadInitiator {
+    pub binding: MachineTokenBinding,
+    pub issuer: Uuid,
+    pub src: Value,
+}
+
+impl WorkloadInitiator {
+    /// The initiator of a verified machine token's claims, for the binding
+    /// and issuer it was verified against.
+    pub fn of_token(claims: &MachineTokenClaims, issuer: Uuid) -> Self {
+        Self {
+            binding: claims.binding.clone(),
+            issuer,
+            src: claims.src.clone(),
+        }
+    }
+
+    /// The workload's subject in `tenant`, `wi:<tenant>:<issuer id>`: the
+    /// sub its session and its runs are recorded under.
+    pub fn subject(&self, tenant: &TenantId) -> String {
+        machine_subject(tenant, self.issuer)
+    }
+
+    /// The workload as a caller under `sub` in `tenant`: no person, no
+    /// email, never an operator, in a realm that is none of Keycloak's.
+    pub fn identity(&self, sub: &str, tenant: &TenantId) -> crate::domain::iam::UserIdentity {
+        crate::domain::iam::UserIdentity {
+            sub: sub.to_string(),
+            realm_slug: WORKLOAD_REALM.to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: crate::domain::iam::IdentityKind::Workload {
+                tenant_id: tenant.clone(),
+                binding: self.binding.id,
+                issuer: self.issuer,
+            },
+        }
+    }
+
+    /// A source claim as a string, when the token carried one.
+    fn src_str(&self, name: &str) -> Option<&str> {
+        self.src.get(name).and_then(Value::as_str)
+    }
+
+    /// What a person answering the workload's call is shown beside the
+    /// call (W9): the binding, the commit and the run's URL, with the
+    /// repository and ref they belong to. A claim the token did not carry is
+    /// null.
+    pub fn card(&self) -> Value {
+        json!({
+            "binding": {"id": self.binding.id, "revision": self.binding.revision},
+            "issuer": self.issuer,
+            "repository": self.src_str("repository"),
+            "ref": self.src_str("ref"),
+            "sha": self.src_str("sha"),
+            "run_url": self.src_str("run_url"),
+        })
+    }
+}
+
 /// The shared replay guard: `(issuer, jti)` pairs already exchanged.
 #[async_trait]
 pub trait SubjectJtiStore: Send + Sync {
@@ -538,6 +610,7 @@ pub enum WorkloadAuditAction {
     ExchangeRefused,
     MachineValueRead,
     MachineValueRefused,
+    SessionAttested,
 }
 
 impl WorkloadAuditAction {
@@ -547,6 +620,7 @@ impl WorkloadAuditAction {
             Self::ExchangeRefused => "identity.exchange_refused",
             Self::MachineValueRead => "vault.machine_value_read",
             Self::MachineValueRefused => "vault.machine_value_refused",
+            Self::SessionAttested => "identity.session_attested",
         }
     }
 }

@@ -626,6 +626,7 @@ impl StandardIamService {
             IdentityKind::Operator { .. } => "operator",
             IdentityKind::ServiceAccount { .. } => "service_account",
             IdentityKind::TenantUser { .. } => "tenant_user",
+            IdentityKind::Workload { .. } => "workload",
         }
     }
 }
@@ -879,16 +880,16 @@ impl IdentityProvider for StandardIamService {
                 // Tenant users always get enterprise tier
                 Ok(ZaruTier::Enterprise)
             }
-            IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. } => {
-                Err(IamError::InvalidClaimValue {
-                    claim: "zaru_tier".to_string(),
-                    value: format!(
-                        "resolve_tier called with aegis-system identity (realm '{}'); \
+            IdentityKind::Operator { .. }
+            | IdentityKind::ServiceAccount { .. }
+            | IdentityKind::Workload { .. } => Err(IamError::InvalidClaimValue {
+                claim: "zaru_tier".to_string(),
+                value: format!(
+                    "resolve_tier called with aegis-system identity (realm '{}'); \
                          tier resolution is only valid for zaru-consumer or tenant realms",
-                        token.identity.realm_slug
-                    ),
-                })
-            }
+                    token.identity.realm_slug
+                ),
+            }),
         }
     }
 
@@ -902,7 +903,8 @@ impl IdentityProvider for StandardIamService {
             IdentityKind::Operator { aegis_role } => Ok(aegis_role.clone()),
             IdentityKind::ConsumerUser { .. }
             | IdentityKind::TenantUser { .. }
-            | IdentityKind::ServiceAccount { .. } => Err(IamError::InvalidClaimValue {
+            | IdentityKind::ServiceAccount { .. }
+            | IdentityKind::Workload { .. } => Err(IamError::InvalidClaimValue {
                 claim: self.claims_config.aegis_role.clone(),
                 value: format!(
                     "resolve_role called with non-operator identity (realm '{}'); \

@@ -109,6 +109,10 @@ struct StoredSession {
     tenant_id: String,
     operator_escalation: Option<(uuid::Uuid, crate::domain::iam::AegisRole)>,
     attested_by: crate::domain::seal_session::AttestingCredential,
+    /// The workload a machine token attested the session for (AEGIS ADR-164
+    /// W6). A body written before it was recorded has none.
+    #[serde(default)]
+    workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
     status: crate::domain::seal_session::SessionStatus,
 }
 
@@ -191,6 +195,7 @@ impl PostgresSealSessionRepository {
                     }
                 }),
             attested_by: stored.attested_by,
+            workload: stored.workload,
             status: stored.status,
             created_at,
             expires_at,
@@ -219,6 +224,7 @@ impl SealSessionRepository for PostgresSealSessionRepository {
                 .as_ref()
                 .map(|e| (e.escalation_id, e.aegis_role.clone())),
             attested_by: session.attested_by,
+            workload: session.workload.clone(),
             status: session.status.clone(),
         })?;
         sqlx::query(SAVE_SESSION_SQL)

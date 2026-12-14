@@ -270,6 +270,15 @@ pub struct ToolApprovalRequest {
     /// and never answered by the request view.
     #[serde(default)]
     pub contexts: Option<Value>,
+    /// The workload whose call waits (AEGIS ADR-164 W9; migration 095): its
+    /// binding at the revision it acted under, its issuer, and the source
+    /// claims its card shows (the commit and the run's URL). Such a request
+    /// passed on no standing choice, is answered "once" or "deny" only, and
+    /// by any person [`crate::application::tool_approval_service::WorkloadApprovers`]
+    /// admits for its tenant, never by its `user_sub`, the workload's own
+    /// subject. `None` for a person's call, answered by its `user_sub`.
+    #[serde(default)]
+    pub workload_initiator: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
     /// The policy an `auto_allowed` call matched.
     pub policy_id: Option<ToolApprovalPolicyId>,
     pub status: ToolApprovalStatus,
@@ -285,6 +294,11 @@ impl ToolApprovalRequest {
     pub fn is_stale(&self, now: DateTime<Utc>) -> bool {
         self.status == ToolApprovalStatus::Pending
             && now - self.created_at >= chrono::Duration::hours(PENDING_APPROVAL_TTL_HOURS)
+    }
+
+    /// Whether a workload's call waits on this request (AEGIS ADR-164 W9).
+    pub fn is_workloads(&self) -> bool {
+        self.workload_initiator.is_some()
     }
 
     /// Whether `user_sub` in `tenant_id` is this request's user.
@@ -482,12 +496,14 @@ pub trait ToolApprovalRepository: Send + Sync {
     ) -> Result<Option<ToolApprovalRequest>, RepositoryError>;
 
     /// One page of one user's requests, newest first (ties by id,
-    /// descending), optionally of one status. Only that page is read and
-    /// opened.
+    /// descending), optionally of one status. With `workloads`, the
+    /// tenant's workloads' requests too, which its approvers answer (AEGIS
+    /// ADR-164 W9). Only that page is read and opened.
     async fn list_requests_for_user(
         &self,
         tenant_id: &TenantId,
         user_sub: &str,
+        workloads: bool,
         status: Option<ToolApprovalStatus>,
         page: RequestPage,
     ) -> Result<Vec<ToolApprovalRequest>, RepositoryError>;

@@ -75,6 +75,7 @@ async fn attested(attested_by: AttestingCredential) -> SealSession {
     let key = SigningKey::from_bytes(&[7u8; 32]);
     let response = service
         .attest(AttestationRequest {
+            workload: None,
             agent_id: None,
             execution_id: None,
             container_id: None,

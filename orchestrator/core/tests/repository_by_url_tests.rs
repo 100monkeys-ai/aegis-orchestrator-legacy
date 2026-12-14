@@ -1507,6 +1507,7 @@ async fn start_with(
 
 fn request(input: Value) -> StartWorkflowExecutionRequest {
     StartWorkflowExecutionRequest {
+        workload_initiator: None,
         workflow_id: "the-forge".to_string(),
         input,
         blackboard: None,

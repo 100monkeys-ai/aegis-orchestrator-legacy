@@ -62,10 +62,27 @@ use sqlx::postgres::PgPool;
 use sqlx::Row;
 use std::collections::HashMap;
 
+/// The identity kind recorded with a run's person (migration 095): a value
+/// that does not read as a kind is none, so its caller rebuilds as before.
+fn recorded_kind(row: &sqlx::postgres::PgRow) -> Option<crate::domain::iam::IdentityKind> {
+    row.get::<Option<serde_json::Value>, _>("initiating_user_kind")
+        .and_then(|v| serde_json::from_value(v).ok())
+}
+
+/// The workload recorded as a run's starter (AEGIS ADR-164 W9; migration
+/// 095). A value that does not read as one is none.
+fn recorded_workload(
+    row: &sqlx::postgres::PgRow,
+) -> Option<crate::domain::workload_identity_exchange::WorkloadInitiator> {
+    row.get::<Option<serde_json::Value>, _>("workload_initiator")
+        .and_then(|v| serde_json::from_value(v).ok())
+}
+
 /// A `workflow_executions` row selected with the columns `id`,
 /// `workflow_id`, `input_params`, `status`, `current_state`, `blackboard`,
 /// `state_outputs`, `final_output`, `started_at`, `last_transition_at` and
-/// `initiating_user_sub`, as a [`WorkflowExecution`] of `tenant_id`.
+/// `initiating_user_sub`, `initiating_user_kind` and `workload_initiator`,
+/// as a [`WorkflowExecution`] of `tenant_id`.
 fn workflow_execution_from_row(
     row: &sqlx::postgres::PgRow,
     tenant_id: &TenantId,
@@ -95,6 +112,8 @@ fn workflow_execution_from_row(
         })
         .unwrap_or_default();
     WorkflowExecution {
+        initiating_user_kind: recorded_kind(row),
+        workload_initiator: recorded_workload(row),
         id: ExecutionId(row.get("id")),
         workflow_id: WorkflowId(row.get("workflow_id")),
         tenant_id: tenant_id.clone(),
@@ -158,7 +177,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs, state_history,
                 final_output,
                 started_at, last_transition_at, completed_at,
-                initiating_user_sub
+                initiating_user_sub, initiating_user_kind, workload_initiator
             )
             VALUES (
                 $1, $2, $3, $4, $5,
@@ -167,7 +186,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 $12,
                 $13, $14,
                 CASE WHEN $7 IN ('completed', 'failed', 'cancelled') THEN NOW() ELSE NULL END,
-                $15
+                $15, $16, $17
             )
             ON CONFLICT (id) DO UPDATE SET
                 tenant_id = EXCLUDED.tenant_id,
@@ -186,6 +205,14 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 initiating_user_sub = COALESCE(
                     workflow_executions.initiating_user_sub,
                     EXCLUDED.initiating_user_sub
+                ),
+                initiating_user_kind = COALESCE(
+                    workflow_executions.initiating_user_kind,
+                    EXCLUDED.initiating_user_kind
+                ),
+                workload_initiator = COALESCE(
+                    workflow_executions.workload_initiator,
+                    EXCLUDED.workload_initiator
                 )
             "#,
         )
@@ -204,6 +231,22 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
         .bind(execution.started_at)
         .bind(execution.last_transition_at)
         .bind(&execution.initiating_user_sub)
+        .bind(
+            execution
+                .initiating_user_kind
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|e| RepositoryError::Serialization(e.to_string()))?,
+        )
+        .bind(
+            execution
+                .workload_initiator
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|e| RepositoryError::Serialization(e.to_string()))?,
+        )
         .execute(&self.pool)
         .await
         .map_err(|e| {
@@ -261,7 +304,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 id, workflow_id, input_params, status,
                 current_state, blackboard, state_outputs,
                 final_output,
-                started_at, last_transition_at, initiating_user_sub
+                started_at, last_transition_at, initiating_user_sub,
+                initiating_user_kind, workload_initiator
             FROM workflow_executions
             WHERE tenant_id = $1 AND id = $2
             "#,
@@ -330,6 +374,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .unwrap_or_default();
 
             Ok(Some(WorkflowExecution {
+                initiating_user_kind: recorded_kind(&row),
+                workload_initiator: recorded_workload(&row),
                 id: ExecutionId(id),
                 workflow_id: WorkflowId(workflow_id),
                 tenant_id: tenant_id.clone(),
@@ -384,7 +430,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 id, workflow_id, input_params, status,
                 current_state, blackboard, state_outputs,
                 final_output,
-                started_at, last_transition_at, initiating_user_sub
+                started_at, last_transition_at, initiating_user_sub,
+                initiating_user_kind, workload_initiator
             FROM workflow_executions
             WHERE tenant_id = $1 AND status = 'running'
             "#,
@@ -430,6 +477,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .unwrap_or_default();
 
             executions.push(WorkflowExecution {
+                initiating_user_kind: recorded_kind(&row),
+                workload_initiator: recorded_workload(&row),
                 id: ExecutionId(id),
                 workflow_id: WorkflowId(workflow_id),
                 tenant_id: tenant_id.clone(),
@@ -461,7 +510,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 id, workflow_id, input_params, status,
                 current_state, blackboard, state_outputs,
                 final_output,
-                started_at, last_transition_at, initiating_user_sub
+                started_at, last_transition_at, initiating_user_sub,
+                initiating_user_kind, workload_initiator
             FROM workflow_executions
             WHERE tenant_id = $1 AND workflow_id = $2
             ORDER BY started_at DESC
@@ -516,6 +566,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .unwrap_or_default();
 
             executions.push(WorkflowExecution {
+                initiating_user_kind: recorded_kind(&row),
+                workload_initiator: recorded_workload(&row),
                 id: ExecutionId(id),
                 workflow_id: WorkflowId(workflow_id),
                 tenant_id: tenant_id.clone(),
@@ -705,7 +757,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 w.id, w.workflow_id, w.input_params, w.status,
                 w.current_state, w.blackboard, w.state_outputs,
                 w.final_output,
-                w.started_at, w.last_transition_at, w.initiating_user_sub
+                w.started_at, w.last_transition_at, w.initiating_user_sub,
+                w.initiating_user_kind, w.workload_initiator
             FROM workflow_executions w
             WHERE w.tenant_id = $1
               AND w.initiating_user_sub = $2
@@ -842,7 +895,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 id, workflow_id, input_params, status,
                 current_state, blackboard, state_outputs,
                 final_output,
-                started_at, last_transition_at, initiating_user_sub
+                started_at, last_transition_at, initiating_user_sub,
+                initiating_user_kind, workload_initiator
             FROM workflow_executions
             WHERE tenant_id = $1
             ORDER BY started_at DESC
@@ -896,6 +950,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .unwrap_or_default();
 
             executions.push(WorkflowExecution {
+                initiating_user_kind: recorded_kind(&row),
+                workload_initiator: recorded_workload(&row),
                 id: ExecutionId(id),
                 workflow_id: WorkflowId(workflow_id),
                 tenant_id: tenant_id.clone(),
@@ -925,7 +981,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 id, tenant_id, workflow_id, input_params, status,
                 current_state, blackboard, state_outputs,
                 final_output,
-                started_at, last_transition_at, initiating_user_sub
+                started_at, last_transition_at, initiating_user_sub,
+                initiating_user_kind, workload_initiator
             FROM workflow_executions
             ORDER BY started_at DESC
             LIMIT $1 OFFSET $2
@@ -982,6 +1039,8 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .unwrap_or_default();
 
             executions.push(WorkflowExecution {
+                initiating_user_kind: recorded_kind(&row),
+                workload_initiator: recorded_workload(&row),
                 id: ExecutionId(id),
                 workflow_id: WorkflowId(workflow_id),
                 tenant_id,

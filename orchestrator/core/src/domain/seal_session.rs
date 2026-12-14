@@ -657,6 +657,10 @@ pub enum AttestingCredential {
     /// An API key, carrying the profile chosen for it on the API keys page,
     /// or none.
     ApiKey { profile: Option<Uuid> },
+    /// A machine token a workload identity's exchange issued (AEGIS ADR-164
+    /// W6), carrying its binding and the binding's profile, which bounds
+    /// every call of the session as an API key's profile does.
+    Workload { profile: Uuid, binding: Uuid },
 }
 
 /// Aggregate root for the SEAL session lifecycle (BC-12, ADR-035).
@@ -723,6 +727,11 @@ pub struct SealSession {
     /// profile, which reaches no connection.
     pub attested_by: AttestingCredential,
 
+    /// The workload behind the session when a machine token attested it
+    /// (AEGIS ADR-164 W6): its binding, re-read at this revision on every
+    /// call, and the source claims its gated calls show their approvers.
+    pub workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+
     /// Session status
     pub status: SessionStatus,
 
@@ -759,6 +768,7 @@ impl SealSession {
             tenant_id,
             operator_escalation: None,
             attested_by: AttestingCredential::ApiKey { profile: None },
+            workload: None,
             status: SessionStatus::Active,
             created_at: now,
             expires_at: now + chrono::Duration::hours(SESSION_TTL_HOURS),
@@ -776,6 +786,23 @@ impl SealSession {
     /// (c)).
     pub fn with_attesting_credential(mut self, credential: AttestingCredential) -> Self {
         self.attested_by = credential;
+        self
+    }
+
+    /// Record the workload a machine token attested the session for (AEGIS
+    /// ADR-164 W6).
+    pub fn with_workload(
+        mut self,
+        workload: crate::domain::workload_identity_exchange::WorkloadInitiator,
+    ) -> Self {
+        self.workload = Some(workload);
+        self
+    }
+
+    /// End the session no later than `not_after` (AEGIS ADR-164 W6: a
+    /// machine token's session ends at the token's `exp`).
+    pub fn ending_by(mut self, not_after: DateTime<Utc>) -> Self {
+        self.expires_at = self.expires_at.min(not_after);
         self
     }
 

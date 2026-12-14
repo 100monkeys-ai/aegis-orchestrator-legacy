@@ -587,6 +587,7 @@ fn build_roles(identity: &Option<Extension<UserIdentity>>) -> Vec<String> {
         IdentityKind::ServiceAccount { .. } => vec!["aegis:operator".to_string()],
         IdentityKind::TenantUser { .. } => vec!["tenant:admin".to_string()],
         IdentityKind::ConsumerUser { .. } => vec!["user".to_string()],
+        IdentityKind::Workload { .. } => Vec::new(),
     }
 }
 

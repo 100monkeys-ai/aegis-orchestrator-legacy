@@ -223,6 +223,7 @@ async fn service_on(socket: &str) -> AttestationServiceImpl {
 fn attestation(execution_id: Option<&ExecutionId>) -> AttestationRequest {
     let key = SigningKey::from_bytes(&[5u8; 32]);
     AttestationRequest {
+        workload: None,
         agent_id: execution_id.map(|_| uuid::Uuid::new_v4().to_string()),
         execution_id: execution_id.map(|id| id.to_string()),
         container_id: Some(CONTAINER.to_string()),

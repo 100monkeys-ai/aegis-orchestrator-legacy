@@ -65,7 +65,7 @@ use crate::infrastructure::secrets_manager::SecretsManager;
 const REQUEST_COLUMNS: &str = "id, tenant_id, user_sub, execution_id, agent_id, tool_name, \
      arguments, summary, binding_id, security_context_name, policy_id, status, created_at, \
      decided_at, decided_by, result, error, conversation_id, schedule_id, profile_id, contexts, \
-     sealed";
+     workload_initiator, sealed";
 
 /// What a read answers: the stored columns and the name of the schedule
 /// whose run made the call (AEGIS ADR-139 N9). A deleted schedule keeps its
@@ -73,7 +73,7 @@ const REQUEST_COLUMNS: &str = "id, tenant_id, user_sub, execution_id, agent_id, 
 const READ_COLUMNS: &str = "id, tenant_id, user_sub, execution_id, agent_id, tool_name, \
      arguments, summary, binding_id, security_context_name, policy_id, status, created_at, \
      decided_at, decided_by, result, error, conversation_id, schedule_id, profile_id, contexts, \
-     sealed, (SELECT s.name FROM schedules s WHERE s.id = tool_approval_requests.schedule_id) \
+     workload_initiator, sealed, (SELECT s.name FROM schedules s WHERE s.id = tool_approval_requests.schedule_id) \
      AS schedule_name";
 
 const POLICY_COLUMNS: &str =
@@ -452,7 +452,14 @@ fn hydrate_request(row: &PgRow) -> Result<StoredRequest, RepositoryError> {
         RepositoryError::Serialization(format!("unknown approval status: {status_text}"))
     })?;
     let policy_id: Option<Uuid> = column(row, "policy_id")?;
+    let workload_initiator: Option<Value> = column(row, "workload_initiator")?;
     let request = ToolApprovalRequest {
+        // AEGIS ADR-164 W9 (migration 095): the workload whose call waits;
+        // not sealed, it holds no argument and no value.
+        workload_initiator: workload_initiator
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| RepositoryError::Serialization(format!("workload_initiator: {e}")))?,
         id: ToolApprovalId(column(row, "id")?),
         tenant_id: tenant(column(row, "tenant_id")?)?,
         user_sub: column(row, "user_sub")?,
@@ -521,7 +528,7 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         };
         sqlx::query(&format!(
             "INSERT INTO tool_approval_requests ({REQUEST_COLUMNS}) VALUES \
-             ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, TRUE)"
+             ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, TRUE)"
         ))
         .bind(request.id.0)
         .bind(request.tenant_id.as_str())
@@ -544,6 +551,14 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         .bind(request.schedule_id)
         .bind(request.profile_id)
         .bind(&contexts)
+        .bind(
+            request
+                .workload_initiator
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|e| RepositoryError::Serialization(e.to_string()))?,
+        )
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -569,13 +584,16 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         &self,
         tenant_id: &TenantId,
         user_sub: &str,
+        workloads: bool,
         status: Option<ToolApprovalStatus>,
         page: RequestPage,
     ) -> Result<Vec<ToolApprovalRequest>, RepositoryError> {
         let (before_at, before_id, limit) = page_binds(page)?;
         let rows = sqlx::query(&format!(
             "SELECT {READ_COLUMNS} FROM tool_approval_requests \
-             WHERE tenant_id = $1 AND user_sub = $2 AND ($3::TEXT IS NULL OR status = $3) \
+             WHERE tenant_id = $1 \
+             AND (user_sub = $2 OR ($7 AND workload_initiator IS NOT NULL)) \
+             AND ($3::TEXT IS NULL OR status = $3) \
              AND ($4::TIMESTAMPTZ IS NULL OR (created_at, id) < ($4, $5)) \
              ORDER BY created_at DESC, id DESC LIMIT $6"
         ))
@@ -585,6 +603,7 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         .bind(before_at)
         .bind(before_id)
         .bind(limit)
+        .bind(workloads)
         .fetch_all(&self.pool)
         .await?;
         let stored = rows.iter().map(hydrate_request).collect::<Result<_, _>>()?;
@@ -961,6 +980,7 @@ impl ToolApprovalRepository for InMemoryToolApprovalRepository {
         &self,
         tenant_id: &TenantId,
         user_sub: &str,
+        workloads: bool,
         status: Option<ToolApprovalStatus>,
         page: RequestPage,
     ) -> Result<Vec<ToolApprovalRequest>, RepositoryError> {
@@ -969,7 +989,10 @@ impl ToolApprovalRepository for InMemoryToolApprovalRepository {
             .read()
             .await
             .values()
-            .filter(|r| r.belongs_to(tenant_id, user_sub))
+            .filter(|r| {
+                r.belongs_to(tenant_id, user_sub)
+                    || (workloads && &r.tenant_id == tenant_id && r.is_workloads())
+            })
             .filter(|r| status.is_none_or(|s| r.status == s))
             .cloned()
             .collect()))

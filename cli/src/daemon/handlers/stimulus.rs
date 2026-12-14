@@ -384,6 +384,7 @@ async fn registered_delivery(
                 }
             };
             let request = aegis_orchestrator_core::application::start_workflow_execution::StartWorkflowExecutionRequest {
+                workload_initiator: None,
                 workflow_id: workflow.clone(),
                 input,
                 blackboard: None,

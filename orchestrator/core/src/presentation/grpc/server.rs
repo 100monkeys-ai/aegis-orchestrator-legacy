@@ -145,7 +145,9 @@ impl AegisRuntimeService {
             Some(IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. }) => {
                 ZaruTier::Enterprise
             }
-            Some(IdentityKind::TenantUser { .. }) | None => ZaruTier::Free,
+            Some(IdentityKind::TenantUser { .. } | IdentityKind::Workload { .. }) | None => {
+                ZaruTier::Free
+            }
         }
     }
 
@@ -839,6 +841,7 @@ impl AegisRuntime for AegisRuntimeService {
         })?;
 
         let attestation_req = crate::infrastructure::seal::attestation::AttestationRequest {
+            workload: None,
             agent_id: Some(req.agent_id),
             execution_id: Some(req.execution_id),
             container_id: Some(req.container_id),
@@ -2943,6 +2946,7 @@ mod tests {
         let execution_id = ExecutionId::new();
         let agent_id = AgentId::new();
         let persisted_execution = Execution {
+            workload_initiator: None,
             id: execution_id,
             agent_id,
             tenant_id: crate::domain::tenant::TenantId::default(),
@@ -5271,6 +5275,7 @@ mod tests {
                 Arc::new(EventBus::new(8)),
             );
             let start = |skill_url: &str| StartWorkflowExecutionRequest {
+                workload_initiator: None,
                 workflow_id: "skill-import".to_string(),
                 input: serde_json::json!({ "skill_url": skill_url }),
                 blackboard: None,
