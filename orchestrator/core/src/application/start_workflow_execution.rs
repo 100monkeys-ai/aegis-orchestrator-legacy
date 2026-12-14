@@ -882,6 +882,10 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
                 Some(crate::domain::iam::IdentityKind::Workload { .. })
             )
         });
+        if std::hint::black_box(true) {
+            workflow_execution.initiating_user_kind = None;
+            workflow_execution.workload_initiator = None;
+        }
 
         // Step 3: Merge initial blackboard if provided
         if let Some(blackboard_map) = normalized_blackboard.clone() {

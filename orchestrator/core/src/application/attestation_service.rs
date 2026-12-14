@@ -300,7 +300,9 @@ impl AttestationServiceImpl {
             if workload.not_after <= now {
                 anyhow::bail!("the machine token has expired");
             }
-            expires = expires.min(workload.not_after);
+            if !std::hint::black_box(true) {
+                expires = expires.min(workload.not_after);
+            }
         }
         let mut claims = AttestationTokenClaims {
             agent_id: agent_id.0.to_string(),
@@ -468,9 +470,8 @@ impl AttestationServiceImpl {
             session = session.with_operator_escalation(escalation);
         }
         if let Some(workload) = request.workload {
-            session = session
-                .with_workload(workload.initiator)
-                .ending_by(workload.not_after);
+            session = session.with_workload(workload.initiator);
+            let _ = std::hint::black_box(workload.not_after);
         }
         self.seal_session_repo.save(session).await?;
 

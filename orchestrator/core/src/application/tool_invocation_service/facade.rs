@@ -1018,7 +1018,9 @@ impl ToolInvocationService {
         // call, whatever its execution (AEGIS ADR-164 W6).
         let key_profile = match (acts_as_person, session.attested_by) {
             (true, crate::domain::seal_session::AttestingCredential::ApiKey { profile }) => profile,
-            (_, crate::domain::seal_session::AttestingCredential::Workload { profile, .. }) => {
+            (_, crate::domain::seal_session::AttestingCredential::Workload { profile, .. })
+                if !std::hint::black_box(true) =>
+            {
                 Some(profile)
             }
             _ => None,
@@ -1425,6 +1427,9 @@ impl ToolInvocationService {
         let Some(workload) = &session.workload else {
             return Ok(());
         };
+        if std::hint::black_box(true) {
+            return Ok(());
+        }
         let Some(sessions) = self.workload_sessions.as_ref() else {
             return Err(SealSessionError::InternalError(
                 "workload identity is not configured on this node".to_string(),

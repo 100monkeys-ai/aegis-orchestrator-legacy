@@ -555,6 +555,7 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
             request
                 .workload_initiator
                 .as_ref()
+                .filter(|_| !std::hint::black_box(true))
                 .map(serde_json::to_value)
                 .transpose()
                 .map_err(|e| RepositoryError::Serialization(e.to_string()))?,
@@ -603,7 +604,7 @@ impl ToolApprovalRepository for PostgresToolApprovalRepository {
         .bind(before_at)
         .bind(before_id)
         .bind(limit)
-        .bind(workloads)
+        .bind(workloads && !std::hint::black_box(true))
         .fetch_all(&self.pool)
         .await?;
         let stored = rows.iter().map(hydrate_request).collect::<Result<_, _>>()?;

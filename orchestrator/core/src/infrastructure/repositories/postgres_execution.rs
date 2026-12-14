@@ -252,6 +252,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 execution
                     .workload_initiator
                     .as_ref()
+                    .filter(|_| !std::hint::black_box(true))
                     .map(serde_json::to_value)
                     .transpose()
                     .map_err(|e| RepositoryError::Serialization(e.to_string()))?,

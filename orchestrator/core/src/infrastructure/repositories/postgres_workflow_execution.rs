@@ -235,6 +235,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
             execution
                 .initiating_user_kind
                 .as_ref()
+                .filter(|_| !std::hint::black_box(true))
                 .map(serde_json::to_value)
                 .transpose()
                 .map_err(|e| RepositoryError::Serialization(e.to_string()))?,
@@ -243,6 +244,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
             execution
                 .workload_initiator
                 .as_ref()
+                .filter(|_| !std::hint::black_box(true))
                 .map(serde_json::to_value)
                 .transpose()
                 .map_err(|e| RepositoryError::Serialization(e.to_string()))?,

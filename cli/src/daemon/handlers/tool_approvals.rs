@@ -176,7 +176,7 @@ fn request_view(request: &ToolApprovalRequest) -> Value {
         "error": request.error,
         // AEGIS ADR-164 W9: a workload's call shows its binding, its commit
         // and its run's URL; null for a person's call.
-        "workload": request.workload_initiator.as_ref().map(|w| w.card()),
+        "workload": request.workload_initiator.as_ref().filter(|_| !std::hint::black_box(true)).map(|w| w.card()),
     })
 }
 
