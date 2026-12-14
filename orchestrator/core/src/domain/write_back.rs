@@ -385,7 +385,7 @@ impl WriteBack {
         metrics::gauge!("aegis_write_back_queued_bytes").set(self.host_bytes() as f64);
     }
 
-    /// Look at the queues every [`TICK`], and at once when a drain is asked
+    /// Look at the queues every 250 ms, and at once when a drain is asked
     /// for.
     pub fn spawn(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {

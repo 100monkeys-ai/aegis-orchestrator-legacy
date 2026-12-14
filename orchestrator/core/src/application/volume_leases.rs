@@ -454,8 +454,9 @@ impl VolumeLeases {
         }
     }
 
-    /// Run the loop: a pass every [`Self::next_pass`], and at once after an
-    /// enter or a leave.
+    /// Run the loop: a pass every [`BUSY_RENEWAL`] while this host holds a
+    /// lease, else every third of one, and at once after an enter or a
+    /// leave.
     pub fn spawn(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             loop {
