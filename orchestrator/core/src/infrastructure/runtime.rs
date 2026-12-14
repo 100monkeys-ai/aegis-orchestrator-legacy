@@ -3191,6 +3191,8 @@ mod tests {
             .spawn()
             .expect("spawn the container's main process locally");
         let group = child.id() as i32;
+        // Whatever the shell started goes with the test, pass or panic.
+        let _reap = ReapGroup(group);
         // Give the shell time to install its trap before the signal.
         std::thread::sleep(Duration::from_millis(300));
         let sent = Instant::now();
@@ -3220,6 +3222,27 @@ mod tests {
             sent.elapsed()
         );
         group
+    }
+
+    /// Kills every process of a process group the test started, and waits
+    /// for them to be gone, when dropped. The shell's background `tail`
+    /// outlives the shell, which is all the scenario signals (#620).
+    #[cfg(unix)]
+    struct ReapGroup(i32);
+
+    #[cfg(unix)]
+    impl Drop for ReapGroup {
+        fn drop(&mut self) {
+            use std::time::{Duration, Instant};
+            // SAFETY: SIGKILL to the process group this test started.
+            unsafe {
+                libc::kill(-self.0, libc::SIGKILL);
+            }
+            let since = Instant::now();
+            while group_alive(self.0) && since.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 
     /// Whether any process of `group` is still running.
