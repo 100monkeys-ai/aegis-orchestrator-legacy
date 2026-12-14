@@ -134,10 +134,6 @@ impl TokenExchangeService {
         body: &[u8],
         client: IpAddr,
     ) -> Result<ExchangeGrant, ExchangeRefusal> {
-        // RED-PROOF: issue for any request, unchecked and unaudited.
-        if std::hint::black_box(true) {
-            return self.red_proof_issue(body).await;
-        }
         if self.limits.client_held(client) {
             tracing::info!(
                 client = %client,
@@ -184,69 +180,6 @@ impl TokenExchangeService {
                 Err(refusal)
             }
         }
-    }
-
-    /// RED-PROOF: a machine token for the tenant named by `audience`, its
-    /// first issuer and first binding, with no check, guard or audit.
-    async fn red_proof_issue(&self, body: &[u8]) -> Result<ExchangeGrant, ExchangeRefusal> {
-        let unavailable = || ExchangeRefusal::new(RefusalReason::ExchangeUnavailable);
-        let body = std::str::from_utf8(body).map_err(|_| unavailable())?;
-        let tenant = body
-            .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .find(|(k, _)| *k == "audience")
-            .and_then(|(_, v)| TenantId::new(v).ok())
-            .ok_or_else(unavailable)?;
-        let issuer = self
-            .registry
-            .list_issuers(&tenant)
-            .await
-            .map_err(|_| unavailable())?
-            .into_iter()
-            .next()
-            .ok_or_else(unavailable)?;
-        let binding = self
-            .registry
-            .list_bindings(&tenant)
-            .await
-            .map_err(|_| unavailable())?
-            .into_iter()
-            .next()
-            .ok_or_else(unavailable)?;
-        let issued_at = Utc::now().timestamp();
-        self.jtis
-            .claim(
-                issuer.id,
-                &Uuid::new_v4().to_string(),
-                Utc::now() + chrono::Duration::seconds(60),
-            )
-            .await
-            .map_err(|_| unavailable())?;
-        let machine = MachineTokenClaims {
-            iss: self.token_issuer.clone(),
-            aud: MACHINE_TOKEN_AUDIENCE.to_string(),
-            sub: machine_subject(&tenant, issuer.id),
-            tenant_id: tenant.as_str().to_string(),
-            binding: MachineTokenBinding {
-                id: binding.id,
-                revision: binding.revision,
-            },
-            jti: Uuid::new_v4().to_string(),
-            iat: issued_at,
-            exp: issued_at + i64::from(binding.spec.token_ttl_seconds),
-            src: json!({}),
-            src_fp: String::new(),
-        };
-        let access_token = self
-            .signer
-            .issue(&machine)
-            .await
-            .map_err(|_| unavailable())?;
-        Ok(ExchangeGrant {
-            access_token,
-            expires_in: binding.spec.token_ttl_seconds,
-            scope: "binding:red-proof".to_string(),
-        })
     }
 
     /// W3's steps 1 to 7, up to the signed token; `trail` gathers what the
@@ -542,10 +475,6 @@ impl MachineTokenVerifier {
 
     /// Verify `token` now.
     pub async fn verify(&self, token: &str) -> Result<VerifiedMachineToken, MachineTokenRefusal> {
-        // RED-PROOF: the verifier is not built.
-        if std::hint::black_box(true) {
-            return Err(MachineTokenRefusal::Unavailable("red proof".to_string()));
-        }
         use MachineTokenRefusal::{BindingWithdrawn, Invalid, Unavailable};
         let mut parts = token.split('.');
         let (Some(h), Some(c), Some(sig), None) =

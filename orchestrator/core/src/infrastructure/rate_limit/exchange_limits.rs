@@ -74,10 +74,6 @@ impl ExchangeRateLimits {
     /// Whether `client` has spent its refusal budget and is answered
     /// `rate_limited` before its request is read.
     pub fn client_held(&self, client: IpAddr) -> bool {
-        // RED-PROOF: no address is ever held.
-        if std::hint::black_box(true) {
-            return false;
-        }
         match self.held.get(&client).map(|until| *until) {
             Some(until) if until > Instant::now() => true,
             Some(_) => {
@@ -91,10 +87,6 @@ impl ExchangeRateLimits {
     /// Count one refusal against `client`. `false` when its budget was
     /// already spent: this refusal is answered `rate_limited` instead.
     pub fn record_refusal(&self, client: IpAddr) -> bool {
-        // RED-PROOF: refusals are never limited.
-        if std::hint::black_box(true) {
-            return true;
-        }
         trim(&self.refusals);
         if self.refusals.check_key(&client).is_ok() {
             return true;
@@ -110,10 +102,6 @@ impl ExchangeRateLimits {
     /// Take one exchange from `tenant`'s and the issuer `iss`'s buckets.
     /// `false` when either is empty.
     pub fn admit_exchange(&self, tenant: &str, iss: &str) -> bool {
-        // RED-PROOF: exchanges are never limited.
-        if std::hint::black_box(true) {
-            return true;
-        }
         trim(&self.tenants);
         trim(&self.issuers);
         self.tenants.check_key(&tenant.to_string()).is_ok()

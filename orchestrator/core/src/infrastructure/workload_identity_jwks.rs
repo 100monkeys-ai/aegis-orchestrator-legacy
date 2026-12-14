@@ -168,10 +168,6 @@ impl GuardedJwksFetcher {
 #[async_trait]
 impl JwksSource for GuardedJwksFetcher {
     async fn fetch(&self, raw_url: &str) -> Result<Vec<u8>, JwksFetchError> {
-        // RED-PROOF: no fetch guard; every fetch fails alike.
-        if std::hint::black_box(true) {
-            return Err(JwksFetchError::Transport("red proof".to_string()));
-        }
         let url = url::Url::parse(raw_url).map_err(|_| JwksFetchError::NotHttps)?;
         if url.scheme() != "https" {
             return Err(JwksFetchError::NotHttps);
@@ -390,10 +386,6 @@ impl IssuerKeyCache {
     /// The key `kid` of the issuer `issuer_id`, whose keys are at
     /// `jwks_url`.
     pub async fn key(&self, issuer_id: Uuid, jwks_url: &str, kid: &str) -> KeyLookup {
-        // RED-PROOF: no key is ever found.
-        if std::hint::black_box(true) {
-            return KeyLookup::Unknown;
-        }
         let entry = self.entry(issuer_id);
         let mut e = entry.lock().await;
         if e.jwks_url != jwks_url {

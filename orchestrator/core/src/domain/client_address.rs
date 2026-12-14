@@ -116,10 +116,6 @@ pub fn trusted_client_address(
     trusted: &[Cidr],
 ) -> IpAddr {
     let peer = canonical(peer);
-    // RED-PROOF: the header is never believed.
-    if std::hint::black_box(true) {
-        return peer;
-    }
     if !trusted.iter().any(|c| c.contains(peer)) {
         return peer;
     }

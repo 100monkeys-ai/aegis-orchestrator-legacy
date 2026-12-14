@@ -107,10 +107,6 @@ pub(crate) async fn token_exchange_handler(
     State(state): State<ExchangeState>,
     request: Request,
 ) -> Response {
-    // RED-PROOF: the route answers unavailable to every request.
-    if std::hint::black_box(true) {
-        return exchange_refused(ExchangeRefusal::new(RefusalReason::ExchangeUnavailable));
-    }
     let Some(service) = state.service.clone() else {
         return exchange_refused(ExchangeRefusal::new(RefusalReason::ExchangeUnavailable));
     };
