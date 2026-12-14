@@ -2433,7 +2433,7 @@ mod tests {
         assert!(
             left.is_empty(),
             "the container of a step whose caller went away was left: {:?}",
-            left.iter().map(|c| c.state.clone()).collect::<Vec<_>>()
+            left.iter().map(|c| c.state).collect::<Vec<_>>()
         );
     }
 
