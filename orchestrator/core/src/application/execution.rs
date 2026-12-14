@@ -6617,7 +6617,7 @@ mod tests {
             .find(|m| m.volume_id == repositories.volume)
         {
             Some(mount) => {
-                if mount.mount_point != PathBuf::from("/workspace/app")
+                if mount.mount_point != *"/workspace/app"
                     || mount.access_mode != AccessMode::ReadWrite
                     || mount.remote_path != "/aegis/seaweedfs/app/repo"
                 {
@@ -6900,7 +6900,7 @@ mod tests {
         if !spawned
             .volumes
             .iter()
-            .any(|m| m.mount_point == PathBuf::from("/workspace/app"))
+            .any(|m| m.mount_point == *"/workspace/app")
         {
             complaints.push(format!(
                 "the state's container has no repository: {:?}",

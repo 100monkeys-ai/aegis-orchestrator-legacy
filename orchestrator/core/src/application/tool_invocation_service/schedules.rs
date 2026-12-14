@@ -880,7 +880,7 @@ mod tests {
         let listed = schedules
             .runs(
                 &ScheduleReader::Owner { sub: USER.into() },
-                ScheduleId::parse(&id).unwrap_or_else(ScheduleId::new),
+                ScheduleId::parse(&id).unwrap_or_default(),
                 20,
             )
             .await
