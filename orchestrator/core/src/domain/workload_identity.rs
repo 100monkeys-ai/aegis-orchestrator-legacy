@@ -271,16 +271,6 @@ pub fn validate_issuer(
     tenant: &TenantId,
     api_origin: &str,
 ) -> Result<(), String> {
-    // RED PROOF: the verdict is discarded.
-    let _ = validate_issuer_checked(spec, tenant, api_origin);
-    Ok(())
-}
-
-fn validate_issuer_checked(
-    spec: &IssuerSpec,
-    tenant: &TenantId,
-    api_origin: &str,
-) -> Result<(), String> {
     valid_name("name", &spec.name)?;
     let issuer = https_url("issuer", &spec.issuer)?;
     if issuer.query().is_some() {
@@ -356,16 +346,6 @@ pub fn validate_claim_rules(
     claims: &BTreeMap<String, String>,
     allow_pull_request_refs: bool,
 ) -> Result<(), String> {
-    // RED PROOF: the verdict is discarded.
-    let _ = validate_claim_rules_checked(kind, claims, allow_pull_request_refs);
-    Ok(())
-}
-
-fn validate_claim_rules_checked(
-    kind: IssuerKind,
-    claims: &BTreeMap<String, String>,
-    allow_pull_request_refs: bool,
-) -> Result<(), String> {
     if claims.is_empty() {
         return Err("`claim_matches` must name at least one claim".to_string());
     }
@@ -428,12 +408,6 @@ fn validate_claim_rules_checked(
 /// `secrets/` store, segments of `[A-Za-z0-9._-]` with no `.` or `..`
 /// segment and no leading `/`, and a field of `[A-Za-z0-9_-]` (W7).
 pub fn validate_vault_path(entry: &str) -> Result<(), String> {
-    // RED PROOF: the verdict is discarded.
-    let _ = validate_vault_path_checked(entry);
-    Ok(())
-}
-
-fn validate_vault_path_checked(entry: &str) -> Result<(), String> {
     let refused = |why: &str| {
         Err(format!(
             "vault path {entry:?} {why}; each must be <path>#<field> inside the workspace's secrets"
@@ -764,9 +738,11 @@ impl WorkloadIdentityRepository for InMemoryWorkloadIdentityRepository {
             before,
             after: Some(after),
         };
-        // RED PROOF: the row is not written.
-        let _unwritten =
-            IdentityAuditRow::of_issuer(actor, IdentityAuditAction::IssuerPut, &change);
+        state.audit.push(IdentityAuditRow::of_issuer(
+            actor,
+            IdentityAuditAction::IssuerPut,
+            &change,
+        ));
         Ok(change)
     }
 
@@ -795,9 +771,11 @@ impl WorkloadIdentityRepository for InMemoryWorkloadIdentityRepository {
             before: Some(before),
             after: None,
         };
-        // RED PROOF: the row is not written.
-        let _unwritten =
-            IdentityAuditRow::of_issuer(actor, IdentityAuditAction::IssuerDeleted, &change);
+        state.audit.push(IdentityAuditRow::of_issuer(
+            actor,
+            IdentityAuditAction::IssuerDeleted,
+            &change,
+        ));
         Ok(Some(change))
     }
 
@@ -847,9 +825,11 @@ impl WorkloadIdentityRepository for InMemoryWorkloadIdentityRepository {
             before,
             after: Some(after),
         };
-        // RED PROOF: the row is not written.
-        let _unwritten =
-            IdentityAuditRow::of_binding(actor, IdentityAuditAction::BindingPut, &change);
+        state.audit.push(IdentityAuditRow::of_binding(
+            actor,
+            IdentityAuditAction::BindingPut,
+            &change,
+        ));
         Ok(change)
     }
 
@@ -871,9 +851,11 @@ impl WorkloadIdentityRepository for InMemoryWorkloadIdentityRepository {
             before: Some(before),
             after: None,
         };
-        // RED PROOF: the row is not written.
-        let _unwritten =
-            IdentityAuditRow::of_binding(actor, IdentityAuditAction::BindingDeleted, &change);
+        state.audit.push(IdentityAuditRow::of_binding(
+            actor,
+            IdentityAuditAction::BindingDeleted,
+            &change,
+        ));
         Ok(Some(change))
     }
 }
