@@ -186,7 +186,7 @@ pub struct Execution {
     /// with it at start from the authenticated caller, never from the input
     /// or a manifest (AEGIS security-audits/014 §5, B's caveat). `None` when
     /// no kind was recorded (no person, a workflow's agent state, or a row
-    /// written before migration 092): the run's caller rebuilds as it
+    /// written before migration 094): the run's caller rebuilds as it
     /// always did.
     #[serde(default)]
     pub initiating_user_kind: Option<crate::domain::iam::IdentityKind>,
