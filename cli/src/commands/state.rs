@@ -209,7 +209,12 @@ pub(crate) fn outcome(family: Family, answer: &Value) -> Result<()> {
 /// `--workspace` or `AEGIS_WORKSPACE`, never the stored choice; refused,
 /// saying what the apply changes, when none is named.
 fn apply_workspace(family: Family, named: Option<&str>) -> Result<Option<String>> {
-    crate::auth::explicit_workspace_from(named, &format!("{} apply", family.command()))
+    match family {
+        Family::Host => crate::auth::explicit_workspace_from(named, "aegis host-state apply"),
+        Family::Provider => crate::auth::named_or_refused(named, || {
+            "aegis provider-state apply changes a workspace's provider resources: name the workspace with --workspace or AEGIS_WORKSPACE (`personal`, or a team's tenant id t-...).".to_string()
+        }),
+    }
 }
 
 pub async fn run(

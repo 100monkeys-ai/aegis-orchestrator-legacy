@@ -107,10 +107,22 @@ pub fn named_workspace() -> Option<String> {
 }
 
 pub(crate) fn explicit_workspace_from(named: Option<&str>, what: &str) -> Result<Option<String>> {
-    match named.filter(|v| !v.is_empty()) {
-        None => anyhow::bail!(
+    named_or_refused(named, || {
+        format!(
             "{what} changes a workspace's hosts: name the workspace with --workspace (`personal`, or a team's tenant id t-...)."
-        ),
+        )
+    })
+}
+
+/// The workspace `named` explicitly, or `refusal` when none is: for a
+/// command that acts only where the person said, never on the stored
+/// choice.
+pub(crate) fn named_or_refused(
+    named: Option<&str>,
+    refusal: impl FnOnce() -> String,
+) -> Result<Option<String>> {
+    match named.filter(|v| !v.is_empty()) {
+        None => anyhow::bail!(refusal()),
         some => workspace_choice(some, None),
     }
 }
