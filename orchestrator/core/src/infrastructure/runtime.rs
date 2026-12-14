@@ -3171,6 +3171,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn agent_container_main_process_exits_cleanly_on_sigterm() {
+        sigterm_the_main_process_run_locally();
+    }
+
+    /// Run the agent container's main process here, in a process group of
+    /// its own, SIGTERM it and check it exits cleanly at once. Answers the
+    /// process group.
+    #[cfg(unix)]
+    fn sigterm_the_main_process_run_locally() -> i32 {
+        use std::os::unix::process::CommandExt;
         use std::time::{Duration, Instant};
 
         let cmd = sample_agent_container_body()
@@ -3178,8 +3187,10 @@ mod tests {
             .expect("the create request names a command");
         let mut child = std::process::Command::new(&cmd[0])
             .args(&cmd[1..])
+            .process_group(0)
             .spawn()
             .expect("spawn the container's main process locally");
+        let group = child.id() as i32;
         // Give the shell time to install its trap before the signal.
         std::thread::sleep(Duration::from_millis(300));
         let sent = Instant::now();
@@ -3207,6 +3218,43 @@ mod tests {
             sent.elapsed() < Duration::from_secs(1),
             "exit took {:?}",
             sent.elapsed()
+        );
+        group
+    }
+
+    /// Whether any process of `group` is still running.
+    #[cfg(unix)]
+    fn group_alive(group: i32) -> bool {
+        // SAFETY: signal 0 checks for existence and delivers nothing.
+        unsafe { libc::kill(-group, 0) == 0 }
+    }
+
+    /// Regression (#620): the test above SIGTERMed the shell, which exited,
+    /// and the shell's background `tail -f /dev/null` was reparented to init
+    /// and ran forever with the test binary's stdout open, so anything
+    /// waiting for the test's output to close, a build lock included,
+    /// waited forever. Nothing the test starts may outlive it.
+    #[cfg(unix)]
+    #[test]
+    fn running_the_main_process_locally_leaves_no_process_behind() {
+        use std::time::{Duration, Instant};
+
+        let group = sigterm_the_main_process_run_locally();
+        let since = Instant::now();
+        while group_alive(group) && since.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let left_behind = group_alive(group);
+        if left_behind {
+            // Not left for the next run to trip over.
+            // SAFETY: SIGKILL to the process group this test started.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+        assert!(
+            !left_behind,
+            "a process of the main process's group outlived the test"
         );
     }
 
