@@ -402,11 +402,11 @@ async fn a_github_rs256_token_is_exchanged_for_a_machine_token_of_its_binding() 
     assert_eq!(grant.body()["issued_token_type"], TOKEN_TYPE_ACCESS_TOKEN);
     assert_eq!(grant.body()["token_type"], "Bearer");
 
-    let header = decode_segment(&grant.access_token, 0);
+    let header = decode_segment(&grant.access_token.expose(), 0);
     assert_eq!(header["typ"], MACHINE_TOKEN_TYP);
     assert_eq!(header["alg"], "RS256");
     assert_eq!(header["kid"], "v1");
-    let claims = decode_segment(&grant.access_token, 1);
+    let claims = decode_segment(&grant.access_token.expose(), 1);
     assert_eq!(claims["iss"], ORIGIN);
     assert_eq!(claims["aud"], MACHINE_TOKEN_AUDIENCE);
     assert_eq!(claims["sub"], format!("wi:{TENANT}:{}", f.gh.id));
@@ -450,7 +450,7 @@ async fn a_generic_es256_token_is_exchanged() {
         .await
         .expect("exchanged");
     assert_eq!(grant.scope, "binding:archive");
-    let claims = decode_segment(&grant.access_token, 1);
+    let claims = decode_segment(&grant.access_token.expose(), 1);
     assert_eq!(claims["sub"], format!("wi:{TENANT}:{}", f.forge.id));
     assert_eq!(claims["src"]["sub"], "forge:instance:acme:archive");
 }
@@ -969,7 +969,7 @@ async fn the_verifier_accepts_a_machine_token_until_its_binding_changes() {
         .unwrap();
     let verified = f
         .verifier
-        .verify(&grant.access_token)
+        .verify(&grant.access_token.expose())
         .await
         .expect("verified");
     assert_eq!(verified.tenant.as_str(), TENANT);
@@ -986,19 +986,29 @@ async fn the_verifier_accepts_a_machine_token_until_its_binding_changes() {
         .await
         .unwrap();
     assert_eq!(
-        f.verifier.verify(&grant.access_token).await.unwrap_err(),
+        f.verifier
+            .verify(&grant.access_token.expose())
+            .await
+            .unwrap_err(),
         MachineTokenRefusal::BindingWithdrawn
     );
 
     // A deleted binding, likewise.
     let grant = exchange(&f, &es256(&f, &forge_claims())).await.unwrap();
-    assert!(f.verifier.verify(&grant.access_token).await.is_ok());
+    assert!(f
+        .verifier
+        .verify(&grant.access_token.expose())
+        .await
+        .is_ok());
     f.registry
         .delete_binding(&tenant(), f.forge.id, "archive", "owner")
         .await
         .unwrap();
     assert_eq!(
-        f.verifier.verify(&grant.access_token).await.unwrap_err(),
+        f.verifier
+            .verify(&grant.access_token.expose())
+            .await
+            .unwrap_err(),
         MachineTokenRefusal::BindingWithdrawn
     );
 }
@@ -1010,7 +1020,7 @@ async fn the_verifier_refuses_a_bad_signature_typ_aud_issuer_or_expiry() {
         .await
         .unwrap();
     let claims: MachineTokenClaims =
-        serde_json::from_value(decode_segment(&grant.access_token, 1)).unwrap();
+        serde_json::from_value(decode_segment(&grant.access_token.expose(), 1)).unwrap();
     let sign = |typ: &'static str, claims: &MachineTokenClaims| {
         let signer = NodeTokenIssuer::new(Arc::new(FakeTransit), MACHINE_TOKEN_TRANSIT_KEY.into())
             .with_typ(typ);
@@ -1061,7 +1071,7 @@ async fn the_verifier_refuses_a_bad_signature_typ_aud_issuer_or_expiry() {
                 },
             )
             .await;
-            let mut parts: Vec<&str> = grant.access_token.split('.').collect();
+            let mut parts: Vec<&str> = grant.access_token.expose().split('.').collect();
             parts[2] = other.split('.').nth(2).unwrap();
             parts.join(".")
         }),

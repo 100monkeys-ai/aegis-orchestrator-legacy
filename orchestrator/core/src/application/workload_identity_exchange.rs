@@ -39,7 +39,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::application::cluster::NodeTokenIssuer;
-use crate::domain::secrets::SecretStore;
+use crate::domain::secrets::{SecretStore, SensitiveString};
 use crate::domain::shared_kernel::TenantId;
 use crate::domain::workload_identity::{
     binding_target, issuer_target, Binding, Issuer, RegistryStatus, WorkloadIdentityRepository,
@@ -58,7 +58,8 @@ use crate::infrastructure::workload_identity_jwks::{IssuerKeyCache, KeyLookup};
 /// A successful exchange's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExchangeGrant {
-    pub access_token: String,
+    /// The signed machine token; its Debug is redacted.
+    pub access_token: SensitiveString,
     /// The binding's `token_ttl_seconds`.
     pub expires_in: u32,
     /// `binding:<name>`.
@@ -69,7 +70,7 @@ impl ExchangeGrant {
     /// RFC 8693's answer body.
     pub fn body(&self) -> Value {
         json!({
-            "access_token": self.access_token,
+            "access_token": self.access_token.expose(),
             "issued_token_type": TOKEN_TYPE_ACCESS_TOKEN,
             "token_type": "Bearer",
             "expires_in": self.expires_in,
@@ -198,7 +199,7 @@ impl TokenExchangeService {
 
         // 1. The parameters, the tenant and its issuer.
         let request = parse_exchange_form(content_type, body)?;
-        let token = request.subject_token.as_str();
+        let token = request.subject_token.expose();
         let (header, unverified) = split_unverified(token).ok_or(ExchangeMalformed)?;
         let iss = unverified
             .get("iss")
@@ -361,7 +362,7 @@ impl TokenExchangeService {
             .map_err(|e| unavailable("signing the machine token", &e))?;
         trail.issued_jti = Some(issued_jti);
         Ok(ExchangeGrant {
-            access_token,
+            access_token: SensitiveString::new(access_token),
             expires_in: binding.spec.token_ttl_seconds,
             scope: format!("binding:{}", binding.spec.name),
         })
