@@ -1,4 +1,4 @@
--- Migration 092: the identity kind of the person an execution acts for
+-- Migration 094: the identity kind of the person an execution acts for
 -- (AEGIS security-audits/014 §5, B's caveat).
 --
 -- Dispatch rebuilt a run's caller from initiating_user_sub alone, always as
