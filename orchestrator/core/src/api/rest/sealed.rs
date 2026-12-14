@@ -118,6 +118,9 @@ pub const SEALED_ROUTES: &[SealedRoute] = &[
     route("POST", "/v1/provider-registrations", "aegis.provider_state.provider.put", None),
     route("PUT", "/v1/provider-registrations/{name}", "aegis.provider_state.provider.put", Some("registration.name")),
     route("DELETE", "/v1/provider-registrations/{name}", "aegis.provider_state.provider.delete", Some("name")),
+    route("POST", "/v1/vault/secrets/list", "aegis.secret.list", None),
+    route("POST", "/v1/vault/secrets", "aegis.secret.write", None),
+    route("POST", "/v1/vault/secrets/delete", "aegis.secret.delete", None),
 ];
 
 /// The sealed action route a request's method and path name, if any.

@@ -149,7 +149,40 @@ pub fn router(state: EdgeApiState) -> Router {
             "/v1/host-state-secrets/{*path}",
             get(get_host_state_secret).put(put_host_state_secret),
         )
+        .route("/v1/vault/secrets/list", post(list_vault_secrets))
+        .route("/v1/vault/secrets", post(write_vault_secret))
+        .route("/v1/vault/secrets/delete", post(delete_vault_secret))
         .with_state(state)
+}
+
+/// `aegis.secret.list` over REST: the workspace's vault, one level under a
+/// path in the workspace or the host-state store, with the field names of
+/// the secret at it. Names only. The route takes a SEAL envelope calling
+/// the tool, and the tool's pipeline runs it.
+async fn list_vault_secrets(
+    State(s): State<EdgeApiState>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    route_action(s.sealed.as_deref(), "aegis.secret.list", &[], &body).await
+}
+
+/// `aegis.secret.write` over REST: the tool's pipeline holds its card,
+/// which shows the value's length and SHA-256 fingerprint, never the value,
+/// so the route answers 202 until the person approves.
+async fn write_vault_secret(
+    State(s): State<EdgeApiState>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    route_action(s.sealed.as_deref(), "aegis.secret.write", &[], &body).await
+}
+
+/// `aegis.secret.delete` over REST: a field, or the whole secret, after
+/// the tool's card.
+async fn delete_vault_secret(
+    State(s): State<EdgeApiState>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    route_action(s.sealed.as_deref(), "aegis.secret.delete", &[], &body).await
 }
 
 // ── Error envelope ─────────────────────────────────────────────────────
@@ -1464,7 +1497,12 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::OK, "POST {uri} did not run {tool}");
             let calls = pipeline.calls.lock().unwrap();
-            assert_eq!(calls.len(), 1, "POST {uri} ran {} sealed calls", calls.len());
+            assert_eq!(
+                calls.len(),
+                1,
+                "POST {uri} ran {} sealed calls",
+                calls.len()
+            );
             assert_eq!(calls[0]["params"]["name"], *tool, "POST {uri}");
             assert_eq!(calls[0]["params"]["arguments"], *arguments, "POST {uri}");
         }
