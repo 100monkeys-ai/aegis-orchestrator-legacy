@@ -328,7 +328,7 @@ mod exchange_tests {
         RegistryStatus, WorkloadIdentityRepository, GITHUB_ACTIONS_ISSUER,
     };
     use aegis_orchestrator_core::domain::workload_identity_exchange::{
-        InMemoryExchangeAuditLog, InMemorySubjectJtiStore, GRANT_TYPE_TOKEN_EXCHANGE,
+        InMemorySubjectJtiStore, InMemoryWorkloadAuditLog, GRANT_TYPE_TOKEN_EXCHANGE,
         TOKEN_TYPE_JWT,
     };
     use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
@@ -478,7 +478,7 @@ mod exchange_tests {
             registry.clone(),
             Arc::new(IssuerKeyCache::new(Arc::new(OneIssuer))),
             Arc::new(InMemorySubjectJtiStore::new()),
-            Arc::new(InMemoryExchangeAuditLog::new()),
+            Arc::new(InMemoryWorkloadAuditLog::new()),
             transit.clone(),
             ORIGIN.to_string(),
             Arc::new(ExchangeRateLimits::new()),

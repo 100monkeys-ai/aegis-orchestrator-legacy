@@ -531,29 +531,33 @@ impl SubjectJtiStore for InMemorySubjectJtiStore {
     }
 }
 
-/// The `admin_audit_log.action` of an exchange (W8).
+/// The `admin_audit_log.action` of a workload identity's act (W8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExchangeAuditAction {
-    Exchanged,
-    Refused,
+pub enum WorkloadAuditAction {
+    TokenExchanged,
+    ExchangeRefused,
+    MachineValueRead,
+    MachineValueRefused,
 }
 
-impl ExchangeAuditAction {
+impl WorkloadAuditAction {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Exchanged => "identity.token_exchanged",
-            Self::Refused => "identity.exchange_refused",
+            Self::TokenExchanged => "identity.token_exchanged",
+            Self::ExchangeRefused => "identity.exchange_refused",
+            Self::MachineValueRead => "vault.machine_value_read",
+            Self::MachineValueRefused => "vault.machine_value_refused",
         }
     }
 }
 
-/// One `admin_audit_log` row of an exchange. It never carries the subject
-/// token, only its fingerprint.
+/// One `admin_audit_log` row of a workload identity's act. It never
+/// carries a token or a value: only the subject token's fingerprint.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ExchangeAuditRow {
+pub struct WorkloadAuditRow {
     /// The workload's subject, `wi:<tenant>:<issuer id>`.
     pub actor_id: String,
-    pub action: ExchangeAuditAction,
+    pub action: WorkloadAuditAction,
     /// The binding's target when one was chosen, else the issuer's.
     pub target_resource: String,
     pub after_state: Value,
@@ -561,23 +565,23 @@ pub struct ExchangeAuditRow {
 
 /// Where exchange audit rows are written.
 #[async_trait]
-pub trait ExchangeAuditLog: Send + Sync {
-    async fn append(&self, row: &ExchangeAuditRow) -> Result<(), RepositoryError>;
+pub trait WorkloadAuditLog: Send + Sync {
+    async fn append(&self, row: &WorkloadAuditRow) -> Result<(), RepositoryError>;
 }
 
 /// The audit log in process: for tests. `fail` makes every write fail.
 #[derive(Default)]
-pub struct InMemoryExchangeAuditLog {
-    rows: parking_lot::Mutex<Vec<ExchangeAuditRow>>,
+pub struct InMemoryWorkloadAuditLog {
+    rows: parking_lot::Mutex<Vec<WorkloadAuditRow>>,
     fail: std::sync::atomic::AtomicBool,
 }
 
-impl InMemoryExchangeAuditLog {
+impl InMemoryWorkloadAuditLog {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn rows(&self) -> Vec<ExchangeAuditRow> {
+    pub fn rows(&self) -> Vec<WorkloadAuditRow> {
         self.rows.lock().clone()
     }
 
@@ -587,8 +591,8 @@ impl InMemoryExchangeAuditLog {
 }
 
 #[async_trait]
-impl ExchangeAuditLog for InMemoryExchangeAuditLog {
-    async fn append(&self, row: &ExchangeAuditRow) -> Result<(), RepositoryError> {
+impl WorkloadAuditLog for InMemoryWorkloadAuditLog {
+    async fn append(&self, row: &WorkloadAuditRow) -> Result<(), RepositoryError> {
         if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(RepositoryError::Database(
                 "the audit log refused the write".to_string(),

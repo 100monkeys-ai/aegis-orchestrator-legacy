@@ -3013,6 +3013,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     let mut token_exchange: Option<
         Arc<aegis_orchestrator_core::application::workload_identity_exchange::TokenExchangeService>,
     > = None;
+    // W7: the machine read, over the same registry, verifying the tokens
+    // the exchange issues and reading the tenant's `secrets/` store.
+    let mut machine_read: Option<
+        Arc<aegis_orchestrator_core::application::machine_read_service::MachineReadService>,
+    > = None;
     let trusted_proxies = Arc::new(
         aegis_orchestrator_core::domain::client_address::parse_trusted_proxies(
             &config.spec.workload_identity.trusted_proxies,
@@ -3042,7 +3047,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         );
         if let Some(origin) = api_origin.as_ref() {
             use aegis_orchestrator_core::infrastructure::repositories::postgres_workload_identity_exchange::{
-                PostgresExchangeAuditLog, PostgresSubjectJtiStore,
+                PostgresMachineTokenReadStore, PostgresSubjectJtiStore, PostgresWorkloadAuditLog,
             };
             token_exchange = Some(Arc::new(
                 aegis_orchestrator_core::application::workload_identity_exchange::TokenExchangeService::new(
@@ -3055,7 +3060,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         ),
                     ),
                     Arc::new(PostgresSubjectJtiStore::new(pool.clone())),
-                    Arc::new(PostgresExchangeAuditLog::new(pool.clone())),
+                    Arc::new(PostgresWorkloadAuditLog::new(pool.clone())),
                     secrets_manager.secret_store(),
                     origin.clone(),
                     Arc::new(
@@ -3063,11 +3068,29 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     ),
                 ),
             ));
-            // The workload-identity-jti-gc cluster duty: replay guard rows
-            // leave a minute after their token expired. Idempotent, so no
-            // fence.
-            let jtis = PostgresSubjectJtiStore::new(pool.clone());
-            let jtis = Arc::new(jtis);
+            machine_read = Some(Arc::new(
+                aegis_orchestrator_core::application::machine_read_service::MachineReadService::new(
+                    Arc::new(
+                        aegis_orchestrator_core::application::workload_identity_exchange::MachineTokenVerifier::new(
+                            secrets_manager.secret_store(),
+                            origin.clone(),
+                            registry.clone(),
+                        ),
+                    ),
+                    Arc::new(PostgresMachineTokenReadStore::new(pool.clone())),
+                    Arc::new(PostgresWorkloadAuditLog::new(pool.clone())),
+                    secrets_manager.secret_store(),
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::rate_limit::exchange_limits::MachineCallLimits::new(),
+                    ),
+                ),
+            ));
+            // The workload-identity-jti-gc cluster duty: the exchange's
+            // replay guard rows and the machine read's once-per-token rows
+            // both leave a minute after their token expired. Idempotent, so
+            // no fence.
+            let jtis = Arc::new(PostgresSubjectJtiStore::new(pool.clone()));
+            let reads = Arc::new(PostgresMachineTokenReadStore::new(pool.clone()));
             duty_runner.register(
                 aegis_orchestrator_core::domain::cluster_membership::ClusterDutyName::WORKLOAD_IDENTITY_JTI_GC,
                 aegis_orchestrator_core::application::cluster::DutySchedule::every(
@@ -3075,10 +3098,16 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 ),
                 move |_fence| {
                     let jtis = jtis.clone();
+                    let reads = reads.clone();
                     async move {
+                        use aegis_orchestrator_core::domain::machine_read::MachineTokenReadStore;
                         use aegis_orchestrator_core::domain::workload_identity_exchange::SubjectJtiStore;
-                        if let Err(e) = jtis.delete_expired(chrono::Utc::now()).await {
+                        let now = chrono::Utc::now();
+                        if let Err(e) = jtis.delete_expired(now).await {
                             tracing::warn!(error = %e, "the token exchange's replay guard cleanup failed");
+                        }
+                        if let Err(e) = reads.delete_expired(now).await {
+                            tracing::warn!(error = %e, "the machine read's once-per-token guard cleanup failed");
                         }
                     }
                 },
@@ -3827,6 +3856,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     });
     let app_state = AppState {
         token_exchange,
+        machine_read,
         trusted_proxies,
         request_tiers,
         team_access,
