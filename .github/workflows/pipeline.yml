@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: eb0148b049d4af31d5e57a83e11df21ccae58dfc
           path: aegis-proto
 
       - name: Install dependencies
@@ -69,7 +69,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: eb0148b049d4af31d5e57a83e11df21ccae58dfc
           path: aegis-proto
 
       - name: Install dependencies
@@ -134,7 +134,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: eb0148b049d4af31d5e57a83e11df21ccae58dfc
           path: aegis-proto
 
       - name: Install dependencies
@@ -171,6 +171,13 @@ jobs:
           docker logs --tail 50 aegis-test-keycloak
           exit 1
 
+      # SeaweedFS 4.55 as the deployment runs it, two filers on one
+      # PostgreSQL store, for the write-back queue's live tests (ADR-036
+      # Updates, storage step 4).
+      - name: Start SeaweedFS
+        working-directory: aegis-orchestrator
+        run: scripts/ci/start-seaweedfs.sh docker 127.0.0.1 5432
+
       - name: Run tests
         working-directory: aegis-orchestrator
         env:
@@ -186,6 +193,11 @@ jobs:
           # openssh-server is installed above. With this set, a test that
           # needs sshd fails when it cannot start one, instead of skipping.
           AEGIS_TEST_SSHD: "1"
+          # The two filers started above. With this set, the write-back
+          # queue's live tests run instead of skipping.
+          AEGIS_SEAWEEDFS_WRITE_BACK_E2E: "1"
+          AEGIS_SEAWEEDFS_FILER_A: http://127.0.0.1:8888
+          AEGIS_SEAWEEDFS_FILER_B: http://127.0.0.1:8889
         run: cargo test --workspace --locked
 
   doc:
@@ -201,7 +213,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: eb0148b049d4af31d5e57a83e11df21ccae58dfc
           path: aegis-proto
 
       - name: Install dependencies
@@ -285,7 +297,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: eb0148b049d4af31d5e57a83e11df21ccae58dfc
           path: aegis-proto
           clean: false
 
@@ -339,7 +351,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: eb0148b049d4af31d5e57a83e11df21ccae58dfc
           path: aegis-proto
           clean: false
 

@@ -2165,8 +2165,8 @@ use crate::infrastructure::aegis_runtime_proto::{
     FsalLookupRequest as ProtoLookupReq, FsalLookupResponse, FsalMutateRequest as ProtoMutateReq,
     FsalMutateResponse, FsalReadRequest as ProtoReadReq, FsalReadResponse,
     FsalReaddirRequest as ProtoReaddirReq, FsalReaddirResponse,
-    FsalRenameRequest as ProtoRenameReq, FsalTruncateRequest as ProtoTruncateReq,
-    FsalWriteRequest as ProtoWriteReq, FsalWriteResponse,
+    FsalRenameRequest as ProtoRenameReq, FsalSyncRequest as ProtoSyncReq,
+    FsalTruncateRequest as ProtoTruncateReq, FsalWriteRequest as ProtoWriteReq, FsalWriteResponse,
 };
 
 /// gRPC implementation of `FsalService` that delegates to the shared `AegisFSAL`.
@@ -2618,6 +2618,25 @@ impl FsalServiceTrait for FsalGrpcService {
                 host_node_id: None,
                 workflow_execution_id: wf_id,
             })
+            .await
+            .map_err(fsal_error_to_status)?;
+
+        Ok(Response::new(FsalMutateResponse {}))
+    }
+
+    async fn sync(
+        &self,
+        request: Request<ProtoSyncReq>,
+    ) -> Result<Response<FsalMutateResponse>, Status> {
+        let req = request.into_inner();
+        let execution_id =
+            resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
+        let volume_id =
+            crate::domain::volume::VolumeId(parse_uuid_field(&req.volume_id, "volume_id")?);
+        let wf_id = parse_optional_wf_id(&req.workflow_execution_id)?;
+
+        self.fsal
+            .sync(execution_id, volume_id, wf_id)
             .await
             .map_err(fsal_error_to_status)?;
 
