@@ -747,6 +747,20 @@ impl RunProfiles for CountedProfiles {
         self.read();
         self.inner.admission_of(tenant, person, id).await
     }
+    /// One read, as a store that reads a profile and its owner's bindings
+    /// once for both answers.
+    async fn resolution_of(
+        &self,
+        tenant: &TenantId,
+        person: Option<&str>,
+        id: uuid::Uuid,
+    ) -> Result<crate::application::profile_service::ProfileResolution, ProfileError> {
+        self.read();
+        Ok(crate::application::profile_service::ProfileResolution {
+            contexts: self.inner.contexts_of(tenant, person, id).await?,
+            admission: self.inner.admission_of(tenant, person, id).await?,
+        })
+    }
 }
 
 /// A call on a key bound to a profile reads that profile once: its
