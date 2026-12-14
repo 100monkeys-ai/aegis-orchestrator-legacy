@@ -136,7 +136,10 @@ pub fn router(state: EdgeApiState) -> Router {
                 .delete(archive_provider_state),
         )
         .route("/v1/provider-states/{name}/plan", post(plan_provider_state))
-        .route("/v1/provider-states/{name}/apply", post(apply_provider_state))
+        .route(
+            "/v1/provider-states/{name}/apply",
+            post(apply_provider_state),
+        )
         .route(
             "/v1/provider-registrations",
             get(list_provider_registrations).post(create_provider_registration),
