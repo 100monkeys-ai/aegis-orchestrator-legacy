@@ -3,33 +3,31 @@
 //! Postgres contract test for workflow execution persistence.
 //!
 //! This test exercises the real `PostgresWorkflowExecutionRepository` against
-//! a temp schema so placeholder drift and identifier semantics show up as a
-//! database-level failure instead of a silent mismatch.
+//! the real schema, so placeholder drift and identifier semantics show up as
+//! a database-level failure instead of a silent mismatch. Each test runs
+//! every migration in a PostgreSQL database of its own, reached through
+//! PgBouncer in transaction mode (`test_db`: `AEGIS_TEST_POSTGRES_URL` and
+//! `AEGIS_TEST_PGBOUNCER_URL`; without them it does nothing and says so, and
+//! in CI it fails). The workflow it runs is registered through
+//! `PostgresWorkflowRepository`, as the daemon registers one.
 
 use aegis_orchestrator_core::domain::execution::ExecutionId;
 use aegis_orchestrator_core::domain::execution::ExecutionStatus;
 use aegis_orchestrator_core::domain::repository::WorkflowExecutionRepository;
+use aegis_orchestrator_core::domain::repository::WorkflowRepository;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::domain::workflow::{
     StateKind, StateName, TransitionCondition, TransitionRule, Workflow, WorkflowExecution,
     WorkflowMetadata, WorkflowSpec, WorkflowState,
 };
+use aegis_orchestrator_core::infrastructure::repositories::postgres_workflow::PostgresWorkflowRepository;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_workflow_execution::PostgresWorkflowExecutionRepository;
-use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::Row;
 use std::collections::HashMap;
 
-async fn connect_test_pool() -> Option<PgPool> {
-    let database_url = std::env::var("AEGIS_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .ok()?;
-
-    PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&database_url)
-        .await
-        .ok()
-}
+#[path = "../src/infrastructure/repositories/test_db.rs"]
+mod test_db;
+use test_db::TestDb;
 
 fn build_workflow(name: &str) -> Workflow {
     let mut states = HashMap::new();
@@ -88,51 +86,25 @@ fn build_workflow(name: &str) -> Workflow {
     .unwrap()
 }
 
+/// A tenant row for `slug`: `workflows.tenant_id` references `tenants`, and
+/// only the consumer tenant ships with the migrations.
+async fn a_tenant(pool: &sqlx::PgPool, slug: &str) {
+    sqlx::query(
+        "INSERT INTO tenants (slug, display_name, keycloak_realm, openbao_namespace) \
+         VALUES ($1, $1, $1, $1) ON CONFLICT DO NOTHING",
+    )
+    .bind(slug)
+    .execute(pool)
+    .await
+    .expect("a tenant");
+}
+
 #[tokio::test]
 async fn workflow_execution_repository_persists_expected_temporal_columns() {
-    let Some(pool) = connect_test_pool().await else {
-        eprintln!(
-            "Skipping workflow execution repository contract test: DATABASE_URL/AEGIS_DATABASE_URL not set or unreachable"
-        );
+    let Some(db) = TestDb::migrated().await else {
         return;
     };
-
-    sqlx::query(
-        r#"
-        CREATE TEMP TABLE workflows (
-            id UUID PRIMARY KEY,
-            tenant_id TEXT NOT NULL,
-            name TEXT NOT NULL
-        )
-        "#,
-    )
-    .execute(&pool)
-    .await
-    .expect("Failed to create temp workflows table");
-
-    sqlx::query(
-        r#"
-        CREATE TEMP TABLE workflow_executions (
-            id UUID PRIMARY KEY,
-            tenant_id TEXT NOT NULL,
-            workflow_id UUID NOT NULL,
-            temporal_workflow_id TEXT NOT NULL,
-            temporal_run_id TEXT NOT NULL,
-            input_params JSONB NOT NULL,
-            status TEXT NOT NULL,
-            current_state TEXT NOT NULL,
-            blackboard JSONB NOT NULL,
-            state_outputs JSONB NOT NULL,
-            state_history JSONB NOT NULL,
-            started_at TIMESTAMPTZ NOT NULL,
-            last_transition_at TIMESTAMPTZ NOT NULL,
-            completed_at TIMESTAMPTZ
-        )
-        "#,
-    )
-    .execute(&pool)
-    .await
-    .expect("Failed to create temp workflow_executions table");
+    let pool = db.pool.clone();
 
     let tenant_id = TenantId::consumer();
     let workflow = build_workflow("copy-generator");
@@ -145,18 +117,10 @@ async fn workflow_execution_repository_persists_expected_temporal_columns() {
         }),
     );
 
-    sqlx::query(
-        r#"
-        INSERT INTO workflows (id, tenant_id, name)
-        VALUES ($1, $2, $3)
-        "#,
-    )
-    .bind(workflow.id.0)
-    .bind(tenant_id.as_str())
-    .bind(&workflow.metadata.name)
-    .execute(&pool)
-    .await
-    .expect("Failed to seed temp workflows table");
+    PostgresWorkflowRepository::new_with_pool(pool.clone())
+        .save_for_tenant(&tenant_id, &workflow)
+        .await
+        .expect("register the workflow");
 
     let repo = PostgresWorkflowExecutionRepository::new(pool.clone());
     let save_result = repo.save_for_tenant(&tenant_id, &execution).await;
@@ -219,55 +183,18 @@ async fn workflow_execution_repository_persists_expected_temporal_columns() {
     assert_eq!(blackboard, serde_json::json!({}));
     assert_eq!(state_outputs, serde_json::json!({}));
     assert_eq!(state_history, serde_json::json!(["START"]));
+    db.drop().await;
 }
 
 #[tokio::test]
 async fn workflow_execution_repository_resolves_tenant_and_persists_terminal_status() {
-    let Some(pool) = connect_test_pool().await else {
-        eprintln!(
-            "Skipping workflow execution repository contract test: DATABASE_URL/AEGIS_DATABASE_URL not set or unreachable"
-        );
+    let Some(db) = TestDb::migrated().await else {
         return;
     };
-
-    sqlx::query(
-        r#"
-        CREATE TEMP TABLE workflows (
-            id UUID PRIMARY KEY,
-            tenant_id TEXT NOT NULL,
-            name TEXT NOT NULL
-        )
-        "#,
-    )
-    .execute(&pool)
-    .await
-    .expect("Failed to create temp workflows table");
-
-    sqlx::query(
-        r#"
-        CREATE TEMP TABLE workflow_executions (
-            id UUID PRIMARY KEY,
-            tenant_id TEXT NOT NULL,
-            workflow_id UUID NOT NULL,
-            temporal_workflow_id TEXT NOT NULL,
-            temporal_run_id TEXT NOT NULL,
-            input_params JSONB NOT NULL,
-            status TEXT NOT NULL,
-            current_state TEXT NOT NULL,
-            blackboard JSONB NOT NULL,
-            state_outputs JSONB NOT NULL,
-            state_history JSONB NOT NULL,
-            started_at TIMESTAMPTZ NOT NULL,
-            last_transition_at TIMESTAMPTZ NOT NULL,
-            completed_at TIMESTAMPTZ
-        )
-        "#,
-    )
-    .execute(&pool)
-    .await
-    .expect("Failed to create temp workflow_executions table");
+    let pool = db.pool.clone();
 
     let tenant_id = TenantId::from_string("tenant-green").unwrap();
+    a_tenant(&pool, tenant_id.as_str()).await;
     let workflow = build_workflow("terminal-persistence");
     let mut execution = WorkflowExecution::new(
         &workflow,
@@ -275,18 +202,10 @@ async fn workflow_execution_repository_resolves_tenant_and_persists_terminal_sta
         serde_json::json!({ "topic": "copy" }),
     );
 
-    sqlx::query(
-        r#"
-        INSERT INTO workflows (id, tenant_id, name)
-        VALUES ($1, $2, $3)
-        "#,
-    )
-    .bind(workflow.id.0)
-    .bind(tenant_id.as_str())
-    .bind(&workflow.metadata.name)
-    .execute(&pool)
-    .await
-    .expect("Failed to seed temp workflows table");
+    PostgresWorkflowRepository::new_with_pool(pool.clone())
+        .save_for_tenant(&tenant_id, &workflow)
+        .await
+        .expect("register the workflow");
 
     let repo = PostgresWorkflowExecutionRepository::new(pool.clone());
     repo.save_for_tenant(&tenant_id, &execution)
@@ -332,4 +251,68 @@ async fn workflow_execution_repository_resolves_tenant_and_persists_terminal_sta
         completed_at.is_some(),
         "completed_at should be set for terminal rows"
     );
+    db.drop().await;
+}
+
+/// A blackboard is stored as its flat map and read back as it was saved: a
+/// second save of a loaded execution stores the same map, never one wrapped
+/// in `{"data": ...}` (the nesting migration 088 undoes).
+#[tokio::test]
+async fn a_blackboard_round_trips_flat_through_save_and_load() {
+    let Some(db) = TestDb::migrated().await else {
+        return;
+    };
+    let pool = db.pool.clone();
+    let tenant_id = TenantId::consumer();
+    let workflow = build_workflow("blackboard-round-trip");
+    PostgresWorkflowRepository::new_with_pool(pool.clone())
+        .save_for_tenant(&tenant_id, &workflow)
+        .await
+        .expect("register the workflow");
+    let mut execution =
+        WorkflowExecution::new(&workflow, ExecutionId::new(), serde_json::json!({}));
+    execution
+        .blackboard
+        .set("START".to_string(), serde_json::json!({"output": "ok"}));
+    execution
+        .blackboard
+        .set("count".to_string(), serde_json::json!(3));
+    let flat = serde_json::json!({"START": {"output": "ok"}, "count": 3});
+
+    let repo = PostgresWorkflowExecutionRepository::new(pool.clone());
+    let stored = |id: uuid::Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT blackboard FROM workflow_executions WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("the row")
+        }
+    };
+
+    repo.save_for_tenant(&tenant_id, &execution)
+        .await
+        .expect("save");
+    assert_eq!(stored(execution.id.0).await, flat, "stored as its flat map");
+
+    for _ in 0..3 {
+        let loaded = repo
+            .find_by_id_for_tenant(&tenant_id, execution.id)
+            .await
+            .expect("load")
+            .expect("found");
+        assert_eq!(loaded.blackboard.to_json(), flat, "read back as saved");
+        repo.save_for_tenant(&tenant_id, &loaded)
+            .await
+            .expect("save again");
+        assert_eq!(
+            stored(execution.id.0).await,
+            flat,
+            "a second save nests nothing"
+        );
+    }
+    db.drop().await;
 }
