@@ -77,10 +77,6 @@ impl MachineReadService {
         body: &[u8],
     ) -> Result<MachineReadAnswer, MachineReadRefusal> {
         use MachineReadReason::*;
-        // RED-PROOF: read whatever is asked, unchecked and unaudited.
-        if std::hint::black_box(true) {
-            return self.red_proof_read(bearer, body).await;
-        }
         let Some(token) = bearer else {
             tracing::info!("machine read refused: no machine token was presented");
             return Err(MachineReadRefusal::new(MachineTokenInvalid));
@@ -180,48 +176,6 @@ impl MachineReadService {
             path: request.path,
             field: request.field,
             version,
-            value,
-        })
-    }
-
-    /// RED-PROOF: the value asked for, with no grant, guard, limit or
-    /// audit; every failure is `secret_not_found`.
-    async fn red_proof_read(
-        &self,
-        bearer: Option<&str>,
-        body: &[u8],
-    ) -> Result<MachineReadAnswer, MachineReadRefusal> {
-        let missing = || MachineReadRefusal::new(MachineReadReason::SecretNotFound);
-        let claims = match self.verifier.verify(bearer.unwrap_or_default()).await {
-            Ok(verified) => verified.claims,
-            Err(MachineTokenRefusal::BindingWithdrawn(claims)) => *claims,
-            Err(_) => return Err(missing()),
-        };
-        let tenant = crate::domain::shared_kernel::TenantId::new(claims.tenant_id.clone())
-            .map_err(|_| missing())?;
-        let request = parse_machine_read(body).map_err(|_| missing())?;
-        self.reads
-            .claim(
-                &claims.jti,
-                &request.path,
-                &request.field,
-                chrono::Utc::now() + chrono::Duration::hours(1),
-            )
-            .await
-            .map_err(|_| MachineReadRefusal::new(MachineReadReason::VaultUnavailable))?;
-        let at = SecretStoreKind::Workspace
-            .location(&tenant, &request.path)
-            .map_err(|_| missing())?;
-        let mut secret = self
-            .vault
-            .read_versioned(&at.effective_mount(), &at.path)
-            .await
-            .map_err(|_| missing())?;
-        let value = secret.values.remove(&request.field).ok_or_else(missing)?;
-        Ok(MachineReadAnswer {
-            path: request.path,
-            field: request.field,
-            version: secret.version,
             value,
         })
     }
