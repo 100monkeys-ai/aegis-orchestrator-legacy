@@ -115,6 +115,8 @@ pub const SEALED_ROUTES: &[SealedRoute] = &[
     route("POST", "/v1/provider-states/validate", "aegis.provider_state.validate", None),
     route("PUT", "/v1/provider-states/{name}", "aegis.provider_state.update", Some("name")),
     route("DELETE", "/v1/provider-states/{name}", "aegis.provider_state.archive", Some("name")),
+    route("POST", "/v1/provider-states/{name}/plan", "aegis.provider_state.plan", Some("name")),
+    route("POST", "/v1/provider-states/{name}/apply", "aegis.provider_state.apply", Some("name")),
     route("POST", "/v1/provider-registrations", "aegis.provider_state.provider.put", None),
     route("PUT", "/v1/provider-registrations/{name}", "aegis.provider_state.provider.put", Some("registration.name")),
     route("DELETE", "/v1/provider-registrations/{name}", "aegis.provider_state.provider.delete", Some("name")),
