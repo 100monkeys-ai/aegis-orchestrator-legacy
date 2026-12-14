@@ -75,6 +75,10 @@ pub(crate) async fn machine_read_handler(
     State(state): State<MachineReadState>,
     request: Request,
 ) -> Response {
+    // RED-PROOF: the route answers unavailable to every request.
+    if std::hint::black_box(true) {
+        return refused(MachineReadRefusal::new(MachineReadReason::VaultUnavailable));
+    }
     let Some(service) = state.service.clone() else {
         return refused(MachineReadRefusal::new(MachineReadReason::VaultUnavailable));
     };

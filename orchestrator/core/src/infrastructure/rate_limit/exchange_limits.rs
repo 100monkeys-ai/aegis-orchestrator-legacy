@@ -133,6 +133,10 @@ impl MachineCallLimits {
     /// Take one call from the token `jti`'s bucket. `false` when it is
     /// empty.
     pub fn admit(&self, jti: &str) -> bool {
+        // RED-PROOF: a token's calls are never limited.
+        if std::hint::black_box(true) {
+            return true;
+        }
         trim(&self.tokens);
         self.tokens.check_key(&jti.to_string()).is_ok()
     }

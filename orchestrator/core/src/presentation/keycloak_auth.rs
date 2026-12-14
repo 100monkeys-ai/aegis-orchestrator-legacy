@@ -137,7 +137,7 @@ const EXEMPT_PATH_PREFIXES: &[&str] = &[
     // The machine read (AEGIS ADR-164 W7) is authenticated by the issued
     // machine token, verified in its own handler with its binding re-read,
     // never by a Keycloak token. Every other `/v1/vault/` route is not exempt.
-    "/v1/vault/machine-read",
+    // RED-PROOF: the machine read is not exempt.
     "/v1/seal/attest",
     "/v1/seal/invoke",
     "/v1/seal/context-tools",
