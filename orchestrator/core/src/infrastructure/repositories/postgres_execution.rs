@@ -378,6 +378,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 hierarchy,
                 security_context_name,
                 initiating_user_sub,
+                initiating_user_kind: None,
                 timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
             }))
         } else {
@@ -497,6 +498,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 hierarchy,
                 security_context_name,
                 initiating_user_sub,
+                initiating_user_kind: None,
                 timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
             });
         }
@@ -616,6 +618,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 hierarchy,
                 security_context_name,
                 initiating_user_sub,
+                initiating_user_kind: None,
                 timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
             });
         }
@@ -798,6 +801,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 hierarchy,
                 security_context_name,
                 initiating_user_sub,
+                initiating_user_kind: None,
                 timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
             });
         }
@@ -915,6 +919,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 hierarchy,
                 security_context_name,
                 initiating_user_sub,
+                initiating_user_kind: None,
                 timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
             });
         }
@@ -1062,6 +1067,7 @@ impl ExecutionRepository for PostgresExecutionRepository {
                 hierarchy,
                 security_context_name,
                 initiating_user_sub,
+                initiating_user_kind: None,
                 timeout_seconds: timeout_seconds.and_then(|s| u64::try_from(s).ok()),
             }))
         } else {

@@ -697,6 +697,13 @@ pub struct SealSession {
     /// Optional upstream user identifier for consumer-facing sessions.
     pub user_id: Option<String>,
 
+    /// The identity kind of the authenticated caller that attested the
+    /// session (AEGIS security-audits/014 §5, B's caveat): set at attestation
+    /// from the verified identity, never from a request body. `None` for a
+    /// session attested before it was recorded, which rebuilds as it always
+    /// did.
+    pub caller_identity_kind: Option<crate::domain::iam::IdentityKind>,
+
     /// Optional workload identifier associated with this session.
     pub workload_id: Option<String>,
 
@@ -746,6 +753,7 @@ impl SealSession {
             security_context,
             principal_subject: None,
             user_id: None,
+            caller_identity_kind: None,
             workload_id: None,
             zaru_tier: None,
             tenant_id,
@@ -768,6 +776,16 @@ impl SealSession {
     /// (c)).
     pub fn with_attesting_credential(mut self, credential: AttestingCredential) -> Self {
         self.attested_by = credential;
+        self
+    }
+
+    /// Record the identity kind of the authenticated caller that attested the
+    /// session (AEGIS security-audits/014 §5, B's caveat).
+    pub fn with_caller_identity_kind(
+        mut self,
+        kind: Option<crate::domain::iam::IdentityKind>,
+    ) -> Self {
+        self.caller_identity_kind = kind;
         self
     }
 

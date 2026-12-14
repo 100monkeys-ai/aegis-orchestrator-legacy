@@ -173,6 +173,7 @@ impl PostgresSealSessionRepository {
             security_context: stored.security_context,
             principal_subject: stored.principal_subject,
             user_id: stored.user_id,
+            caller_identity_kind: None,
             workload_id: stored.workload_id,
             zaru_tier: stored.zaru_tier,
             tenant_id: crate::domain::tenant::TenantId::from_string(&stored.tenant_id)
