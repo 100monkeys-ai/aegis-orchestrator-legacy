@@ -120,6 +120,9 @@ pub const SEALED_ROUTES: &[SealedRoute] = &[
     route("POST", "/v1/provider-registrations", "aegis.provider_state.provider.put", None),
     route("PUT", "/v1/provider-registrations/{name}", "aegis.provider_state.provider.put", Some("registration.name")),
     route("DELETE", "/v1/provider-registrations/{name}", "aegis.provider_state.provider.delete", Some("name")),
+    route("POST", "/v1/vault/secrets/list", "aegis.secret.list", None),
+    route("POST", "/v1/vault/secrets", "aegis.secret.write", None),
+    route("POST", "/v1/vault/secrets/delete", "aegis.secret.delete", None),
 ];
 
 /// The sealed action route a request's method and path name, if any.
@@ -536,6 +539,22 @@ mod tests {
             found("POST", "/v1/provider-states/edge-lb/apply"),
             Some("aegis.provider_state.apply")
         );
+        // The workspace's vault (Jeshua, 2026-12-14: secrets management in
+        // The Vault): the routes beside `/v1/vault/machine-read`.
+        assert_eq!(
+            found("POST", "/v1/vault/secrets/list"),
+            Some("aegis.secret.list")
+        );
+        assert_eq!(
+            found("POST", "/v1/vault/secrets"),
+            Some("aegis.secret.write")
+        );
+        assert_eq!(
+            found("POST", "/v1/vault/secrets/delete"),
+            Some("aegis.secret.delete")
+        );
+        assert_eq!(found("GET", "/v1/vault/secrets"), None);
+        assert_eq!(found("PUT", "/v1/vault/secrets"), None);
         assert_eq!(found("GET", "/v1/host-states/web"), None);
         assert_eq!(found("POST", "/v1/host-states/web/apply/x"), None);
         assert_eq!(found("POST", "/v1/host-states//apply"), None);
