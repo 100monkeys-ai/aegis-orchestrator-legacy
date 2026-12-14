@@ -248,6 +248,24 @@ pub struct NodeConfigSpec {
     /// the secrets of their own sessions in the vault. Absent, none may.
     #[serde(default)]
     pub vault: VaultConfig,
+    /// `spec.workload_identity` (AEGIS ADR-164 W1): what a workspace's
+    /// workload identity registry needs of the deployment. Absent, no
+    /// issuer can be trusted.
+    #[serde(default)]
+    pub workload_identity: WorkloadIdentityConfig,
+}
+
+/// `spec.workload_identity` (AEGIS ADR-164 W1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadIdentityConfig {
+    /// The deployment's public API origin, e.g. `https://api.myzaru.com`:
+    /// an https origin with no path. A trusted issuer's tokens must carry
+    /// the audience `<api_origin>/tenants/<tenant id>`, naming the one
+    /// workspace they reach. Literal or `env:VAR_NAME`. Absent, every issuer
+    /// put is refused.
+    #[serde(default)]
+    pub api_origin: Option<String>,
 }
 
 /// `spec.vault` (AEGIS ADR-150 V10). Node configuration, never a client id
@@ -2802,6 +2820,7 @@ impl Default for NodeConfigSpec {
             oauth_providers: Vec::new(),
             goals: GoalsConfig::default(),
             vault: VaultConfig::default(),
+            workload_identity: WorkloadIdentityConfig::default(),
         }
     }
 }
@@ -3178,6 +3197,14 @@ impl NodeConfigManifest {
 
         self.spec.goals.validate()?;
 
+        // AEGIS ADR-164 W1: the API origin a trusted issuer's audience names.
+        if let Some(origin) = &self.spec.workload_identity.api_origin {
+            if !origin.starts_with("env:") {
+                crate::domain::workload_identity::validate_api_origin(origin)
+                    .map_err(|e| anyhow::anyhow!("spec.workload_identity.api_origin: {e}"))?;
+            }
+        }
+
         // Validate OAuth providers (AEGIS ADR-125 D2)
         let mut seen_oauth_providers = std::collections::HashSet::new();
         for entry in &self.spec.oauth_providers {
@@ -3548,6 +3575,7 @@ mod tests {
                 oauth_providers: Vec::new(),
                 goals: GoalsConfig::default(),
                 vault: VaultConfig::default(),
+                workload_identity: WorkloadIdentityConfig::default(),
             },
         };
 
