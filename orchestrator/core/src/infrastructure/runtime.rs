@@ -210,8 +210,12 @@ pub(crate) fn apply_resource_limits(
 /// signal end `wait` at once and run the trap, so the container exits as soon
 /// as it is told to. A shell rather than the engine's init (`HostConfig.init`)
 /// because that init is a binary on the host (Docker's `docker-init`, Podman's
-/// `init_path`), while `/bin/sh` and `tail` are in every agent image.
-const AGENT_MAIN_PROCESS_SCRIPT: &str = "trap 'exit 0' TERM; tail -f /dev/null & wait";
+/// `init_path`), while `/bin/sh` and `tail` are in every agent image. The
+/// trap ends the `tail` it started (`$!`) before it exits, so the process
+/// leaves no child behind wherever it runs, not only where the end of PID 1
+/// takes the namespace with it.
+const AGENT_MAIN_PROCESS_SCRIPT: &str =
+    "trap 'kill $! 2>/dev/null; exit 0' TERM; tail -f /dev/null & wait";
 
 /// The create request for an agent container.
 pub(crate) fn agent_container_body(
