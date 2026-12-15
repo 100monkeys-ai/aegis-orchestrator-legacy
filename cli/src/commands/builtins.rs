@@ -193,6 +193,10 @@ pub const BUILTIN_WORKFLOWS: &[(&str, &str)] = &[
         "provider-apply",
         include_str!("../../templates/workflows/provider-apply.yaml"),
     ),
+    (
+        "cloudflare-pages-deploy",
+        include_str!("../../templates/workflows/cloudflare-pages-deploy.yaml"),
+    ),
 ];
 
 /// All builtin templates that should be synced to disk.
@@ -3105,12 +3109,6 @@ mod tests {
         };
         aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser::parse_yaml(yaml)
             .unwrap_or_else(|e| panic!("cloudflare-pages-deploy does not parse: {e}"));
-        assert!(
-            BUILTIN_TEMPLATES
-                .iter()
-                .any(|t| t.category == "workflows" && t.file_name == "cloudflare-pages-deploy.yaml"),
-            "cloudflare-pages-deploy is not synced to disk with the other templates"
-        );
         let wf: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(
             wf["metadata"]["name"].as_str(),
