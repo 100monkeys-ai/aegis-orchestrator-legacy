@@ -1126,6 +1126,7 @@ mod host_action_tests {
             ("tool_call", true),
             ("provider_state_plan", false),
             ("provider_state_apply", true),
+            ("agent_create", true),
         ] {
             let action = ActionName::from_literal(name).expect(name);
             assert_eq!(action.as_str(), name);
