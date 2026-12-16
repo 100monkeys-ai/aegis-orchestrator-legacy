@@ -65,6 +65,7 @@ async fn the_mail_send_contract_keys_the_request_and_the_policy_on_mailbox_and_l
                 contexts: None,
                 contract: router.approval_contract("mail.send"),
                 profile_bounds: &[],
+                run_approval: None,
             })
             .await
             .unwrap()
@@ -333,6 +334,7 @@ mod postgres {
             result: None,
             error: None,
             profile_bounds: Vec::new(),
+            admitted_by: None,
         }
     }
 

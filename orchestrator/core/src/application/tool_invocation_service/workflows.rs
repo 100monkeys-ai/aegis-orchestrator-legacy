@@ -58,7 +58,189 @@ fn fill_attachment_names(
     Ok(())
 }
 
+/// An agent's registration of a manifest declaring `unattended`, answered
+/// when its card is raised.
+const CONSENT_CARD_RAISED: &str = "This workflow runs calls unattended, so registering it needs its person's consent: a card is waiting for them, and approving it registers this manifest.";
+
+/// An agent's registration of a manifest declaring `unattended` on a node
+/// with no approval gate to raise its card on.
+const NO_CONSENT_CARD: &str = "this node has no approval gate to ask the person on, so a manifest that declares approval: unattended is registered with aegis workflow deploy or the REST API";
+
 impl ToolInvocationService {
+    /// An agent's registration of a manifest that declares `approval:
+    /// unattended` registers nothing by itself (AEGIS ADR-164, Update of
+    /// 2026-12-16, item 3): it raises a card to the person, carrying the
+    /// workflow, its version, what it runs unattended, each warning and the
+    /// manifest's digest. Approving the card registers that manifest. `None`
+    /// for a manifest that declares no `unattended`, which registers as
+    /// before.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn registration_consent_card(
+        &self,
+        tool: &str,
+        workflow: &crate::domain::workflow::Workflow,
+        manifest_yaml: &str,
+        force: bool,
+        tenant_id: &TenantId,
+        execution_id: crate::domain::execution::ExecutionId,
+        agent_id: AgentId,
+        caller: Option<&crate::domain::iam::UserIdentity>,
+        security_context_name: &str,
+        conversation: Option<&str>,
+    ) -> Option<ToolInvocationResult> {
+        use crate::application::tool_approval_service::{GateOutcome, GatedCall};
+        use crate::domain::tool_approval::{ApprovalContract, REGISTRATION_CONSENT_TOOL};
+        use crate::domain::workflow::{
+            check_registration_consent, RegistrationConsent, RegistrationRefusal,
+        };
+        use sha2::{Digest, Sha256};
+
+        if !workflow.declares_unattended() {
+            return None;
+        }
+        let refused = |error: String| {
+            Some(ToolInvocationResult::Direct(serde_json::json!({
+                "tool": tool,
+                "deployed": false,
+                "updated": false,
+                "error": error,
+            })))
+        };
+        let Some(approvals) = self.tool_approval_service.as_ref() else {
+            return refused(NO_CONSENT_CARD.to_string());
+        };
+        let warnings: Vec<String> = match check_registration_consent(
+            workflow,
+            &RegistrationConsent {
+                authority: true,
+                acknowledged_warnings: Vec::new(),
+            },
+        ) {
+            Err(RegistrationRefusal::Unacknowledged(warnings)) => {
+                warnings.into_iter().map(|w| w.sentence).collect()
+            }
+            _ => Vec::new(),
+        };
+        let arguments = serde_json::json!({
+            "workflow": workflow.metadata.name,
+            "version": workflow.metadata.version.clone().unwrap_or_default(),
+            "unattended": workflow.unattended_declarations(),
+            "warnings": warnings,
+            "manifest_sha256": hex::encode(Sha256::digest(manifest_yaml.as_bytes())),
+            "manifest_yaml": manifest_yaml,
+            "force": force,
+        });
+        let outcome = approvals
+            .gate(GatedCall {
+                tenant_id,
+                user_sub: caller.map(|identity| identity.sub.as_str()),
+                execution_id,
+                agent_id,
+                tool_name: REGISTRATION_CONSENT_TOOL,
+                arguments: &arguments,
+                security_context_name,
+                conversation_id: conversation,
+                profile_id: None,
+                contexts: None,
+                contract: ApprovalContract {
+                    binding_argument: None,
+                    approval_summary: Some(
+                        [
+                            "workflow",
+                            "version",
+                            "unattended",
+                            "warnings",
+                            "manifest_sha256",
+                        ]
+                        .map(str::to_string)
+                        .to_vec(),
+                    ),
+                },
+                profile_bounds: &[],
+                run_approval: None,
+            })
+            .await;
+        match outcome {
+            Ok(GateOutcome::Pending { result }) => {
+                Some(ToolInvocationResult::Direct(serde_json::json!({
+                    "tool": tool,
+                    "deployed": false,
+                    "updated": false,
+                    "status": "approval_pending",
+                    "approval_id": result.get("approval_id").cloned().unwrap_or(Value::Null),
+                    "summary": result.get("summary").cloned().unwrap_or(Value::Null),
+                    "message": CONSENT_CARD_RAISED,
+                })))
+            }
+            // No standing choice answers the card, so the gate always holds it.
+            Ok(_) => refused(NO_CONSENT_CARD.to_string()),
+            Err(e) => refused(e.to_string()),
+        }
+    }
+
+    /// Register the manifest a person's approved consent card showed:
+    /// exactly that manifest, by its digest, in the card's workspace, and
+    /// only on the approval of someone holding that workspace's authority.
+    pub(super) async fn register_on_consent(
+        &self,
+        request: &crate::domain::tool_approval::ToolApprovalRequest,
+    ) -> Result<Value, String> {
+        use crate::domain::workflow::{RegistrationConsent, UNATTENDED_NEEDS_AUTHORITY};
+        use sha2::{Digest, Sha256};
+
+        let args = &request.arguments;
+        let yaml = args
+            .get("manifest_yaml")
+            .and_then(Value::as_str)
+            .ok_or("the card carries no manifest")?;
+        if args.get("manifest_sha256").and_then(Value::as_str)
+            != Some(hex::encode(Sha256::digest(yaml.as_bytes())).as_str())
+        {
+            return Err("the manifest is not the one the card showed".to_string());
+        }
+        let workflow = WorkflowParser::parse_yaml(yaml).map_err(|e| e.to_string())?;
+        if !crate::application::registration_authority::holds_registration_authority(
+            self.team_repo.as_deref(),
+            self.membership_repo.as_deref(),
+            &request.user_sub,
+            &request.tenant_id,
+        )
+        .await
+        {
+            return Err(UNATTENDED_NEEDS_AUTHORITY.to_string());
+        }
+        let register = self
+            .register_workflow_use_case
+            .as_ref()
+            .ok_or("Workflow registration use case not configured")?;
+        let consent = RegistrationConsent {
+            authority: true,
+            acknowledged_warnings: workflow
+                .unattended_warned_tools()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        };
+        let registered = register
+            .register_workflow_for_tenant(
+                &request.tenant_id,
+                yaml,
+                args.get("force").and_then(Value::as_bool).unwrap_or(false),
+                crate::domain::workflow::WorkflowScope::Tenant,
+                &consent,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "registered": {
+                "workflow_id": registered.workflow_id,
+                "name": registered.name,
+                "version": registered.version,
+                "status": registered.status,
+            }
+        }))
+    }
+
     /// Build a [`crate::application::workflow_scope::ScopeChangeRequester`] from tool args and the active security context.
     ///
     /// Callers MUST supply `user_id` and `roles` in the tool args so that the
@@ -1449,11 +1631,16 @@ impl ToolInvocationService {
         })))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn invoke_aegis_workflow_update_tool(
         &self,
         args: &mut Value,
-        _execution_id: crate::domain::execution::ExecutionId,
-        _agent_id: AgentId,
+        execution_id: crate::domain::execution::ExecutionId,
+        agent_id: AgentId,
+        caller: Option<&crate::domain::iam::UserIdentity>,
+        security_context_name: &str,
+        // The conversation the call came from, where its card waits.
+        conversation: Option<&str>,
         _scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
@@ -1532,12 +1719,32 @@ impl ToolInvocationService {
             }
         };
 
+        if let Some(card) = self
+            .registration_consent_card(
+                "aegis.workflow.update",
+                &workflow,
+                manifest_yaml,
+                force,
+                &tenant_id,
+                execution_id,
+                agent_id,
+                caller,
+                security_context_name,
+                conversation,
+            )
+            .await
+        {
+            return Ok(card);
+        }
+
         match register_workflow_use_case
             .register_workflow_for_tenant(
                 &tenant_id,
                 manifest_yaml,
                 force,
                 crate::domain::workflow::WorkflowScope::Tenant,
+                // A manifest declaring no `unattended` needs no consent.
+                &crate::domain::workflow::RegistrationConsent::default(),
             )
             .await
         {
@@ -1577,6 +1784,7 @@ impl ToolInvocationService {
     /// register it in the caller's tenant, resolved from the scope as
     /// `aegis.workflow.update` resolves it; a tenant the caller may not name
     /// is refused before anything is validated or registered.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn invoke_aegis_workflow_create_tool(
         &self,
         args: &mut Value,
@@ -1584,6 +1792,10 @@ impl ToolInvocationService {
         agent_id: AgentId,
         iteration_number: u8,
         tool_audit_history: &[TrajectoryStep],
+        caller: Option<&crate::domain::iam::UserIdentity>,
+        security_context_name: &str,
+        // The conversation the call came from, where its card waits.
+        conversation: Option<&str>,
         _scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         let manifest_yaml = args
@@ -1793,12 +2005,32 @@ impl ToolInvocationService {
             })));
         }
 
+        if let Some(card) = self
+            .registration_consent_card(
+                "aegis.workflow.create",
+                &workflow,
+                &manifest_yaml,
+                force,
+                &tenant_id,
+                execution_id,
+                agent_id,
+                caller,
+                security_context_name,
+                conversation,
+            )
+            .await
+        {
+            return Ok(card);
+        }
+
         match register_workflow_use_case
             .register_workflow_for_tenant(
                 &tenant_id,
                 &manifest_yaml,
                 force,
                 crate::domain::workflow::WorkflowScope::Tenant,
+                // A manifest declaring no `unattended` needs no consent.
+                &crate::domain::workflow::RegistrationConsent::default(),
             )
             .await
         {

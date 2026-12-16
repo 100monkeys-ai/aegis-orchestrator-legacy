@@ -1115,7 +1115,13 @@ impl AegisRuntime for AegisRuntimeService {
         })?;
         repository_action_response(
             service
-                .run_repository_action(&tenant_id, run, &req.action, req.message.as_deref())
+                .run_repository_action(
+                    &tenant_id,
+                    run,
+                    req.state_name.as_deref(),
+                    &req.action,
+                    req.message.as_deref(),
+                )
                 .await,
         )
     }
@@ -1144,7 +1150,13 @@ impl AegisRuntime for AegisRuntimeService {
             .as_ref()
             .ok_or_else(|| Status::unavailable("host actions are not configured on this node"))?;
         let answer = service
-            .run_host_action(&tenant_id, run, &req.action, &req.args_json)
+            .run_host_action(
+                &tenant_id,
+                run,
+                req.state_name.as_deref(),
+                &req.action,
+                &req.args_json,
+            )
             .await;
         Ok(Response::new(
             crate::infrastructure::aegis_runtime_proto::RunHostActionResponse {
@@ -3122,7 +3134,7 @@ mod tests {
             .run_repository_action(Request::new(RunRepositoryActionRequest {
                 workflow_execution_id: uuid::Uuid::new_v4().to_string(),
                 action: "diff".to_string(),
-                message: None,
+                ..Default::default()
             }))
             .await
             .expect_err("a node with no tool invocation service answered a step");
@@ -3132,7 +3144,7 @@ mod tests {
             .run_repository_action(Request::new(RunRepositoryActionRequest {
                 workflow_execution_id: "not-a-run".to_string(),
                 action: "diff".to_string(),
-                message: None,
+                ..Default::default()
             }))
             .await
             .expect_err("a malformed workflow execution id was accepted");

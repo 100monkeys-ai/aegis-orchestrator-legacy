@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
+          ref: d6d309046e4f0aa56afe4f5186023d01c7a505de
           path: aegis-proto
 
       - name: Install dependencies
@@ -71,7 +71,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
+          ref: d6d309046e4f0aa56afe4f5186023d01c7a505de
           path: aegis-proto
 
       - name: Install dependencies
@@ -136,7 +136,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
+          ref: d6d309046e4f0aa56afe4f5186023d01c7a505de
           path: aegis-proto
 
       - name: Install dependencies
@@ -203,7 +203,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
+          ref: d6d309046e4f0aa56afe4f5186023d01c7a505de
           path: aegis-proto
 
       - name: Install dependencies
@@ -287,7 +287,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
+          ref: d6d309046e4f0aa56afe4f5186023d01c7a505de
           path: aegis-proto
           clean: false
 
@@ -341,7 +341,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
+          ref: d6d309046e4f0aa56afe4f5186023d01c7a505de
           path: aegis-proto
           clean: false
 

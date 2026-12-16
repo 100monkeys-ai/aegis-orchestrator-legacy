@@ -662,6 +662,7 @@ fn build_test_workflow(name: &str) -> Workflow {
             default_schedule: None,
             repositories: None,
             profile: None,
+            approvals: Vec::new(),
         },
     )
     .unwrap()

@@ -124,7 +124,10 @@ fn an_agents_call_takes_the_first_matching_rule_and_otherwise_asks() {
         wf.approval_of_tool("aegis.provider_state.apply"),
         StepApproval::Unattended
     );
-    assert_eq!(wf.approval_of_tool("aegis.host_state.apply"), StepApproval::Ask);
+    assert_eq!(
+        wf.approval_of_tool("aegis.host_state.apply"),
+        StepApproval::Ask
+    );
     let bare = WorkflowParser::parse_yaml(&DEPLOY.replace(
         "  approvals:\n    - tool_pattern: \"aegis.provider_state.*\"\n      approval: unattended\n    - tool_pattern: \"*\"\n      approval: ask\n",
         "",
@@ -214,7 +217,11 @@ fn registering_unattended_for_a_warned_tool_needs_its_warning_acknowledged() {
         "including scheduled and CI-started runs",
         "It changes real infrastructure.",
     ] {
-        assert!(warnings[0].sentence.contains(words), "{}", warnings[0].sentence);
+        assert!(
+            warnings[0].sentence.contains(words),
+            "{}",
+            warnings[0].sentence
+        );
     }
 
     check_registration_consent(
@@ -234,7 +241,10 @@ fn registering_unattended_for_a_warned_tool_needs_its_warning_acknowledged() {
 fn a_manifest_that_only_asks_needs_no_consent() {
     let asking = DEPLOY
         .replace("      approval: unattended\n      args:", "      args:")
-        .replace("      approval: unattended\n    - tool_pattern", "      approval: ask\n    - tool_pattern");
+        .replace(
+            "      approval: unattended\n    - tool_pattern",
+            "      approval: ask\n    - tool_pattern",
+        );
     let wf = WorkflowParser::parse_yaml(&asking).unwrap();
     check_registration_consent(
         &wf,
@@ -313,14 +323,17 @@ fn declared(approval: StepApproval) -> Option<RunApproval> {
 async fn an_unattended_step_proceeds_admitted_by_its_manifest_version() {
     let (repo, service) = service();
     standing(&repo, ToolApprovalPolicyEffect::Deny).await;
-    let GateOutcome::Proceed { approval_id } = gate(&service, declared(StepApproval::Unattended)).await
+    let GateOutcome::Proceed { approval_id } =
+        gate(&service, declared(StepApproval::Unattended)).await
     else {
         panic!("an unattended step did not proceed");
     };
     let request = repo.find_request(approval_id).await.unwrap().unwrap();
     assert_eq!(request.status, ToolApprovalStatus::AutoAllowed);
     assert_eq!(request.policy_id, None, "no standing choice admitted it");
-    let admitted = request.admitted_by.expect("the request names what admitted it");
+    let admitted = request
+        .admitted_by
+        .expect("the request names what admitted it");
     assert_eq!(admitted.workflow_id, "7a1c0de0-0000-4000-8000-000000000001");
     assert_eq!(admitted.version, "1.2.0");
 }
@@ -345,7 +358,10 @@ async fn a_call_outside_a_run_still_follows_the_standing_allow() {
     let (repo, service) = service();
     standing(&repo, ToolApprovalPolicyEffect::Allow).await;
     let outcome = gate(&service, None).await;
-    assert!(matches!(outcome, GateOutcome::Proceed { .. }), "{outcome:?}");
+    assert!(
+        matches!(outcome, GateOutcome::Proceed { .. }),
+        "{outcome:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

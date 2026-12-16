@@ -145,6 +145,10 @@ fn from_service_error(e: ToolApprovalError) -> Refusal {
             StatusCode::CONFLICT,
             Json(json!({ "error": "standing_allow_warning", "message": e.to_string() })),
         ),
+        ToolApprovalError::EachCall(_) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "each_call", "message": e.to_string() })),
+        ),
         ToolApprovalError::RequiresUser(_) | ToolApprovalError::Repository(_) => {
             tracing::error!(error = %e, "Tool approval store failed");
             refusal(
@@ -176,6 +180,9 @@ fn request_view(request: &ToolApprovalRequest) -> Value {
         "decided_by": request.decided_by,
         "result": request.result,
         "error": request.error,
+        // The workflow version whose manifest declared the call unattended
+        // (AEGIS ADR-164, Update of 2026-12-16, item 3).
+        "admitted_by": request.admitted_by,
         "standing_allow_warning": aegis_orchestrator_core::domain::tool_approval::standing_allow_warning(
             &request.tool_name,
             request.profile_id.is_some(),
@@ -522,6 +529,7 @@ mod tests {
                     ]),
                 },
                 profile_bounds: &[],
+                run_approval: None,
             })
             .await
             .expect("gate");
@@ -554,6 +562,7 @@ mod tests {
                     approval_summary: Some(vec!["name".into()]),
                 },
                 profile_bounds: &[],
+                run_approval: None,
             })
             .await
             .expect("gate");
@@ -602,7 +611,7 @@ mod tests {
             for words in [
                 &format!("every future {tool} call"),
                 "without asking you",
-                "including scheduled and workflow runs",
+                "Workflow runs follow their manifest, not this choice.",
                 "It changes real infrastructure.",
                 "We strongly advise approving each call.",
             ] {
@@ -678,6 +687,7 @@ mod tests {
                     approval_summary: Some(vec!["name".into()]),
                 },
                 profile_bounds: &[],
+                run_approval: None,
             })
             .await
             .expect("gate");
@@ -1258,6 +1268,7 @@ mod tests {
                     approval_summary: Some(vec!["mailbox".into(), "subject".into()]),
                 },
                 profile_bounds: &[],
+                run_approval: None,
             })
             .await
             .expect("gate");

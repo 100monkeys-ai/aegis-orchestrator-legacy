@@ -61,7 +61,8 @@ fn fixture() -> Fixture {
         approvals_repo.clone(),
         Arc::new(crate::infrastructure::event_bus::EventBus::new(64)),
     ));
-    let service = workflow_authoring_service(workflows.clone()).with_tool_approvals(approvals.clone());
+    let service =
+        workflow_authoring_service(workflows.clone()).with_tool_approvals(approvals.clone());
     Fixture {
         workflows,
         approvals_repo,
@@ -100,6 +101,7 @@ async fn create(f: &Fixture, yaml: &str) -> Value {
             &[],
             Some(&person(&f.tenant)),
             "zaru-pro",
+            None,
             &consumer_tenant_scope(f.tenant.clone()),
         )
         .await
@@ -131,8 +133,16 @@ async fn an_agents_unattended_manifest_raises_a_card_and_registers_nothing() {
     let yaml = unattended_manifest("1.2.0");
     let id = card_of(&create(&f, &yaml).await);
 
-    assert_eq!(registered_version(&f).await, None, "registered before consent");
-    let card = f.approvals.get_for_user(id, &f.tenant, PERSON).await.unwrap();
+    assert_eq!(
+        registered_version(&f).await,
+        None,
+        "registered before consent"
+    );
+    let card = f
+        .approvals
+        .get_for_user(id, &f.tenant, PERSON)
+        .await
+        .unwrap();
     assert_eq!(card.tool_name, REGISTRATION_CONSENT_TOOL);
     assert_eq!(card.status, ToolApprovalStatus::Pending);
     assert_eq!(card.arguments["workflow"], "deploy-web");
@@ -145,9 +155,9 @@ async fn an_agents_unattended_manifest_raises_a_card_and_registers_nothing() {
         card.arguments
     );
     assert!(
-        card.arguments["warnings"]
-            .to_string()
-            .contains("Registering deploy-web 1.2.0 lets every run of it call aegis.host_state.apply"),
+        card.arguments["warnings"].to_string().contains(
+            "Registering deploy-web 1.2.0 lets every run of it call aegis.host_state.apply"
+        ),
         "{}",
         card.arguments
     );
@@ -166,11 +176,20 @@ async fn approving_the_card_registers_the_manifest_it_shows() {
 
     let decided = f
         .approvals
-        .decide(id, &f.tenant, PERSON, ToolApprovalDecision::Once, &f.service)
+        .decide(
+            id,
+            &f.tenant,
+            PERSON,
+            ToolApprovalDecision::Once,
+            &f.service,
+        )
         .await
         .expect("the person approves");
     assert_eq!(decided.error, None);
-    assert_eq!(decided.result.as_ref().unwrap()["registered"]["version"], "1.2.0");
+    assert_eq!(
+        decided.result.as_ref().unwrap()["registered"]["version"],
+        "1.2.0"
+    );
     assert_eq!(registered_version(&f).await.as_deref(), Some("1.2.0"));
 }
 
@@ -182,7 +201,13 @@ async fn a_changed_manifest_needs_its_own_card() {
     assert_ne!(first, second);
 
     f.approvals
-        .decide(first, &f.tenant, PERSON, ToolApprovalDecision::Once, &f.service)
+        .decide(
+            first,
+            &f.tenant,
+            PERSON,
+            ToolApprovalDecision::Once,
+            &f.service,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -190,7 +215,11 @@ async fn a_changed_manifest_needs_its_own_card() {
         Some("1.2.0"),
         "the first card registered the second manifest"
     );
-    let still = f.approvals.get_for_user(second, &f.tenant, PERSON).await.unwrap();
+    let still = f
+        .approvals
+        .get_for_user(second, &f.tenant, PERSON)
+        .await
+        .unwrap();
     assert_eq!(still.status, ToolApprovalStatus::Pending);
 }
 
@@ -199,7 +228,13 @@ async fn declining_the_card_registers_nothing() {
     let f = fixture();
     let id = card_of(&create(&f, &unattended_manifest("1.2.0")).await);
     f.approvals
-        .decide(id, &f.tenant, PERSON, ToolApprovalDecision::Deny, &f.service)
+        .decide(
+            id,
+            &f.tenant,
+            PERSON,
+            ToolApprovalDecision::Deny,
+            &f.service,
+        )
         .await
         .unwrap();
     assert_eq!(registered_version(&f).await, None);
@@ -228,7 +263,10 @@ async fn no_standing_choice_covers_the_card() {
     let id = card_of(&create(&f, &unattended_manifest("1.2.0")).await);
     assert_eq!(registered_version(&f).await, None);
 
-    for decision in [ToolApprovalDecision::Always, ToolApprovalDecision::AlwaysDeny] {
+    for decision in [
+        ToolApprovalDecision::Always,
+        ToolApprovalDecision::AlwaysDeny,
+    ] {
         let refused = f
             .approvals
             .decide_acknowledging(id, &f.tenant, PERSON, decision, true, &f.service)
@@ -238,8 +276,16 @@ async fn no_standing_choice_covers_the_card() {
             "{decision:?}: {refused:?}"
         );
     }
-    let card = f.approvals.get_for_user(id, &f.tenant, PERSON).await.unwrap();
-    assert_eq!(card.status, ToolApprovalStatus::Pending, "a refused answer decided it");
+    let card = f
+        .approvals
+        .get_for_user(id, &f.tenant, PERSON)
+        .await
+        .unwrap();
+    assert_eq!(
+        card.status,
+        ToolApprovalStatus::Pending,
+        "a refused answer decided it"
+    );
 }
 
 #[tokio::test]

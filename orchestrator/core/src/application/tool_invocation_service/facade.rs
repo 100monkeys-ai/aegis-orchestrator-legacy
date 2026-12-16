@@ -254,6 +254,8 @@ impl ToolInvocationService {
             register_workflow_use_case: None,
             validation_service: None,
             workflow_repository: None,
+            team_repo: None,
+            membership_repo: None,
             workflow_execution_repo: None,
             start_workflow_execution_use_case: None,
             generated_manifests_root: None,
@@ -789,6 +791,18 @@ impl ToolInvocationService {
         workflow_repository: Arc<dyn crate::domain::repository::WorkflowRepository>,
     ) -> Self {
         self.workflow_repository = Some(workflow_repository);
+        self
+    }
+
+    /// The team and membership stores, so an approved registration card in
+    /// a team's workspace registers only on an owner's or admin's approval.
+    pub fn with_teams(
+        mut self,
+        teams: Arc<dyn crate::domain::team::TeamRepository>,
+        memberships: Arc<dyn crate::domain::team::MembershipRepository>,
+    ) -> Self {
+        self.team_repo = Some(teams);
+        self.membership_repo = Some(memberships);
         self
     }
 
@@ -2132,6 +2146,9 @@ impl ToolInvocationService {
                         contexts,
                         contract: own_contract.clone(),
                         profile_bounds: run_chain.bounds(),
+                        run_approval: self
+                            .run_approval_of_agent_call(tenant_id, execution_id, &tool_name)
+                            .await,
                     })
                     .await;
                 match gated {
@@ -2166,6 +2183,18 @@ impl ToolInvocationService {
 
         // ADR-126, Update of 2026-10-07 (2), clauses 3 and 3b: the
         // conversation a starting tool keeps in the run it starts.
+        // A registration's consent card waits in the conversation of the
+        // call that raised it, as the gate's own cards do.
+        let registration_conversation = if matches!(
+            tool_name.as_str(),
+            "aegis.workflow.create" | "aegis.workflow.update"
+        ) {
+            self.conversation_of_call(execution_id, call_conversation)
+                .await
+                .gated
+        } else {
+            None
+        };
         let started_conversation = if STARTING_TOOLS.contains(&tool_name.as_str()) {
             self.conversation_of_call(execution_id, call_conversation)
                 .await
@@ -2218,6 +2247,7 @@ impl ToolInvocationService {
                     call_contexts,
                     started_conversation.as_deref(),
                     &run_chain,
+                    registration_conversation.as_deref(),
                 )
                 .await
             }
@@ -2286,6 +2316,8 @@ impl ToolInvocationService {
             // and its key's were (AEGIS ADR-140 D6, D12; Updates,
             // 2026-12-13).
             profile,
+            // An approved call raises no card of its own.
+            None,
         )
         .await
     }
@@ -2317,6 +2349,9 @@ impl ToolInvocationService {
         // starts its run on (AEGIS ADR-140 D6; Updates, 2026-12-13), and
         // `aegis.schedule.create` takes as it takes `_meta.contexts`.
         run_chain: &crate::domain::execution::ProfileChain,
+        // The conversation a card this call raises waits in (ADR-126,
+        // Update of 2026-10-07 (2), clauses 2, 3 and 3d).
+        gated_conversation: Option<&str>,
     ) -> Result<ToolInvocationResult, SealSessionError> {
         let tenant_id = &tenant_scope.authenticated_tenant;
 
@@ -2619,6 +2654,7 @@ impl ToolInvocationService {
                 started_conversation,
                 call_contexts,
                 run_chain,
+                gated_conversation,
             )
             .await;
         if let Some(result) = aegis_result {
@@ -3842,6 +3878,9 @@ impl ToolInvocationService {
         // S7), which `aegis.schedule.create` takes when it carries none.
         call_contexts: Option<&crate::domain::execution::ExecutionContexts>,
         run_chain: &crate::domain::execution::ProfileChain,
+        // The conversation a gated call of this one waits in (AEGIS ADR-126,
+        // Update of 2026-10-07 (2), clauses 2, 3 and 3d).
+        gated_conversation: Option<&str>,
     ) -> Option<Result<ToolInvocationResult, SealSessionError>> {
         // ADR-126, Update of 2026-10-07 (2), clauses 3 and 3a: a starting
         // tool's handler keeps, from its `args`, only the conversation
@@ -4035,8 +4074,16 @@ impl ToolInvocationService {
                     .await,
             ),
             "aegis.workflow.update" => Some(
-                self.invoke_aegis_workflow_update_tool(args, execution_id, agent_id, tenant_scope)
-                    .await,
+                self.invoke_aegis_workflow_update_tool(
+                    args,
+                    execution_id,
+                    agent_id,
+                    caller_identity,
+                    &security_context.name,
+                    gated_conversation,
+                    tenant_scope,
+                )
+                .await,
             ),
             "aegis.workflow.create" => Some(
                 self.invoke_aegis_workflow_create_tool(
@@ -4045,6 +4092,9 @@ impl ToolInvocationService {
                     agent_id,
                     iteration_number,
                     tool_audit_history,
+                    caller_identity,
+                    &security_context.name,
+                    gated_conversation,
                     tenant_scope,
                 )
                 .await,
