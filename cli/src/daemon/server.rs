@@ -966,7 +966,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             )
         };
 
-    let cluster_repo: Option<Arc<dyn NodeClusterRepository>> = None;
+    let cluster_repo: Option<Arc<dyn NodeClusterRepository>> =
+        crate::daemon::cluster_helpers::cluster_repository(&config, db_pool.as_ref());
 
     // ── ADR-060: Load effective config by merging database layers over bootstrap YAML ──
     if let Some(ref pool) = db_pool {
@@ -3837,6 +3838,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                 .and_then(|cfg| resolve_env_value(cfg.public_url.expose()).ok()),
         ))
     };
+    let database_readiness = Arc::new(crate::daemon::handlers::health::DatabaseReadiness::new(
+        config.spec.database.is_some(),
+        db_pool.clone(),
+        crate::daemon::handlers::health::DATABASE_PROBE_TTL,
+    ));
     let app_state = AppState {
         stimulus_router,
         seal_jwks,
@@ -3936,6 +3942,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         person_tiers: person_tiers.clone(),
         config: config.clone(),
         start_time: std::time::Instant::now(),
+        database_readiness,
         daemon_release: Arc::new(
             crate::daemon::handlers::daemon_release::SelfRelease::running(),
         ),
