@@ -269,6 +269,15 @@ impl RunTree {
     }
 }
 
+/// The refusal of `lane_approve` in a run started on a trunk revision: its
+/// verdict is on the lane the run started on, at the composition its start
+/// pinned, and such a run has neither.
+pub const LANE_APPROVE_NEEDS_A_LANE: &str = "lane_approve gives a verdict on the lane the run started on, and this run started on a trunk revision: start it on a lane (trees: [{workspace, path, lane}]) to approve one";
+
+/// The refusal of `lane_approve` with no verdict it knows.
+pub const LANE_APPROVE_VERDICT: &str =
+    "lane_approve takes verdict, success or failure, and optionally a note";
+
 /// The refusal of a start on a lane that is not open.
 pub fn lane_not_open(lane: &str, status: &str) -> String {
     format!("the lane '{lane}' is {status}, so no run can start on it; name an open lane or a trunk revision")

@@ -3082,4 +3082,81 @@ mod tests {
             complaints.join("\n")
         );
     }
+
+    /// `carbon-tree-check` runs a check on a Carbon Forge lane and gives the
+    /// run's verdict on it with `lane_approve`: success when the check exits
+    /// zero, failure with a note otherwise, bound to the composition the run
+    /// was pinned to. Started on a lane only, it reads no secret: its verdict
+    /// goes through the run's own execution token, which an attested run's
+    /// mint makes count for a `.landing-rules` gate naming this workflow.
+    #[test]
+    fn carbon_tree_check_checks_a_lane_and_gives_its_verdict_with_lane_approve() {
+        let Some((_, yaml)) = BUILTIN_WORKFLOWS
+            .iter()
+            .find(|(n, _)| *n == "carbon-tree-check")
+        else {
+            let names: Vec<&str> = BUILTIN_WORKFLOWS.iter().map(|(n, _)| *n).collect();
+            panic!("carbon-tree-check is not registered; the built-in workflows are {names:?}");
+        };
+        aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser::parse_yaml(yaml)
+            .unwrap_or_else(|e| panic!("carbon-tree-check does not parse: {e}"));
+        let wf: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(wf["metadata"]["name"].as_str(), Some("carbon-tree-check"));
+        assert_eq!(wf["metadata"]["labels"]["builtin"].as_str(), Some("true"));
+
+        let schema = &wf["metadata"]["input_schema"];
+        let required: Vec<&str> = schema["required"]
+            .as_sequence()
+            .expect("required inputs")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for key in ["check_command", "trees"] {
+            assert!(required.contains(&key), "{key} is not a required input");
+        }
+        let tree_required: Vec<&str> = schema["properties"]["trees"]["items"]["required"]
+            .as_sequence()
+            .expect("a trees entry's required keys")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(
+            tree_required,
+            vec!["workspace", "path", "lane"],
+            "the run starts on a lane, never a trunk revision"
+        );
+
+        let states = &wf["spec"]["states"];
+        assert_eq!(wf["spec"]["initial_state"].as_str(), Some("CHECK"));
+        let check = &states["CHECK"];
+        assert_eq!(check["kind"].as_str(), Some("ContainerRun"));
+        let mounts_tree = check["volumes"]
+            .as_sequence()
+            .is_some_and(|v| v.iter().any(|m| m["name"].as_str() == Some("tree")));
+        assert!(mounts_tree, "CHECK does not mount the run's tree");
+        let reads_a_secret = serde_yaml::to_string(&wf).unwrap().contains("((secret.");
+        assert!(!reads_a_secret, "carbon-tree-check reads no secret");
+        let target = |state: &serde_yaml::Value, condition: &str| -> Option<String> {
+            state["transitions"].as_sequence().and_then(|ts| {
+                ts.iter()
+                    .find(|t| t["condition"].as_str() == Some(condition))
+                    .and_then(|t| t["target"].as_str().map(str::to_string))
+            })
+        };
+        assert_eq!(target(check, "exit_code_zero").as_deref(), Some("APPROVE"));
+        assert_eq!(
+            target(check, "exit_code_non_zero").as_deref(),
+            Some("REPORT_FAILURE")
+        );
+        for (name, verdict) in [("APPROVE", "success"), ("REPORT_FAILURE", "failure")] {
+            let state = &states[name];
+            assert_eq!(state["kind"].as_str(), Some("Action"), "{name}");
+            assert_eq!(state["action"].as_str(), Some("lane_approve"), "{name}");
+            assert_eq!(state["args"]["verdict"].as_str(), Some(verdict), "{name}");
+        }
+        assert!(
+            states["REPORT_FAILURE"]["args"]["note"].as_str().is_some(),
+            "a failure is reported with a note"
+        );
+    }
 }

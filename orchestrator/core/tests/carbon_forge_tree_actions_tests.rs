@@ -1221,3 +1221,172 @@ async fn archive_deploy_wait_refuses_a_json_message_it_cannot_read_and_waits_for
         "AEGIS ADR-149: a message without its cut was waited for"
     );
 }
+
+// ===========================================================================
+// lane_approve: a run's verdict on the lane it started on, given through its
+// attested execution token, so a `.landing-rules` gate naming the workflow
+// can be met (Carbon Forge guides/trusted-execution-issuers; aegis-docs to
+// Carbon plan, B3).
+// ===========================================================================
+
+const APPROVED: &str = "3f0c0d1e-0000-4000-8000-0000000000a7";
+
+fn lane_approved(conclusion: &str) -> Answer {
+    Answer::Result(json!({
+        "lane_id": "5c0ffee0-0000-4000-8000-000000000003",
+        "label": LANE,
+        "approval_id": APPROVED,
+        "composition_hash": LANE_COMPOSITION,
+        "conclusion": conclusion,
+        "token_label": null,
+        "note": null
+    }))
+}
+
+async fn fixture_on_lane_answering(
+    answers: impl FnOnce(uuid::Uuid, &mut HashMap<String, Answer>),
+) -> Fixture {
+    fixture_started(answers, true, true, Some(LANE)).await
+}
+
+fn approvals_sent(fx: &Fixture) -> Vec<Value> {
+    fx.calls()
+        .into_iter()
+        .filter(|(t, _)| t == "lanes.approve")
+        .map(|(_, a)| a)
+        .collect()
+}
+
+#[test]
+fn lane_approve_is_an_action_naming_the_tree_that_takes_a_verdict_and_reaches_lanes_approve() {
+    let action = ActionName::from_literal("lane_approve")
+        .unwrap_or_else(|e| panic!("lane_approve is not an action: {e}"));
+    assert_eq!(action.as_str(), "lane_approve");
+    assert!(
+        ActionName::ALL.contains(&action),
+        "lane_approve is missing from ActionName::ALL"
+    );
+    assert!(
+        !action.touches_the_world(),
+        "lane_approve is a check's verdict, not a crossing: it waits for no person"
+    );
+    assert_eq!(format!("{:?}", action.needs()), "RunTreeRef");
+    let verdict = |v: &str| HashMap::from([("verdict".to_string(), v.to_string())]);
+    let mut with_note = verdict("failure");
+    with_note.insert("note".to_string(), "npm run build failed".to_string());
+    assert!(action.check_args(&verdict("success")).is_ok());
+    assert!(action.check_args(&with_note).is_ok());
+    assert!(
+        action.check_args(&HashMap::new()).is_err(),
+        "lane_approve requires its verdict"
+    );
+    assert_eq!(
+        aegis_orchestrator_core::domain::execution_token::action_tools(action),
+        &["lanes.approve"],
+        "a run of a workflow with lane_approve is minted a token that reaches lanes.approve"
+    );
+}
+
+#[tokio::test]
+async fn lane_approve_approves_the_lane_the_run_started_on_at_its_pinned_composition() {
+    let fx = fixture_on_lane_answering(|_, answers| {
+        answers.insert("lanes.approve".to_string(), lane_approved("success"));
+    })
+    .await;
+    let answer = answered(run_action(
+        &fx,
+        "lane_approve",
+        Some(r#"{"verdict":"success"}"#),
+    ))
+    .await;
+    assert_eq!(answer.sentence, None, "{answer:?}");
+    let sent = approvals_sent(&fx);
+    assert_eq!(sent.len(), 1, "one approval: {:?}", fx.calls());
+    assert_eq!(sent[0]["lane"].as_str(), Some(LANE));
+    assert_eq!(
+        sent[0]["composition_hash"].as_str(),
+        Some(LANE_COMPOSITION),
+        "the verdict is bound to the composition the run was pinned to"
+    );
+    assert_eq!(sent[0]["conclusion"].as_str(), Some("success"));
+    assert!(sent[0].get("note").is_none(), "{}", sent[0]);
+    assert_eq!(answer.commit_sha.as_deref(), Some(APPROVED), "{answer:?}");
+    assert_eq!(answer.branch, LANE, "{answer:?}");
+    fx.assert_each_call_is_the_persons_in_the_workspace();
+}
+
+#[tokio::test]
+async fn lane_approve_reports_a_failure_with_its_note() {
+    let fx = fixture_on_lane_answering(|_, answers| {
+        answers.insert("lanes.approve".to_string(), lane_approved("failure"));
+    })
+    .await;
+    let answer = answered(run_action(
+        &fx,
+        "lane_approve",
+        Some(r#"{"verdict":"failure","note":"npm run build failed"}"#),
+    ))
+    .await;
+    assert_eq!(answer.sentence, None, "{answer:?}");
+    let sent = approvals_sent(&fx);
+    assert_eq!(sent.len(), 1, "one report: {:?}", fx.calls());
+    assert_eq!(sent[0]["conclusion"].as_str(), Some("failure"));
+    assert_eq!(sent[0]["note"].as_str(), Some("npm run build failed"));
+    assert_eq!(sent[0]["composition_hash"].as_str(), Some(LANE_COMPOSITION));
+}
+
+#[tokio::test]
+async fn lane_approve_on_a_run_started_on_a_trunk_revision_is_refused_and_approves_nothing() {
+    let fx = fixture().await;
+    let answer = answered(run_action(
+        &fx,
+        "lane_approve",
+        Some(r#"{"verdict":"success"}"#),
+    ))
+    .await;
+    assert_eq!(
+        answer.sentence.as_deref(),
+        Some(aegis_orchestrator_core::domain::run_tree::LANE_APPROVE_NEEDS_A_LANE),
+        "{answer:?}"
+    );
+    assert!(approvals_sent(&fx).is_empty(), "{:?}", fx.calls());
+}
+
+#[tokio::test]
+async fn lane_approve_with_a_verdict_other_than_success_or_failure_is_refused() {
+    let fx = fixture_on_lane(LANE).await;
+    for message in [r#"{"verdict":"maybe"}"#, "success", r#"{"note":"x"}"#] {
+        let answer = answered(run_action(&fx, "lane_approve", Some(message))).await;
+        assert_eq!(
+            answer.sentence.as_deref(),
+            Some(aegis_orchestrator_core::domain::run_tree::LANE_APPROVE_VERDICT),
+            "{message}: {answer:?}"
+        );
+    }
+    assert!(approvals_sent(&fx).is_empty(), "{:?}", fx.calls());
+}
+
+#[tokio::test]
+async fn a_lane_approve_carbon_forge_refuses_answers_its_own_sentence() {
+    let moved = "Lane feature/the-change is at composition 1111, not 2222: the lane changed after what was approved. Nothing was written; approve the current composition.";
+    let fx = fixture_on_lane_answering(|_, answers| {
+        answers.insert(
+            "lanes.approve".to_string(),
+            Answer::RemoteError(moved.to_string()),
+        );
+    })
+    .await;
+    let answer = answered(run_action(
+        &fx,
+        "lane_approve",
+        Some(r#"{"verdict":"success"}"#),
+    ))
+    .await;
+    assert!(
+        answer
+            .sentence
+            .as_deref()
+            .is_some_and(|s| s.contains(moved)),
+        "Carbon Forge's refusal is the step's sentence: {answer:?}"
+    );
+}
