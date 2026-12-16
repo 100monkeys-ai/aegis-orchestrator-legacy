@@ -9,6 +9,7 @@ use aegis_orchestrator_core::domain::{
     cluster::{ClusterSummaryStatus, NodeClusterRepository, NodePeer, NodePeerStatus, NodeRole},
     node_config::NodeConfigManifest,
 };
+use aegis_orchestrator_core::infrastructure::cluster::PgNodeClusterRepository;
 use sqlx::postgres::PgPool;
 
 use crate::daemon::state::AppState;
@@ -17,10 +18,14 @@ use crate::daemon::state::AppState;
 /// enabled and a database. Clustering without persistence is unsupported, so
 /// a node without a pool holds none.
 pub(crate) fn cluster_repository(
-    _config: &NodeConfigManifest,
-    _db_pool: Option<&PgPool>,
+    config: &NodeConfigManifest,
+    db_pool: Option<&PgPool>,
 ) -> Option<Arc<dyn NodeClusterRepository>> {
-    None
+    if !config.spec.cluster.as_ref().is_some_and(|c| c.enabled) {
+        return None;
+    }
+    let pool = db_pool?.clone();
+    Some(Arc::new(PgNodeClusterRepository::new(pool)))
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

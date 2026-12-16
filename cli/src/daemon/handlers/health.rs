@@ -3,11 +3,13 @@
 //! Health check handlers.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use aegis_orchestrator_core::presentation::grpc::health::{postgres_readiness, ReadinessCheck};
 use axum::extract::State;
 use axum::Json;
 use sqlx::postgres::PgPool;
+use tokio::sync::Mutex;
 
 use crate::daemon::state::AppState;
 
@@ -34,23 +36,54 @@ fn health_view(uptime_seconds: u64) -> HealthView {
     }
 }
 
+/// How long `/health/ready` waits for the database's `SELECT 1`.
+pub(crate) const DATABASE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long one answer from the database is reused before it is asked again.
+/// The edge's load balancer polls every origin's `/health/ready`; whatever
+/// the rate, the pool sees at most one `SELECT 1` per TTL.
 pub(crate) const DATABASE_PROBE_TTL: Duration = Duration::from_secs(5);
 
 /// Whether the daemon's database answers, as `/health/ready` reports it.
 pub(crate) struct DatabaseReadiness {
     /// `spec.database` is set: the daemon is meant to run on PostgreSQL.
     configured: bool,
+    /// `SELECT 1` on the pool the repositories use, within
+    /// [`DATABASE_PROBE_TIMEOUT`]; `None` when no pool was connected.
+    probe: Option<ReadinessCheck>,
+    /// How long one answer is reused.
+    ttl: Duration,
+    /// The last answer and when it was taken. Held across the probe, so
+    /// concurrent asks wait for one probe rather than each starting one.
+    last: Mutex<Option<(Instant, bool)>>,
 }
 
 impl DatabaseReadiness {
-    pub(crate) fn new(configured: bool, _pool: Option<PgPool>, _ttl: Duration) -> Self {
-        Self { configured }
+    pub(crate) fn new(configured: bool, pool: Option<PgPool>, ttl: Duration) -> Self {
+        Self {
+            configured,
+            probe: pool.map(|pool| postgres_readiness(pool, DATABASE_PROBE_TIMEOUT)),
+            ttl,
+            last: Mutex::new(None),
+        }
     }
 
-    /// True when no database is configured.
+    /// True when no database is configured. With one configured: false when
+    /// the daemon holds no pool for it, else whether `SELECT 1` completes
+    /// within [`DATABASE_PROBE_TIMEOUT`], reused for the TTL.
     pub(crate) async fn ready(&self) -> bool {
-        !self.configured
+        if !self.configured {
+            return true;
+        }
+        let Some(probe) = self.probe.as_ref() else {
+            return false;
+        };
+        let mut last = self.last.lock().await;
+        if let Some((_, ready)) = last.filter(|(at, _)| at.elapsed() < self.ttl) {
+            return ready;
+        }
+        let ready = probe().await;
+        *last = Some((Instant::now(), ready));
+        ready
     }
 }
 
@@ -81,10 +114,8 @@ pub(crate) async fn readiness_handler(
         true
     };
 
-    let database_ready = state.database_readiness.ready().await || state.cluster_repo.is_some();
-
     Json(readiness_view(
-        database_ready,
+        state.database_readiness.ready().await,
         temporal_ready,
         state.cluster_repo.is_some(),
         state.start_time.elapsed().as_secs(),

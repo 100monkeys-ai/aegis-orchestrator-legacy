@@ -4196,16 +4196,16 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         // The cluster repositories require a PostgreSQL pool. When a pool is
         // available we construct production Pg-backed repos; otherwise we log a
         // warning and skip – clustering without persistence is unsupported.
-        if let Some(ref pool) = db_pool {
+        // The cluster repository is the one AppState holds, which
+        // `/health/ready` reports.
+        if let (Some(pool), Some(cluster_repo)) = (db_pool.as_ref(), cluster_repo.clone()) {
             use aegis_orchestrator_core::infrastructure::cluster::{
                 NodeClusterServiceHandler, PgClusterEnrolmentTokenRepository,
-                PgConfigLayerRepository, PgNodeChallengeRepository, PgNodeClusterRepository,
-                PgNodeRegistryRepository, RoundRobinNodeRouter,
+                PgConfigLayerRepository, PgNodeChallengeRepository, PgNodeRegistryRepository,
+                RoundRobinNodeRouter,
             };
             use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::node_cluster_service_server::NodeClusterServiceServer;
 
-            let cluster_repo: Arc<dyn NodeClusterRepository> =
-                Arc::new(PgNodeClusterRepository::new(pool.clone()));
             let challenge_repo: Arc<
                 dyn aegis_orchestrator_core::domain::cluster::NodeChallengeRepository,
             > = Arc::new(PgNodeChallengeRepository::new(pool.clone()));
