@@ -742,10 +742,18 @@ async fn a_lane_that_moved_while_the_start_materialized_it_refuses_the_start_and
             .is_empty(),
         "a refused start was persisted"
     );
-    let tools: Vec<String> = calls_of(&started.calls)
-        .into_iter()
-        .map(|(t, _)| t)
-        .collect();
+    // The start's guard releases the token as the refused start unwinds.
+    let mut tools: Vec<String> = Vec::new();
+    for _ in 0..100 {
+        tools = calls_of(&started.calls)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        if tools.iter().any(|t| t == "tokens.revoke_execution") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert!(
         tools.iter().any(|t| t == "tokens.revoke_execution"),
         "X4: the refused run's execution token was not revoked: {tools:?}"
