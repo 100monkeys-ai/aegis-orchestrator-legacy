@@ -264,6 +264,12 @@ jobs:
           shellcheck scripts/ci/*.sh
           bats tests/ci
 
+      # No image is built on a base pulled from Docker Hub
+      # (scripts/ci/base-images.sh).
+      - name: Base images off docker.io
+        working-directory: aegis-orchestrator
+        run: scripts/ci/base-images.sh
+
   # ── Stage 1b: the release binary, built alongside the checks ──────────────
   # Compiling it takes as long as the tests, so it starts with them rather
   # than after them; publishing below still waits for every check.
