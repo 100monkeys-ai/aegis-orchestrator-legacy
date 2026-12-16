@@ -2310,21 +2310,23 @@ async fn an_expired_write_drops_its_value_and_writes_nothing() {
     assert_eq!(h.stored_secret("edge-hub").await, None);
 }
 
+/// A secret's write takes a standing allow, the person's own choice (Jeshua,
+/// Council 449: "It's their risk!"): "always" is refused only until its
+/// warning was acknowledged, and an allow lets the next write through.
 #[tokio::test]
-async fn a_secret_write_takes_no_standing_allow_and_none_lets_one_through() {
+async fn a_secret_write_takes_a_standing_allow_once_its_warning_was_acknowledged() {
     let h = harness().await;
     let (_, id) = h.write_secret().await;
 
     let refused = h.decide(id, ToolApprovalDecision::Always).await;
 
     assert!(
-        matches!(refused, Err(ToolApprovalError::NoStandingAllow(_))),
+        matches!(refused, Err(ToolApprovalError::StandingAllowWarning(_))),
         "{refused:?}"
     );
     assert_eq!(h.rows().await[0].status, ToolApprovalStatus::Pending);
     assert_eq!(h.stored_secret("edge-hub").await, None);
 
-    // A standing allow stored for the tool anyway lets no write proceed.
     h.repo
         .insert_policy(&crate::domain::tool_approval::ToolApprovalPolicy {
             id: crate::domain::tool_approval::ToolApprovalPolicyId::new(),
@@ -2340,9 +2342,16 @@ async fn a_secret_write_takes_no_standing_allow_and_none_lets_one_through() {
         })
         .await
         .unwrap();
-    let (value, _) = h.write_secret().await;
-    assert_eq!(value["status"], "approval_pending", "{value}");
-    assert_eq!(h.stored_secret("edge-hub").await, None);
+    let token = h.session_for(ExecutionId::new()).await;
+    let value = h
+        .route_tool(&token, SECRET_WRITE, secret_args(), None)
+        .await
+        .expect("the write answers");
+    assert_ne!(value["status"], "approval_pending", "{value}");
+    assert!(
+        h.stored_secret("edge-hub").await.is_some(),
+        "the standing allow did not let the write through: {value}"
+    );
 }
 
 #[tokio::test]

@@ -145,7 +145,9 @@ fn from_service_error(e: ToolApprovalError) -> Refusal {
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({ "error": "no_standing_allow", "message": e.to_string() })),
         ),
-        ToolApprovalError::RequiresUser(_) | ToolApprovalError::Repository(_) => {
+        ToolApprovalError::RequiresUser(_)
+        | ToolApprovalError::StandingAllowWarning(_)
+        | ToolApprovalError::Repository(_) => {
             tracing::error!(error = %e, "Tool approval store failed");
             refusal(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -515,6 +517,240 @@ mod tests {
             }
             other => panic!("expected pending, got {other:?}"),
         }
+    }
+
+    /// A pending request of the owner's for `tool`, which binds on no
+    /// argument.
+    async fn pending_tool(service: &ToolApprovalService, tool: &str) -> ToolApprovalId {
+        let tenant = TenantId::for_consumer_user("owner-sub").unwrap();
+        let outcome = service
+            .gate(GatedCall {
+                tenant_id: &tenant,
+                user_sub: Some("owner-sub"),
+                execution_id: ExecutionId::new(),
+                agent_id: AgentId::new(),
+                tool_name: tool,
+                arguments: &json!({"name": "web"}),
+                security_context_name: "zaru-pro",
+                conversation_id: None,
+                profile_id: None,
+                contexts: None,
+                contract: ApprovalContract {
+                    binding_argument: None,
+                    approval_summary: Some(vec!["name".into()]),
+                },
+                profile_bounds: &[],
+            })
+            .await
+            .expect("gate");
+        match outcome {
+            GateOutcome::Pending { result } => {
+                ToolApprovalId::from_string(result["approval_id"].as_str().unwrap()).unwrap()
+            }
+            other => panic!("expected pending, got {other:?}"),
+        }
+    }
+
+    /// The tools whose standing allow lets infrastructure change unasked.
+    const WARNED: [&str; 3] = [
+        "aegis.host_state.apply",
+        "aegis.provider_state.apply",
+        "aegis.edge.fleet.invoke",
+    ];
+
+    /// The tools whose standing allow lets secrets change unasked.
+    const WARNED_SECRETS: [&str; 2] = ["aegis.secret.write", "aegis.secret.delete"];
+
+    async fn read(f: &Fixture, id: ToolApprovalId) -> Value {
+        let (status, body) = send(
+            &f.base,
+            &Method::GET,
+            &format!("/v1/tool-approvals/{id}"),
+            &None,
+            Some("owner"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        body["request"].clone()
+    }
+
+    /// A request carries the warning every surface shows before granting a
+    /// standing allow for its tool: for a tool that changes infrastructure,
+    /// and for one that writes or deletes secrets; none for any other.
+    #[tokio::test]
+    async fn a_request_carries_the_warning_shown_before_a_standing_allow_for_its_tool() {
+        let f = fixture(&[("owner", owner(), SCOPES)]).await;
+        for tool in WARNED {
+            let view = read(&f, pending_tool(&f.service, tool).await).await;
+            let warning = view["standing_allow_warning"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{tool} carries no warning: {view}"));
+            for words in [
+                &format!("every future {tool} call"),
+                "without asking you",
+                "including scheduled and workflow runs",
+                "It changes real infrastructure.",
+                "We strongly advise approving each call.",
+            ] {
+                assert!(warning.contains(words), "{tool}: {warning}");
+            }
+        }
+        for (tool, verb) in WARNED_SECRETS.into_iter().zip(["write", "delete"]) {
+            let view = read(&f, pending_tool(&f.service, tool).await).await;
+            let warning = view["standing_allow_warning"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{tool} carries no warning: {view}"));
+            for words in [
+                &format!("every future {tool} call"),
+                &format!("{verb} secrets without asking you"),
+                "from any conversation or connected client of yours",
+                "We strongly advise approving each call.",
+            ] {
+                assert!(warning.contains(words), "{tool}: {warning}");
+            }
+        }
+        let plain = read(&f, pending(&f.service, json!({"mailbox": "b-1"})).await).await;
+        assert_eq!(plain["standing_allow_warning"], Value::Null, "{plain}");
+        assert!(
+            plain
+                .as_object()
+                .unwrap()
+                .contains_key("standing_allow_warning"),
+            "{plain}"
+        );
+    }
+
+    /// A secret's write or delete takes a standing allow once its warning was
+    /// acknowledged, and the allow lets the next call through unasked: it is
+    /// the person's choice to make.
+    #[tokio::test]
+    async fn a_secret_write_takes_an_acknowledged_standing_allow_that_lets_the_next_call_through() {
+        let f = fixture(&[("owner", owner(), SCOPES)]).await;
+        let id = pending_tool(&f.service, "aegis.secret.write").await;
+        let (status, body) = decide(&f, "owner", id, "always").await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], json!("standing_allow_warning"), "{body}");
+        let (status, body) = send(
+            &f.base,
+            &Method::POST,
+            &format!("/v1/tool-approvals/{id}/decision"),
+            &Some(json!({ "decision": "always", "acknowledged_warning": true })),
+            Some("owner"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["request"]["status"],
+            json!("approved_always"),
+            "{body}"
+        );
+
+        let tenant = TenantId::for_consumer_user("owner-sub").unwrap();
+        let outcome = f
+            .service
+            .gate(GatedCall {
+                tenant_id: &tenant,
+                user_sub: Some("owner-sub"),
+                execution_id: ExecutionId::new(),
+                agent_id: AgentId::new(),
+                tool_name: "aegis.secret.write",
+                arguments: &json!({"name": "web"}),
+                security_context_name: "zaru-pro",
+                conversation_id: None,
+                profile_id: None,
+                contexts: None,
+                contract: ApprovalContract {
+                    binding_argument: None,
+                    approval_summary: Some(vec!["name".into()]),
+                },
+                profile_bounds: &[],
+            })
+            .await
+            .expect("gate");
+        assert!(
+            matches!(outcome, GateOutcome::Proceed { .. }),
+            "the standing allow did not let the next write through: {outcome:?}"
+        );
+    }
+
+    /// "always" on a warned tool is granted only once the warning was shown:
+    /// without `acknowledged_warning` it is refused with the warning, and the
+    /// request still waits, nothing run and no allow written.
+    #[tokio::test]
+    async fn always_on_an_infrastructure_tool_without_the_acknowledgement_is_refused_and_waits() {
+        let f = fixture(&[("owner", owner(), SCOPES)]).await;
+        let id = pending_tool(&f.service, "aegis.host_state.apply").await;
+        let (status, body) = decide(&f, "owner", id, "always").await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], json!("standing_allow_warning"), "{body}");
+        let warning = read(&f, id).await["standing_allow_warning"].clone();
+        assert_eq!(
+            body["message"], warning,
+            "the refusal shows the warning: {body}"
+        );
+        assert_eq!(read(&f, id).await["status"], json!("pending"));
+        assert!(f.runner.ran.lock().unwrap().is_empty(), "the call ran");
+        let (_, policies) = send(
+            &f.base,
+            &Method::GET,
+            "/v1/tool-approval-policies",
+            &None,
+            Some("owner"),
+        )
+        .await;
+        assert_eq!(
+            policies["policies"],
+            json!([]),
+            "an allow was written: {policies}"
+        );
+    }
+
+    #[tokio::test]
+    async fn always_on_an_infrastructure_tool_with_the_acknowledgement_writes_the_allow() {
+        let f = fixture(&[("owner", owner(), SCOPES)]).await;
+        let id = pending_tool(&f.service, "aegis.edge.fleet.invoke").await;
+        let (status, body) = send(
+            &f.base,
+            &Method::POST,
+            &format!("/v1/tool-approvals/{id}/decision"),
+            &Some(json!({ "decision": "always", "acknowledged_warning": true })),
+            Some("owner"),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["request"]["status"],
+            json!("approved_always"),
+            "{body}"
+        );
+        let (_, policies) = send(
+            &f.base,
+            &Method::GET,
+            "/v1/tool-approval-policies",
+            &None,
+            Some("owner"),
+        )
+        .await;
+        assert_eq!(
+            policies["policies"][0]["tool_name"],
+            json!("aegis.edge.fleet.invoke"),
+            "{policies}"
+        );
+    }
+
+    /// Only a standing allow is warned: "once" and "deny" answer at once, as
+    /// does "always" on a tool that changes no infrastructure.
+    #[tokio::test]
+    async fn once_deny_and_an_unwarned_always_need_no_acknowledgement() {
+        let f = fixture(&[("owner", owner(), SCOPES)]).await;
+        for decision in ["once", "deny"] {
+            let id = pending_tool(&f.service, "aegis.provider_state.apply").await;
+            let (status, body) = decide(&f, "owner", id, decision).await;
+            assert_eq!(status, 200, "{decision}: {body}");
+        }
+        let id = pending(&f.service, json!({"mailbox": "b-1"})).await;
+        let (status, body) = decide(&f, "owner", id, "always").await;
+        assert_eq!(status, 200, "{body}");
     }
 
     async fn decide(f: &Fixture, token: &str, id: ToolApprovalId, decision: &str) -> (u16, Value) {

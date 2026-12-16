@@ -64,6 +64,11 @@ pub enum ToolApprovalError {
     Expired,
     #[error("{0} is answered on every call; it takes no standing allow")]
     NoStandingAllow(String),
+    /// "Always allow" on a tool whose standing allow warns, asked without
+    /// the person's acknowledgement of the warning, which this carries;
+    /// nothing was decided.
+    #[error("{0}")]
+    StandingAllowWarning(String),
     #[error("approval store: {0}")]
     Repository(#[from] RepositoryError),
 }
