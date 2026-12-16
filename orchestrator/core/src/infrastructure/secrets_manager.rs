@@ -320,14 +320,54 @@ impl SecretStore for OpenBaoSecretStore {
     /// KV v2 metadata `LIST` of `<engine>/metadata/<prefix>` (AEGIS ADR-150
     /// V8): the key names under the folder, never a value; a folder nothing
     /// is under answers 404, which is an empty list.
+    ///
+    /// Sent as a plain HTTP `LIST`, not through `vaultrs::kv2::list`: the
+    /// latter's HTTP layer logs every non-success answer at ERROR before
+    /// this code sees it, so each empty folder wrote three ERROR lines.
     async fn list(&self, engine: &str, prefix: &str) -> Result<Vec<String>, SecretsError> {
         let folder = kv_list_folder(prefix);
-        let client = self.client.read().await;
-        let keys = match vaultrs::kv2::list(&*client, engine, &folder).await {
-            Ok(keys) => keys,
-            Err(vaultrs::error::ClientError::APIError { code: 404, .. }) => Vec::new(),
-            Err(e) => return Err(e.into()),
+        let (address, token, namespace) = {
+            let client = self.client.read().await;
+            let settings = client.settings();
+            (
+                settings.address.clone(),
+                settings.token.clone(),
+                settings.namespace.clone(),
+            )
         };
+        let url = format!("{address}v1/{engine}/metadata/{folder}");
+        let method = reqwest::Method::from_bytes(b"LIST").expect("LIST is a valid HTTP method");
+        let mut request = vault_http_client()
+            .request(method, &url)
+            .header("X-Vault-Token", &token);
+        if let Some(namespace) = namespace {
+            request = request.header("X-Vault-Namespace", namespace);
+        }
+        let response = request.send().await.map_err(|e| {
+            warn!(%engine, error = %e, "vault LIST failed");
+            SecretsError::ConnectionError(format!("secret list failed: {e}"))
+        })?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if !status.is_success() {
+            warn!(%status, %engine, "vault LIST returned non-success");
+            return Err(SecretsError::ConnectionError(format!(
+                "secret list returned status {status}"
+            )));
+        }
+        let body: serde_json::Value = response.json().await.map_err(|e| {
+            SecretsError::ConnectionError(format!("secret list response parse failed: {e}"))
+        })?;
+        let keys: Vec<String> = body["data"]["keys"]
+            .as_array()
+            .map(|keys| {
+                keys.iter()
+                    .filter_map(|key| key.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut paths: Vec<String> = keys
             .into_iter()
             .map(|key| format!("{folder}{key}"))
