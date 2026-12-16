@@ -3104,6 +3104,40 @@ mod tests {
         );
     }
 
+    /// security-audits/019: the orchestrator runs no shell command for a
+    /// workflow. `ExecuteSystemCommand` answers unimplemented, naming
+    /// ContainerRun, and starts no process.
+    #[tokio::test]
+    async fn execute_system_command_runs_nothing() {
+        let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+            execution_id: ExecutionId::new(),
+            stream_events: Vec::new(),
+            persisted_execution: None,
+            tenant_lookups: Mutex::new(Vec::new()),
+        });
+        let validation_service = test_validation_service(execution_service.clone());
+        let service = AegisRuntimeService::new(execution_service, validation_service);
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+
+        let refused = service
+            .execute_system_command(Request::new(ExecuteSystemCommandRequest {
+                command: format!("touch '{}'", marker.display()),
+                env: std::collections::HashMap::new(),
+                workdir: None,
+                timeout_seconds: Some(5),
+            }))
+            .await
+            .expect_err("the orchestrator ran a workflow's shell command");
+        assert_eq!(refused.code(), tonic::Code::Unimplemented);
+        assert!(
+            refused.message().contains("kind: ContainerRun"),
+            "the refusal names ContainerRun: {}",
+            refused.message()
+        );
+        assert!(!marker.exists(), "a process ran");
+    }
+
     /// AEGIS ADR-141 F5: a node with no tool invocation service answers a
     /// repository step unavailable, and a workflow execution id that is not
     /// one is refused before anything is read.
