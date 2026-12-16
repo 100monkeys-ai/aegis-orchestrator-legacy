@@ -4260,6 +4260,8 @@ mod tests {
                     | "aegis.provider_state.apply"
                     | "aegis.secret.write"
                     | "aegis.secret.delete"
+                    | "aegis.host_state.apply"
+                    | "aegis.edge.fleet.invoke"
             );
             assert_eq!(
                 plain.requires_approval(def.name),
@@ -4290,6 +4292,31 @@ mod tests {
         assert!(gated.requires_approval("gmail.send"));
         assert!(!gated.requires_approval("gmail.list"));
         assert!(!gated.requires_approval("fs.read"));
+    }
+
+    /// A host's apply and a fleet invoke change hosts as root, so they wait
+    /// for their person on every node, whatever its configuration says: a
+    /// node built from the shipped minimal configuration gates both.
+    #[test]
+    fn a_node_on_the_shipped_minimal_configuration_gates_a_host_apply_and_a_fleet_invoke() {
+        let config = crate::domain::node_config::NodeConfigManifest::from_yaml_str(include_str!(
+            "../../../../cli/templates/config-minimal.yaml"
+        ))
+        .expect("the shipped minimal configuration parses");
+        let mut dispatchers = config.spec.builtin_dispatchers.clone().unwrap_or_default();
+        for builtin in ToolRouter::builtin_dispatchers() {
+            if !dispatchers.iter().any(|d| d.name == builtin.name) {
+                dispatchers.push(builtin);
+            }
+        }
+        let router = ToolRouter::new(dispatchers)
+            .with_tool_capabilities(config.spec.tool_capabilities.as_deref().unwrap_or_default());
+        for tool in ["aegis.host_state.apply", "aegis.edge.fleet.invoke"] {
+            assert!(
+                router.requires_approval(tool),
+                "{tool} runs with no approval on a node built from config-minimal.yaml"
+            );
+        }
     }
 
     /// ADR-132's Update (the coordinator's settlement of C1): a tool the
