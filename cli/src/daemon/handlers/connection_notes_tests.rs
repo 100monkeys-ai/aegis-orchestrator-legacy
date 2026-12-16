@@ -115,7 +115,8 @@ async fn an_mcp_connection_is_recorded_with_its_client_and_date_as_its_note() {
     let world = team_world();
     let store = Connections::default();
     let kc = Keycloak::default();
-    let (status, body) = resolve_answer(&store, Some(&kc), &world.teams, Some(&caller(MEMBER))).await;
+    let (status, body) =
+        resolve_answer(&store, Some(&kc), &world.teams, Some(&caller(MEMBER))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let rows = store.rows.lock().unwrap();
     assert_eq!(rows.len(), 1);
@@ -125,7 +126,10 @@ async fn an_mcp_connection_is_recorded_with_its_client_and_date_as_its_note() {
         format!("Gemini, {}", rows[0].created_at.format("%Y-%m-%d")),
         "the note says which client and when"
     );
-    assert!(rows[0].noticed_at.is_none(), "its person has not seen it yet");
+    assert!(
+        rows[0].noticed_at.is_none(),
+        "its person has not seen it yet"
+    );
 }
 
 #[tokio::test]
@@ -169,7 +173,10 @@ async fn a_connections_note_is_changed_trimmed_and_never_blank() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{blank:?}: {body}");
         assert_eq!(body["error"], NOTE_REFUSAL);
     }
-    assert_eq!(store.rows.lock().unwrap()[0].note, "Gemini on my work laptop");
+    assert_eq!(
+        store.rows.lock().unwrap()[0].note,
+        "Gemini on my work laptop"
+    );
 
     let (status, _) = update_answer(
         &store,
@@ -198,7 +205,10 @@ async fn a_cli_sign_in_is_recorded_by_its_session_with_its_note_and_no_workspace
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["kind"], "cli");
     assert_eq!(body["note"], "aegis CLI on build-01, 2026-12-16");
-    assert!(body["workspace"].is_null() && body["profile"].is_null(), "{body}");
+    assert!(
+        body["workspace"].is_null() && body["profile"].is_null(),
+        "{body}"
+    );
 
     let (status, _) = cli_session_answer(
         &store,
@@ -234,8 +244,7 @@ async fn a_cli_session_is_refused_blank_or_from_another_client_or_without_a_sess
 
     let mut web = cli_claims(MEMBER, Some(SID));
     web["azp"] = json!("zaru-client");
-    let (status, body) =
-        cli_session_answer(&store, &identity, &web, json!({"note": "mine"})).await;
+    let (status, body) = cli_session_answer(&store, &identity, &web, json!({"note": "mine"})).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"], "not_a_cli_session");
 
@@ -268,11 +277,17 @@ async fn the_list_shows_mcp_and_cli_connections_with_their_kind_note_and_notice(
     assert_eq!(status, StatusCode::OK, "{body}");
     let list = body["mcp_connections"].as_array().unwrap();
     assert_eq!(list.len(), 2, "{body}");
-    let mcp = list.iter().find(|c| c["kind"] == "mcp").expect("the MCP client");
+    let mcp = list
+        .iter()
+        .find(|c| c["kind"] == "mcp")
+        .expect("the MCP client");
     let cli = list.iter().find(|c| c["kind"] == "cli").expect("the CLI");
     assert_eq!(mcp["note"], "Gemini, 2026-12-01");
     assert_eq!(cli["note"], "aegis CLI on build-01, 2026-12-16");
-    assert!(cli["workspace"].is_null() && cli["profile"].is_null(), "{cli}");
+    assert!(
+        cli["workspace"].is_null() && cli["profile"].is_null(),
+        "{cli}"
+    );
     assert_eq!(cli["noticed"], false);
     assert_eq!(mcp["noticed"], false);
 }
@@ -306,8 +321,16 @@ async fn seeing_the_sign_in_notice_is_recorded_once() {
         json!({"noticed": true}),
     )
     .await;
-    assert_eq!(store.rows.lock().unwrap()[0].noticed_at, Some(first), "kept");
-    assert_eq!(store.rows.lock().unwrap()[0].note, mine.note, "nothing else");
+    assert_eq!(
+        store.rows.lock().unwrap()[0].noticed_at,
+        Some(first),
+        "kept"
+    );
+    assert_eq!(
+        store.rows.lock().unwrap()[0].note,
+        mine.note,
+        "nothing else"
+    );
 }
 
 #[tokio::test]
@@ -360,7 +383,10 @@ async fn revoking_a_cli_connection_ends_its_keycloak_session() {
     );
     let (status, body) = list_answer(&store, None, &identity).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body["mcp_connections"].as_array().unwrap().is_empty(), "{body}");
+    assert!(
+        body["mcp_connections"].as_array().unwrap().is_empty(),
+        "{body}"
+    );
 }
 
 // ── A revoked CLI sign-in is refused on its next call ───────────────────────
@@ -403,8 +429,18 @@ async fn a_revoked_cli_sign_in_is_refused_on_its_next_call_and_others_are_not() 
     let mut web = cli_claims(MEMBER, Some(SID_B));
     web["azp"] = json!("zaru-client");
     let iam = identity_provider_with_claims(&[
-        ("cli-a", identity.clone(), "openid", cli_claims(MEMBER, Some(SID))),
-        ("cli-b", identity.clone(), "openid", cli_claims(MEMBER, Some(SID_B))),
+        (
+            "cli-a",
+            identity.clone(),
+            "openid",
+            cli_claims(MEMBER, Some(SID)),
+        ),
+        (
+            "cli-b",
+            identity.clone(),
+            "openid",
+            cli_claims(MEMBER, Some(SID_B)),
+        ),
         (
             "cli-unrecorded",
             identity.clone(),
@@ -422,9 +458,15 @@ async fn a_revoked_cli_sign_in_is_refused_on_its_next_call_and_others_are_not() 
     assert_eq!(status, 401, "a revoked CLI sign-in: {body}");
     assert_eq!(body["error"], "cli_session_revoked", "{body}");
     let (status, _) = send(&base, &get, "/v1/ping", &None, Some("cli-unrecorded")).await;
-    assert_eq!(status, 200, "a CLI sign-in never recorded is not a revoked one");
+    assert_eq!(
+        status, 200,
+        "a CLI sign-in never recorded is not a revoked one"
+    );
     let (status, _) = send(&base, &get, "/v1/ping", &None, Some("web")).await;
-    assert_eq!(status, 200, "another client's token with that sid is not the CLI's");
+    assert_eq!(
+        status, 200,
+        "another client's token with that sid is not the CLI's"
+    );
 
     let a = store
         .rows
@@ -454,12 +496,24 @@ async fn a_revoked_cli_sign_in_cannot_attest_a_seal_session() {
     .await;
     let id: Uuid = serde_json::from_value(body["id"].clone()).unwrap();
     assert!(matches!(
-        connection_attest(Some(&store), None, &identity, &cli_claims(MEMBER, Some(SID))).await,
+        connection_attest(
+            Some(&store),
+            None,
+            &identity,
+            &cli_claims(MEMBER, Some(SID))
+        )
+        .await,
         ConnectionAttest::NotAConnection
     ));
     revoke_answer(&store, None, &identity, id).await;
     assert!(matches!(
-        connection_attest(Some(&store), None, &identity, &cli_claims(MEMBER, Some(SID))).await,
+        connection_attest(
+            Some(&store),
+            None,
+            &identity,
+            &cli_claims(MEMBER, Some(SID))
+        )
+        .await,
         ConnectionAttest::Refused
     ));
 }

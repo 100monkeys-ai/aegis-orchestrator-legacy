@@ -84,21 +84,29 @@ async fn migration_092_notes_every_connection_and_keeps_cli_sessions_apart() {
     pool.execute(MIGRATION_092).await.expect("092");
     pool.execute(MIGRATION_092).await.expect("092 again");
 
-    let row = sqlx::query("SELECT note, kind, workspace_tenant_id FROM mcp_connections WHERE id = $1")
-        .bind(before)
-        .fetch_one(&pool)
-        .await
-        .expect("kept");
+    let row =
+        sqlx::query("SELECT note, kind, workspace_tenant_id FROM mcp_connections WHERE id = $1")
+            .bind(before)
+            .fetch_one(&pool)
+            .await
+            .expect("kept");
     assert_eq!(row.get::<String, _>("note"), "Gemini, 2026-11-03");
     assert_eq!(row.get::<String, _>("kind"), "mcp");
     assert_eq!(
-        row.get::<Option<String>, _>("workspace_tenant_id").as_deref(),
+        row.get::<Option<String>, _>("workspace_tenant_id")
+            .as_deref(),
         Some("u-1-tenant")
     );
 
     let repo = PostgresMcpConnectionRepository::new(pool.clone());
-    let a = repo.record_cli_session(&cli_row("u-1", "sid-a")).await.expect("a");
-    let b = repo.record_cli_session(&cli_row("u-1", "sid-b")).await.expect("b");
+    let a = repo
+        .record_cli_session(&cli_row("u-1", "sid-a"))
+        .await
+        .expect("a");
+    let b = repo
+        .record_cli_session(&cli_row("u-1", "sid-b"))
+        .await
+        .expect("b");
     assert_ne!(a.id, b.id, "two sessions, two connections");
     let mut again = cli_row("u-1", "sid-a");
     again.note = "renamed".into();

@@ -23,7 +23,10 @@ fn login_takes_a_note() {
         _ => panic!("a login"),
     }
     let parsed = Cli::try_parse_from(["aegis", "login"]).unwrap();
-    assert!(matches!(parsed.command, AuthCommand::Login { note: None, .. }));
+    assert!(matches!(
+        parsed.command,
+        AuthCommand::Login { note: None, .. }
+    ));
     assert!(
         Cli::try_parse_from(["aegis", "login", "--api-key", "--note", "x"]).is_err(),
         "an API key has its own name in Zaru"
