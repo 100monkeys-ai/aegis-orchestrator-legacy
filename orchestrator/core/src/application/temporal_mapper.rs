@@ -1398,20 +1398,26 @@ spec:
   initial_state: CHECK
   states:
     CHECK:
-      kind: System
-      command: "false"
+      kind: ContainerRun
+      name: check
+      image: "alpine:3.20"
+      command: ["false"]
       transitions:
         - condition: exit_code_zero
           target: PASSED
         - condition: exit_code_non_zero
           target: FAILED
     PASSED:
-      kind: System
-      command: "echo passed"
+      kind: Action
+      action: update_blackboard
+      args:
+        result: passed
       transitions: []
     FAILED:
-      kind: System
-      command: "echo failed"
+      kind: Action
+      action: update_blackboard
+      args:
+        result: failed
       outcome: failed
       transitions: []
 "#,
