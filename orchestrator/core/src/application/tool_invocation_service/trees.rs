@@ -32,8 +32,8 @@ use crate::application::git_repo_service::{RepositoryActionAnswer, RepositoryAct
 use crate::application::nfs_gateway::VolumeRegistration;
 use crate::domain::execution::{ExecutionContexts, ExecutionId, CONTEXTS_INPUT_KEY};
 use crate::domain::execution_token::{
-    ExecutionToken, ExecutionTokens, EXECUTION_TOKEN_LIFETIME_SECONDS, MINT_EXECUTION_TOOL,
-    REVOKE_EXECUTION_TOOL,
+    ExecutionToken, ExecutionTokens, RunWorkflow, EXECUTION_TOKEN_LIFETIME_SECONDS,
+    MINT_EXECUTION_TOOL, REVOKE_EXECUTION_TOOL,
 };
 use crate::domain::fsal::FsalAccessPolicy;
 use crate::domain::run_tree::{
@@ -1812,6 +1812,7 @@ impl ExecutionTokens for ToolInvocationService {
         tenant_id: &TenantId,
         person: Option<&str>,
         run: uuid::Uuid,
+        _workflow: &RunWorkflow,
         contexts: &ExecutionContexts,
         tree: &RunTree,
         tools: &[&'static str],

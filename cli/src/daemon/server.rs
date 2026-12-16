@@ -6019,6 +6019,33 @@ models:
         }
     }
 
+    /// Carbon Forge ADR-0222 D5: the daemon gives the tool invocation
+    /// service, which mints each run's execution token, the SEAL key that
+    /// signs SEAL security tokens, so a run's mint attestation is signed
+    /// with the key the SEAL JWKS publishes. Read from its own source, as
+    /// the listener's wiring above is.
+    #[test]
+    fn mint_attestation_the_daemon_gives_the_tool_invocation_service_the_seal_key() {
+        let source = include_str!("server.rs");
+        let start = source
+            .find("pub async fn start_daemon(")
+            .expect("server.rs defines start_daemon");
+        let body = &source[start..];
+        let body = &body[..body.find("\n#[cfg(test)]").unwrap_or(body.len())];
+        assert_eq!(
+            body.matches("let mint_attestation_issuer = token_issuer.clone();")
+                .count(),
+            1,
+            "ADR-0222 D5: the mint attestation is not signed with the SEAL token issuer"
+        );
+        assert_eq!(
+            body.matches(".with_mint_attestation_issuer(mint_attestation_issuer)")
+                .count(),
+            1,
+            "ADR-0222 D5: the tool invocation service is not given the SEAL key once"
+        );
+    }
+
     #[test]
     fn test_create_router_returns_router() {
         // This is a smoke test to ensure create_router compiles and can be called
