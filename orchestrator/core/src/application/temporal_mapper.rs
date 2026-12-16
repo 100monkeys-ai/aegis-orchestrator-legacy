@@ -387,7 +387,7 @@ impl TemporalWorkflowMapper {
                         .as_ref()
                         .map(|h| serde_json::to_value(h).unwrap_or(serde_json::Value::Null)),
                     max_state_visits: state.max_state_visits,
-                    outcome: Default::default(),
+                    outcome: state.outcome,
                     transitions,
                 })
             }
@@ -438,7 +438,7 @@ impl TemporalWorkflowMapper {
                 subworkflow_input: None,
                 output_handler: None,
                 max_state_visits: state.max_state_visits,
-                outcome: Default::default(),
+                outcome: state.outcome,
                 transitions,
             }),
 
@@ -486,7 +486,7 @@ impl TemporalWorkflowMapper {
                 subworkflow_input: None,
                 output_handler: None,
                 max_state_visits: state.max_state_visits,
-                outcome: Default::default(),
+                outcome: state.outcome,
                 transitions,
             }),
 
@@ -535,7 +535,7 @@ impl TemporalWorkflowMapper {
                 subworkflow_input: None,
                 output_handler: None,
                 max_state_visits: state.max_state_visits,
-                outcome: Default::default(),
+                outcome: state.outcome,
                 transitions,
             }),
 
@@ -620,7 +620,7 @@ impl TemporalWorkflowMapper {
                         .as_ref()
                         .map(|h| serde_json::to_value(h).unwrap_or(serde_json::Value::Null)),
                     max_state_visits: state.max_state_visits,
-                    outcome: Default::default(),
+                    outcome: state.outcome,
                     transitions,
                 })
             }
@@ -700,7 +700,7 @@ impl TemporalWorkflowMapper {
                         .as_ref()
                         .map(|h| serde_json::to_value(h).unwrap_or(serde_json::Value::Null)),
                     max_state_visits: state.max_state_visits,
-                    outcome: Default::default(),
+                    outcome: state.outcome,
                     transitions,
                 })
             }
@@ -757,7 +757,7 @@ impl TemporalWorkflowMapper {
                     subworkflow_input: None,
                     output_handler: None,
                     max_state_visits: state.max_state_visits,
-                    outcome: Default::default(),
+                    outcome: state.outcome,
                     transitions,
                 })
             }
@@ -823,7 +823,7 @@ impl TemporalWorkflowMapper {
                     output_handler: None,
                     // Transitions
                     max_state_visits: state.max_state_visits,
-                    outcome: Default::default(),
+                    outcome: state.outcome,
                     transitions,
                 })
             }

@@ -454,7 +454,7 @@ impl WorkflowParser {
                     transitions,
                     timeout: state_yaml.timeout,
                     max_state_visits: state_yaml.max_state_visits,
-                    outcome: Default::default(),
+                    outcome: state_yaml.outcome,
                 },
             );
         }
@@ -739,7 +739,7 @@ impl WorkflowParser {
                         .collect(),
                     timeout: state.timeout,
                     max_state_visits: state.max_state_visits,
-                    outcome: Default::default(),
+                    outcome: state.outcome,
                 },
             );
         }

@@ -226,6 +226,15 @@ impl Workflow {
             }
         }
 
+        // Validate: only a terminal state may end the run failed
+        for (state_name, state) in &spec.states {
+            if state.outcome == StateOutcome::Failed && !state.transitions.is_empty() {
+                return Err(WorkflowError::FailedOutcomeOnNonTerminalState(
+                    state_name.clone(),
+                ));
+            }
+        }
+
         // Validate: Container state invariants (ADR-050)
         for (state_name, state) in &spec.states {
             match &state.kind {
