@@ -218,7 +218,12 @@ impl Node {
             .unwrap();
         let execution = self
             .executions
-            .start_execution(agent.id, input(), CONTEXT.to_string(), Some(&person(&self.tenant)))
+            .start_execution(
+                agent.id,
+                input(),
+                CONTEXT.to_string(),
+                Some(&person(&self.tenant)),
+            )
             .await
             .expect("the run starts");
         for _ in 0..50 {
@@ -226,7 +231,10 @@ impl Node {
                 let issued = &config.issued_env.0;
                 return (
                     execution,
-                    issued.get("AEGIS_SEAL_TOKEN").expect("a token is issued").clone(),
+                    issued
+                        .get("AEGIS_SEAL_TOKEN")
+                        .expect("a token is issued")
+                        .clone(),
                     issued
                         .get("AEGIS_SEAL_PRIVATE_KEY")
                         .expect("a key is issued")
@@ -282,7 +290,14 @@ async fn the_issued_session_is_recorded_in_cores_store_with_the_gateways_expiry(
         .await
         .unwrap()
         .expect("core's store holds the issued session");
-    let gateway = node.gateway.sessions.lock().unwrap().last().cloned().unwrap();
+    let gateway = node
+        .gateway
+        .sessions
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
     assert_eq!(session.execution_id, execution);
     assert_eq!(session.agent_id, agent.id);
     assert_eq!(session.security_context.name, CONTEXT);
@@ -327,7 +342,10 @@ async fn an_envelope_with_the_issued_credentials_is_verified_by_cores_invoke() {
         .invoke_tool(&envelope(&token, &other, NOT_PERMITTED))
         .await;
     assert!(
-        matches!(forged, Err(SealSessionError::SignatureVerificationFailed(_))),
+        matches!(
+            forged,
+            Err(SealSessionError::SignatureVerificationFailed(_))
+        ),
         "a key other than the issued one was accepted: {forged:?}"
     );
 }

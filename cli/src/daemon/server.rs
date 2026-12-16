@@ -2273,7 +2273,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
 
     // Note: security_context_repo was initialized earlier (before agent_service) — see above.
 
-
     // Application Services — token_issuer was created earlier (ADR-088 §A8) and shared with ExecutionService.
     let mut attestation_service_builder =
         aegis_orchestrator_core::application::attestation_service::AttestationServiceImpl::new(
