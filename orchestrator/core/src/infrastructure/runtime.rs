@@ -44,7 +44,7 @@ use crate::infrastructure::image_manager::{
 use async_trait::async_trait;
 use bollard::container::LogOutput;
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
-use bollard::models::{ContainerCreateBody, Mount, MountTypeEnum};
+use bollard::models::{ContainerCreateBody, Mount, MountType};
 use bollard::query_parameters::{
     CreateContainerOptions, KillContainerOptions, ListContainersOptionsBuilder, PruneImagesOptions,
     RemoveContainerOptions, RemoveVolumeOptions, StartContainerOptions, StatsOptions,
@@ -249,11 +249,13 @@ pub(crate) fn agent_container_body(
 /// says it was already stopped and 404 that it is gone. A kill after any of
 /// them only draws a 409 "can only kill running containers". Any other failure
 /// may have left it running, so the kill follows.
-pub(crate) fn kill_needed_after_stop(stop_result: &Result<(), bollard::errors::Error>) -> bool {
+pub(crate) fn kill_needed_after_stop(
+    stop_result: &Result<bollard::container::StopContainerResult, bollard::errors::Error>,
+) -> bool {
     match stop_result {
-        Ok(()) => false,
+        Ok(_) => false,
         Err(bollard::errors::Error::DockerResponseServerError { status_code, .. }) => {
-            !matches!(status_code, 304 | 404)
+            *status_code != 404
         }
         Err(_) => true,
     }
@@ -769,7 +771,14 @@ impl ContainerRuntime {
     /// user by name.
     async fn agent_container_identity(&self, config: &RuntimeConfig) -> (u32, u32) {
         let fallback = (config.container_uid, config.container_gid);
-        match self.docker.inspect_image(&config.image).await {
+        match self
+            .docker
+            .inspect_image(
+                &config.image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+        {
             Ok(image) => Self::container_process_identity(
                 image.config.and_then(|c| c.user).as_deref(),
                 fallback,
@@ -1410,7 +1419,7 @@ impl AgentRuntime for ContainerRuntime {
                             grpc_mounts.push(Mount {
                                 target: Some(container_path),
                                 source: Some(mountpoint),
-                                typ: Some(MountTypeEnum::BIND),
+                                typ: Some(MountType::BIND),
                                 read_only: Some(is_read_only),
                                 ..Default::default()
                             });
@@ -1527,7 +1536,7 @@ impl AgentRuntime for ContainerRuntime {
                                         Mount {
                                             target: Some(container_path),
                                             source: Some(mountpoint_path),
-                                            typ: Some(MountTypeEnum::BIND),
+                                            typ: Some(MountType::BIND),
                                             read_only: Some(is_read_only),
                                             ..Default::default()
                                         },
@@ -1605,7 +1614,7 @@ impl AgentRuntime for ContainerRuntime {
                         Mount {
                             target: Some(container_path),
                             source: Some(format!("aegis-vol-{}", volume_mount.volume_id)),
-                            typ: Some(MountTypeEnum::VOLUME),
+                            typ: Some(MountType::VOLUME),
                             read_only: Some(matches!(
                                 volume_mount.access_mode,
                                 crate::domain::volume::AccessMode::ReadOnly
@@ -3304,12 +3313,14 @@ mod tests {
             })
         };
         assert!(
-            !super::kill_needed_after_stop(&Ok(())),
+            !super::kill_needed_after_stop(&Ok(bollard::container::StopContainerResult::Stopped)),
             "after a clean stop"
         );
         assert!(
-            !super::kill_needed_after_stop(&server(304)),
-            "already stopped"
+            !super::kill_needed_after_stop(&Ok(
+                bollard::container::StopContainerResult::AlreadyStopped
+            )),
+            "already stopped (304)"
         );
         assert!(
             !super::kill_needed_after_stop(&server(404)),
