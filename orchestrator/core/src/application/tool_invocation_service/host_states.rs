@@ -278,10 +278,14 @@ fn arg_u64(args: &serde_json::Map<String, Value>, key: &str, default: u64) -> u6
 impl ToolInvocationService {
     /// Run one of a workflow's host actions (ADR-157 D4) in its run's
     /// tenant, attested as the run (D12).
+    ///
+    /// `state` is the run's state this step is, as the worker names it: a
+    /// claim the approval gate checks against the run's manifest.
     pub async fn run_host_action(
         &self,
         tenant: &crate::domain::shared_kernel::TenantId,
         run: uuid::Uuid,
+        state: Option<&str>,
         action: &str,
         args_json: &str,
     ) -> HostActionAnswer {
@@ -289,6 +293,25 @@ impl ToolInvocationService {
             Ok(Value::Object(m)) => m,
             _ => return HostActionAnswer::refused("the action's arguments are not a JSON object"),
         };
+        super::storage::RUN_STEP
+            .scope(
+                super::storage::RunStep {
+                    state: state.map(str::to_string),
+                    action: action.to_string(),
+                    arg_keys: Some(args.keys().cloned().collect()),
+                },
+                self.host_action_of_step(tenant, run, action, args),
+            )
+            .await
+    }
+
+    async fn host_action_of_step(
+        &self,
+        tenant: &crate::domain::shared_kernel::TenantId,
+        run: uuid::Uuid,
+        action: &str,
+        args: serde_json::Map<String, Value>,
+    ) -> HostActionAnswer {
         if action == "http_check" {
             return http_check(&args).await;
         }
@@ -397,6 +420,9 @@ impl ToolInvocationService {
                         contexts: None,
                         contract: self.tool_router.approval_contract(tool),
                         profile_bounds: &[],
+                        run_approval: Some(
+                            self.run_approval_of_step(tenant, execution, tool).await,
+                        ),
                     })
                     .await
                 {

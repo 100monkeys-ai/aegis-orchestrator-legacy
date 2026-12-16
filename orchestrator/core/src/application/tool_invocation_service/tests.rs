@@ -1019,6 +1019,9 @@ async fn workflow_update_tool_returns_failure_with_deterministic_validation_deta
             &mut update_args,
             ExecutionId::new(),
             AgentId::new(),
+            None,
+            "zaru-pro",
+            None,
             &test_tenant_scope(),
         )
         .await
@@ -1133,6 +1136,9 @@ async fn workflow_create_semantic_validation_rejects_ambiguous_thresholded_succe
             AgentId::new(),
             1,
             &[],
+            None,
+            "zaru-pro",
+            None,
             &test_tenant_scope(),
         )
         .await
@@ -1310,6 +1316,7 @@ impl crate::application::register_workflow::RegisterWorkflowUseCase
         yaml_manifest: &str,
         _force: bool,
         scope: crate::domain::workflow::WorkflowScope,
+        _consent: &crate::domain::workflow::RegistrationConsent,
     ) -> Result<crate::application::register_workflow::RegisteredWorkflow> {
         let mut workflow = WorkflowParser::parse_yaml(yaml_manifest)?;
         workflow.scope = scope;
@@ -1392,6 +1399,9 @@ async fn workflow_create_registers_for_the_callers_tenant() {
             AgentId::new(),
             1,
             &[],
+            None,
+            "zaru-pro",
+            None,
             &consumer_tenant_scope(alice.clone()),
         )
         .await
@@ -1446,6 +1456,9 @@ async fn workflow_create_refuses_a_tenant_the_caller_cannot_name() {
             AgentId::new(),
             1,
             &[],
+            None,
+            "zaru-pro",
+            None,
             &consumer_tenant_scope(alice.clone()),
         )
         .await
@@ -1464,6 +1477,9 @@ async fn workflow_create_refuses_a_tenant_the_caller_cannot_name() {
             &mut update_args,
             ExecutionId::new(),
             AgentId::new(),
+            None,
+            "zaru-pro",
+            None,
             &consumer_tenant_scope(alice.clone()),
         )
         .await
@@ -1647,6 +1663,9 @@ async fn workflow_create_from_a_chat_session_with_an_unstored_execution_id_deplo
             AgentId::new(),
             1,
             &[],
+            None,
+            "zaru-pro",
+            None,
             &consumer_tenant_scope(alice.clone()),
         )
         .await
@@ -1690,6 +1709,9 @@ async fn workflow_create_answers_a_failed_judge_as_a_failed_semantic_validation(
             AgentId::new(),
             1,
             &[],
+            None,
+            "zaru-pro",
+            None,
             &consumer_tenant_scope(alice.clone()),
         )
         .await
@@ -4199,6 +4221,8 @@ async fn list_tools_does_not_duplicate_when_dispatchers_present() {
 
 mod edge_hub_tools;
 mod provider_state_tools;
+mod registration_card_conversation;
+mod registration_consent;
 
 mod gateway_timeout_regression {
     use super::*;

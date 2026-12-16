@@ -34,7 +34,7 @@ use crate::domain::execution::{ExecutionContexts, ExecutionId, ServerChoice};
 use crate::domain::repository::RepositoryError;
 use crate::domain::tenant::TenantId;
 use crate::domain::tool_approval::{
-    ApprovalContract, RequestFields, RequestPage, ToolApprovalDecision, ToolApprovalId,
+    AdmittedBy, ApprovalContract, RequestFields, RequestPage, ToolApprovalDecision, ToolApprovalId,
     ToolApprovalPolicy, ToolApprovalPolicyEffect, ToolApprovalPolicyId, ToolApprovalRepository,
     ToolApprovalRequest, ToolApprovalStatus, PENDING_APPROVAL_TTL_HOURS,
 };
@@ -62,8 +62,15 @@ pub enum ToolApprovalError {
     /// The request waited 72 hours with no answer; it is never run.
     #[error("approval request expired")]
     Expired,
-    #[error("{0} is answered on every call; it takes no standing allow")]
-    NoStandingAllow(String),
+    /// "Always allow" on a tool whose standing allow warns, asked without
+    /// the person's acknowledgement of the warning, which this carries;
+    /// nothing was decided.
+    #[error("{0}")]
+    StandingAllowWarning(String),
+    /// "Always allow" or "always deny" on a card no standing choice
+    /// answers; nothing was decided.
+    #[error("{0}")]
+    EachCall(String),
     #[error("approval store: {0}")]
     Repository(#[from] RepositoryError),
 }
@@ -104,6 +111,19 @@ pub struct GatedCall<'a> {
     /// What the tool declares to the gate: its binding argument and its
     /// summary's arguments (ADR-126, Update of 2026-10-04, clause 1).
     pub contract: ApprovalContract,
+    /// For a workflow run's call, how its registered manifest version
+    /// decides it (AEGIS ADR-164, Update of 2026-12-16, item 3); none for a
+    /// call no workflow run made. A run's call is decided by it alone: a
+    /// person's standing choice is never consulted for it.
+    pub run_approval: Option<RunApproval>,
+}
+
+/// How a workflow run's registered manifest version decides its call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunApproval {
+    pub approval: crate::domain::workflow::StepApproval,
+    pub workflow_id: String,
+    pub version: String,
 }
 
 /// A call's choice of bindings as a stored call keeps it (AEGIS ADR-126,
@@ -223,9 +243,18 @@ impl ToolApprovalService {
         let binding_id = call.contract.binding_of(call.arguments);
         let now = Utc::now();
         // Carbon Forge ADR-0198, Update of 2026-10-21, R3 step 1: the tool by
-        // its server's own name first, then by each former name of it.
+        // its server's own name first, then by each former name of it. A
+        // workflow run's call is decided by its manifest, never by a
+        // person's standing choice (AEGIS ADR-164, Update of 2026-12-16).
         let mut policy = None;
-        for tool_name in self.former_names.spellings(call.tool_name) {
+        let spellings = if call.run_approval.is_some()
+            || !crate::domain::tool_approval::takes_standing_choice(call.tool_name)
+        {
+            Vec::new()
+        } else {
+            self.former_names.spellings(call.tool_name)
+        };
+        for tool_name in spellings {
             policy = self
                 .repo
                 .find_active_policy(
@@ -267,7 +296,31 @@ impl ToolApprovalService {
             result: None,
             error: None,
             profile_bounds: call.profile_bounds.to_vec(),
+            admitted_by: None,
         };
+        if let Some(run) = call
+            .run_approval
+            .as_ref()
+            .filter(|run| run.approval == crate::domain::workflow::StepApproval::Unattended)
+        {
+            request.status = ToolApprovalStatus::AutoAllowed;
+            request.decided_at = Some(now);
+            request.admitted_by = Some(AdmittedBy {
+                workflow_id: run.workflow_id.clone(),
+                version: run.version.clone(),
+            });
+            self.repo.insert_request(&request).await?;
+            tracing::info!(
+                approval_id = %request.id,
+                tool_name = %request.tool_name,
+                workflow_id = %run.workflow_id,
+                version = %run.version,
+                "Gated tool call of a workflow run allowed: its manifest declares it unattended"
+            );
+            return Ok(GateOutcome::Proceed {
+                approval_id: request.id,
+            });
+        }
         if let Some(policy) = policy
             .as_ref()
             .filter(|p| p.effect == ToolApprovalPolicyEffect::Deny)
@@ -291,9 +344,7 @@ impl ToolApprovalService {
                 }),
             });
         }
-        // A tool answered on every call proceeds on no standing allow.
-        let standing_allow = crate::domain::tool_approval::admits_standing_allow(call.tool_name);
-        if let Some(policy) = policy.filter(|_| standing_allow) {
+        if let Some(policy) = policy {
             request.status = ToolApprovalStatus::AutoAllowed;
             request.policy_id = Some(policy.id);
             request.decided_at = Some(now);
@@ -417,7 +468,9 @@ impl ToolApprovalService {
     }
 
     /// The user's answer (ADR-126 D4). Only the request's own user reaches
-    /// it; anyone else is answered [`ToolApprovalError::NotFound`].
+    /// it; anyone else is answered [`ToolApprovalError::NotFound`]. "Always
+    /// allow" on a tool whose standing allow warns is refused here: it needs
+    /// [`Self::decide_acknowledging`].
     pub async fn decide(
         &self,
         id: ToolApprovalId,
@@ -426,11 +479,42 @@ impl ToolApprovalService {
         decision: ToolApprovalDecision,
         runner: &dyn ApprovedCallRunner,
     ) -> Result<ToolApprovalRequest, ToolApprovalError> {
+        self.decide_acknowledging(id, tenant_id, user_sub, decision, false, runner)
+            .await
+    }
+
+    /// The user's answer, `acknowledged_warning` saying whether they were
+    /// shown the warning of a standing allow for the request's tool
+    /// ([`standing_allow_warning`]). "Always allow" on a tool that has one
+    /// is refused with it, deciding nothing, unless it was acknowledged.
+    ///
+    /// [`standing_allow_warning`]: crate::domain::tool_approval::standing_allow_warning
+    pub async fn decide_acknowledging(
+        &self,
+        id: ToolApprovalId,
+        tenant_id: &TenantId,
+        user_sub: &str,
+        decision: ToolApprovalDecision,
+        acknowledged_warning: bool,
+        runner: &dyn ApprovedCallRunner,
+    ) -> Result<ToolApprovalRequest, ToolApprovalError> {
         let request = self.get_for_user(id, tenant_id, user_sub).await?;
-        if decision.policy_effect() == Some(ToolApprovalPolicyEffect::Allow)
-            && !crate::domain::tool_approval::admits_standing_allow(&request.tool_name)
+        if decision.policy_effect().is_some()
+            && !crate::domain::tool_approval::takes_standing_choice(&request.tool_name)
         {
-            return Err(ToolApprovalError::NoStandingAllow(request.tool_name));
+            return Err(ToolApprovalError::EachCall(
+                crate::domain::tool_approval::CONSENT_IS_EACH_CALL.to_string(),
+            ));
+        }
+        if decision.policy_effect() == Some(ToolApprovalPolicyEffect::Allow)
+            && !acknowledged_warning
+        {
+            if let Some(warning) = crate::domain::tool_approval::standing_allow_warning(
+                &request.tool_name,
+                request.profile_id.is_some(),
+            ) {
+                return Err(ToolApprovalError::StandingAllowWarning(warning));
+            }
         }
         let now = Utc::now();
         match request.status {
