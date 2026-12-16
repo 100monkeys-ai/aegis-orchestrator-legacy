@@ -141,13 +141,11 @@ fn from_service_error(e: ToolApprovalError) -> Refusal {
             StatusCode::CONFLICT,
             Json(json!({ "error": "expired", "status": ToolApprovalStatus::Expired.as_str() })),
         ),
-        ToolApprovalError::NoStandingAllow(_) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": "no_standing_allow", "message": e.to_string() })),
+        ToolApprovalError::StandingAllowWarning(_) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "standing_allow_warning", "message": e.to_string() })),
         ),
-        ToolApprovalError::RequiresUser(_)
-        | ToolApprovalError::StandingAllowWarning(_)
-        | ToolApprovalError::Repository(_) => {
+        ToolApprovalError::RequiresUser(_) | ToolApprovalError::Repository(_) => {
             tracing::error!(error = %e, "Tool approval store failed");
             refusal(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -178,6 +176,10 @@ fn request_view(request: &ToolApprovalRequest) -> Value {
         "decided_by": request.decided_by,
         "result": request.result,
         "error": request.error,
+        "standing_allow_warning": aegis_orchestrator_core::domain::tool_approval::standing_allow_warning(
+            &request.tool_name,
+            request.profile_id.is_some(),
+        ),
     })
 }
 
@@ -320,6 +322,11 @@ pub(crate) async fn read_tool_approval_handler(
 #[derive(Debug, Deserialize)]
 pub(crate) struct DecisionBody {
     decision: ToolApprovalDecision,
+    /// The person was shown the warning of a standing allow for the
+    /// request's tool (the request's `standing_allow_warning`); "always" on
+    /// such a tool is refused without it.
+    #[serde(default)]
+    acknowledged_warning: bool,
 }
 
 /// `POST /v1/tool-approvals/{id}/decision` with `{"decision": "once" |
@@ -338,7 +345,14 @@ pub(crate) async fn decide_tool_approval_handler(
     let id = ToolApprovalId::from_string(&id)
         .map_err(|_| refusal(StatusCode::NOT_FOUND, "Not found"))?;
     let decided = service
-        .decide(id, &tenant_id, &sub, body.decision, state.runner.as_ref())
+        .decide_acknowledging(
+            id,
+            &tenant_id,
+            &sub,
+            body.decision,
+            body.acknowledged_warning,
+            state.runner.as_ref(),
+        )
         .await
         .map_err(from_service_error)?;
     Ok(Json(json!({ "request": request_view(&decided) })))

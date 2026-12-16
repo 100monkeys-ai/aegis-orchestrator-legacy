@@ -2173,24 +2173,55 @@ impl ToolInvocationService {
         } else {
             None
         };
-        let outcome = self
-            .dispatch_after_gate_choosing(
-                agent_id,
-                execution_id,
-                tenant_scope,
-                &security_context,
-                tool_name,
-                args,
-                iteration_number,
-                tool_audit_history,
-                caller_identity,
-                invocation_id,
-                started_at,
-                call_contexts,
-                started_conversation.as_deref(),
-                &run_chain,
-            )
-            .await;
+        // A secret's write or delete let through by its person's standing
+        // allow runs as an answered one does: from its stored request, the
+        // write with the value held for it.
+        let allowed_secret_call = match (auto_allowed, &self.tool_approval_service) {
+            (Some(approval_id), Some(approvals))
+                if super::secrets::changes_a_secret(&tool_name) =>
+            {
+                let request = match caller_identity {
+                    Some(identity) => approvals
+                        .get_for_user(approval_id, tenant_id, &identity.sub)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    None => Err(format!("{tool_name} has no person to act as")),
+                };
+                Some(match request {
+                    Ok(request) => self
+                        .secret_call_on_approval(&request)
+                        .await
+                        .unwrap_or_else(|| Err(format!("{tool_name} changes no secret"))),
+                    Err(e) => Err(e),
+                })
+            }
+            _ => None,
+        };
+        let outcome = match allowed_secret_call {
+            Some(answer) => Ok(ToolInvocationResult::Direct(match answer {
+                Ok(value) => value,
+                Err(sentence) => serde_json::json!({ "tool": tool_name, "error": sentence }),
+            })),
+            None => {
+                self.dispatch_after_gate_choosing(
+                    agent_id,
+                    execution_id,
+                    tenant_scope,
+                    &security_context,
+                    tool_name,
+                    args,
+                    iteration_number,
+                    tool_audit_history,
+                    caller_identity,
+                    invocation_id,
+                    started_at,
+                    call_contexts,
+                    started_conversation.as_deref(),
+                    &run_chain,
+                )
+                .await
+            }
+        };
         if let (Some(approval_id), Some(approvals)) = (auto_allowed, &self.tool_approval_service) {
             let recorded = match &outcome {
                 Ok(ToolInvocationResult::Direct(value)) => Ok(value.clone()),
