@@ -69,7 +69,7 @@ use crate::daemon::handlers::executions::{
 };
 use crate::daemon::handlers::git_repo::{
     commit_git_repo, create_git_repo, delete_git_repo, diff_git_repo, get_git_repo, list_git_repos,
-    push_git_repo, refresh_git_repo, webhook_git_repo,
+    push_git_repo, refresh_git_repo, update_git_repo, webhook_git_repo,
 };
 use crate::daemon::handlers::health::{health_handler, readiness_handler};
 use crate::daemon::handlers::llm::{llm_aliases_router, with_api_key_lookup, LlmAliasesState};
@@ -352,7 +352,9 @@ pub(crate) fn create_router(
         .route("/v1/storage/git", post(create_git_repo).get(list_git_repos))
         .route(
             "/v1/storage/git/{id}",
-            get(get_git_repo).delete(delete_git_repo),
+            get(get_git_repo)
+                .patch(update_git_repo)
+                .delete(delete_git_repo),
         )
         .route("/v1/storage/git/{id}/refresh", post(refresh_git_repo))
         // BC-7 Canvas git-write (ADR-106 Wave B2) — commit / push / diff

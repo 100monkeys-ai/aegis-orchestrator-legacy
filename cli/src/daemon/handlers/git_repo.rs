@@ -69,6 +69,17 @@ pub(crate) struct CreateGitRepoRequest {
     /// than GitHub, GitLab or Bitbucket.
     #[serde(default)]
     pub(crate) ssh_host_keys: Vec<String>,
+    /// What the repository is for, in its owner's words.
+    #[serde(default)]
+    pub(crate) note: Option<String>,
+}
+
+/// The body of `PATCH /v1/storage/git/{id}`: the binding's note; a blank
+/// or `null` note clears it.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UpdateGitRepoRequest {
+    pub(crate) note: Option<String>,
 }
 
 fn default_shallow() -> bool {
@@ -131,7 +142,9 @@ fn git_repo_error_response(e: GitRepoError) -> (StatusCode, Json<serde_json::Val
         GitRepoError::UrlValidationFailed(_) | GitRepoError::SshHostKeys(_) => {
             (StatusCode::BAD_REQUEST, e.to_string())
         }
-        GitRepoError::CredentialNotYours => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        GitRepoError::CredentialNotYours | GitRepoError::LabelNotMountable(_) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
+        }
         GitRepoError::NotYetImplemented(_) => (StatusCode::NOT_IMPLEMENTED, e.to_string()),
         GitRepoError::CloneFailed(_) | GitRepoError::GitFailed(_) => {
             (StatusCode::BAD_GATEWAY, e.to_string())
@@ -205,6 +218,10 @@ fn redacted_binding(b: &GitRepoBinding) -> serde_json::Value {
         "sparse_paths": b.sparse_paths,
         "volume_id": b.volume_id.0,
         "label": b.label,
+        // A binding made before create checked its label is kept as it
+        // is; one whose label no run can mount is answered so.
+        "mountable": aegis_orchestrator_core::domain::git_repo::is_mountable_label(&b.label),
+        "note": b.note,
         "status": b.status,
         "clone_strategy": b.clone_strategy,
         "last_cloned_at": b.last_cloned_at,
@@ -264,6 +281,7 @@ pub(crate) async fn create_git_repo(
         auto_refresh: body.auto_refresh,
         shallow: body.shallow,
         ssh_host_keys: body.ssh_host_keys,
+        note: body.note,
     };
 
     let binding = svc
@@ -283,6 +301,26 @@ pub(crate) async fn create_git_repo(
     });
 
     Ok((StatusCode::CREATED, Json(redacted_binding(&binding))))
+}
+
+/// `PATCH /v1/storage/git/{id}` — set or clear the binding's note.
+pub(crate) async fn update_git_repo(
+    State(state): State<Arc<AppState>>,
+    scope_guard: ScopeGuard,
+    identity: Option<Extension<UserIdentity>>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<UpdateGitRepoRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    scope_guard.require("volume:write")?;
+    let identity = require_identity(identity.as_ref().map(|e| &e.0))?;
+    let tenant_id = tenant_id_from_identity(Some(identity));
+    let owner = owner_of(identity);
+    let svc = git_repo_service(&state)?;
+    let binding = svc
+        .set_note(&GitRepoBindingId(id), &tenant_id, &owner, body.note)
+        .await
+        .map_err(git_repo_error_response)?;
+    Ok(Json(redacted_binding(&binding)))
 }
 
 /// `GET /v1/storage/git` — list caller's bindings.

@@ -779,6 +779,7 @@ async fn handle_webhook_rejects_bad_signature() {
             auto_refresh: true,
             shallow: true,
             ssh_host_keys: Vec::new(),
+            note: None,
         })
         .await
         .unwrap();
@@ -821,6 +822,7 @@ async fn handle_webhook_accepts_valid_github_signature() {
             auto_refresh: true,
             shallow: true,
             ssh_host_keys: Vec::new(),
+            note: None,
         })
         .await
         .unwrap();
@@ -881,6 +883,7 @@ async fn webhook_secret_is_persisted_as_ciphertext_plus_lookup_hash_only() {
             auto_refresh: true,
             shallow: true,
             ssh_host_keys: Vec::new(),
+            note: None,
         })
         .await
         .unwrap();
