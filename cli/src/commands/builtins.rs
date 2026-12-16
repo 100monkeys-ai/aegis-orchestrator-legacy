@@ -1430,9 +1430,10 @@ mod tests {
     }
 
     /// AEGIS ADR-142 A2, its Update of 2026-12-16: `skill-import` registers
-    /// the manifest it composed as its own step, `agent_create`, which waits
-    /// at the approval gate as `aegis.agent.create`; a refused or failed
-    /// registration ends the run with its reason, never as registered.
+    /// the manifest it composed as its own step, `agent_create`, only after
+    /// the person approves it at REVIEW (a community skill is never
+    /// registered unread); a refused or failed registration ends the run
+    /// with its reason, never as registered.
     #[test]
     fn skill_import_registers_the_composed_manifest_through_agent_create() {
         use aegis_orchestrator_core::domain::workflow::StateKind;
@@ -1446,8 +1447,29 @@ mod tests {
             .collect();
         assert_eq!(
             compose_next,
-            vec!["REGISTER"],
-            "COMPOSE_MANIFEST goes on to REGISTER"
+            vec!["REVIEW"],
+            "COMPOSE_MANIFEST goes on to the person's REVIEW"
+        );
+        assert_eq!(states["REVIEW"]["kind"].as_str(), Some("Human"));
+        assert_eq!(
+            states["REVIEW"]["default_response"].as_str(),
+            Some("reject")
+        );
+        let review: Vec<(&str, &str)> = states["REVIEW"]["transitions"]
+            .as_sequence()
+            .expect("REVIEW has transitions")
+            .iter()
+            .map(|t| {
+                (
+                    t["value"].as_str().unwrap_or_default(),
+                    t["target"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            review,
+            vec![("approve", "REGISTER"), ("reject", "REJECTED")],
+            "only the person's approve reaches REGISTER"
         );
         assert_eq!(
             states["REGISTER"]["args"]["manifest"].as_str(),

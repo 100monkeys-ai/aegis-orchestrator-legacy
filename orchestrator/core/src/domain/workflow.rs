@@ -1291,6 +1291,10 @@ pub enum ActionName {
     /// object's difference, stopping at the first that fails; waits at the
     /// approval gate as the run's person (AEGIS ADR-157 D11).
     ProviderStateApply,
+    /// Registers the agent manifest `manifest` in the run's tenant, as the
+    /// run's person, through `aegis.agent.create`'s own path; waits at the
+    /// approval gate as that tool (AEGIS ADR-142, Update of 2026-12-16).
+    AgentCreate,
 }
 
 /// Where `image_generate` writes its files when a state names no `path`.
@@ -1334,7 +1338,7 @@ pub enum ActionNeed {
 
 impl ActionName {
     /// Every action, in the order the refusal lists them.
-    pub const ALL: [ActionName; 21] = [
+    pub const ALL: [ActionName; 22] = [
         ActionName::UpdateBlackboard,
         ActionName::RepositoryDiff,
         ActionName::RepositoryCommit,
@@ -1356,6 +1360,7 @@ impl ActionName {
         ActionName::ToolCall,
         ActionName::ProviderStatePlan,
         ActionName::ProviderStateApply,
+        ActionName::AgentCreate,
     ];
 
     /// The literal a manifest writes.
@@ -1382,6 +1387,7 @@ impl ActionName {
             ActionName::ToolCall => "tool_call",
             ActionName::ProviderStatePlan => "provider_state_plan",
             ActionName::ProviderStateApply => "provider_state_apply",
+            ActionName::AgentCreate => "agent_create",
         }
     }
 
@@ -1456,6 +1462,7 @@ impl ActionName {
             ActionName::ProviderStatePlan | ActionName::ProviderStateApply => {
                 ActionArguments::Required(&["name"])
             }
+            ActionName::AgentCreate => ActionArguments::Required(&["manifest"]),
         }
     }
 
@@ -1482,7 +1489,8 @@ impl ActionName {
             | ActionName::HttpCheck
             | ActionName::ToolCall
             | ActionName::ProviderStatePlan
-            | ActionName::ProviderStateApply => ActionNeed::Nothing,
+            | ActionName::ProviderStateApply
+            | ActionName::AgentCreate => ActionNeed::Nothing,
         }
     }
 
@@ -1499,6 +1507,7 @@ impl ActionName {
                 | ActionName::EdgeDaemonRelease
                 | ActionName::ToolCall
                 | ActionName::ProviderStateApply
+                | ActionName::AgentCreate
         )
     }
 
