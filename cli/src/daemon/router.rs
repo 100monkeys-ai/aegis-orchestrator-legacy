@@ -682,21 +682,19 @@ pub(crate) async fn hold_identity_to_person_tier(
 
 #[cfg(test)]
 mod tests {
-    /// POST /v1/stimuli is not served: it read a stimulus service no build
-    /// configures and answered every request 503. Listing and reading
-    /// stimuli stay.
+    /// POST /v1/stimuli is the stimulus router (ADR-021): it is routed to
+    /// the handler that runs it, beside listing and reading stimuli.
     #[test]
-    fn stimuli_are_listed_and_read_but_not_posted() {
+    fn stimuli_are_posted_listed_and_read() {
         let src = include_str!("router.rs");
         let src = &src[..src.find("#[cfg(test)]").unwrap()];
-        let at = src.find("\"/v1/stimuli\"").expect("GET /v1/stimuli stays");
+        let at = src.find("\"/v1/stimuli\"").expect("/v1/stimuli is routed");
         let call = &src[at..at + src[at..].find(".route(").unwrap_or(src.len() - at)];
         assert!(call.contains("get(list_stimuli_handler)"), "{call}");
         assert!(
-            !call.contains(".post("),
-            "POST /v1/stimuli is routed: {call}"
+            call.contains(".post(ingest_stimulus_handler)"),
+            "POST /v1/stimuli is not routed to the stimulus router: {call}"
         );
-        assert!(!src.contains("ingest_stimulus_handler"));
     }
 
     /// The routes under `/v1/webhooks` are exempt from the bearer check
