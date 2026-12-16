@@ -369,3 +369,33 @@ fn the_ui_warning_names_only_the_calls_a_ui_allow_covers() {
         assert!(warning.contains(words), "{warning}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// `aegis schema validate` refuses what registration refuses
+// ---------------------------------------------------------------------------
+
+#[test]
+fn schema_validate_refuses_an_approval_on_an_action_that_touches_nothing() {
+    use aegis_orchestrator_core::application::schema_registry::SchemaRegistry;
+    let registry = SchemaRegistry::build();
+    assert!(registry.validate("workflow", DEPLOY).valid);
+    let on_plan = DEPLOY.replace(
+        "      action: host_state_plan\n",
+        "      action: host_state_plan\n      approval: unattended\n",
+    );
+    let result = registry.validate("workflow", &on_plan);
+    assert!(!result.valid, "accepted an approval on host_state_plan");
+    assert!(
+        result
+            .errors
+            .iter()
+            .any(|e| e.contains("approval is declared only on an action that touches the world")),
+        "{:?}",
+        result.errors
+    );
+    let unknown = DEPLOY.replace(
+        "      approval: unattended\n      args:",
+        "      approval: sometimes\n      args:",
+    );
+    assert!(!registry.validate("workflow", &unknown).valid);
+}
