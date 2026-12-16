@@ -74,3 +74,28 @@ dockerfile() {
     [[ "$output" == *"docker/Dockerfile.runtime"* ]]
     [[ "$output" != *"target/Dockerfile"* ]]
 }
+
+@test "a workflow's service image on docker.io is refused, naming the line" {
+    printf '%s\n' "jobs:" "  test:" "    services:" "      postgres:" \
+        "        image: postgres:15-alpine@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81" >"$DIR/ci.yml"
+    run bash "$GUARD" "$DIR/ci.yml"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"file=$DIR/ci.yml,line=5::image: postgres:15-alpine"* ]]
+}
+
+@test "a workflow's qualified image, or one from an expression, passes" {
+    printf '%s\n' "jobs:" "  test:" "    container:" \
+        "      image: \"public.ecr.aws/docker/library/postgres:16@sha256:a58e0deb74f7f4e9241cabc21dc18b9ba9d1e6d311fe099edbfd52fc8692c811\"" \
+        "    services:" "      x:" "        image: \${{ matrix.image }}" >"$DIR/ci.yaml"
+    run bash "$GUARD" "$DIR/ci.yaml"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+}
+
+@test "with no arguments the workflows are checked too" {
+    mkdir -p "$DIR/.github/workflows"
+    printf '%s\n' "      postgres:" "        image: postgres:16" >"$DIR/.github/workflows/ci.yml"
+    run bash -c "cd '$DIR' && bash '$GUARD'"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *".github/workflows/ci.yml,line=2"* ]]
+}
