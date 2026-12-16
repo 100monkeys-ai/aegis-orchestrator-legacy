@@ -2126,10 +2126,7 @@ impl AgentRuntime for ContainerRuntime {
             .await
             .map_err(|e| RuntimeError::InstanceNotFound(e.to_string()))?;
 
-        let state = inspect
-            .state
-            .and_then(|s| s.status)
-            .unwrap_or(bollard::models::ContainerStateStatusEnum::DEAD);
+        let state = container_state_name(&inspect);
 
         let (cpu, mem, uptime) = self
             .get_container_stats(id.as_str())
@@ -2138,7 +2135,7 @@ impl AgentRuntime for ContainerRuntime {
 
         Ok(InstanceStatus {
             id: id.clone(),
-            state: format!("{state:?}"),
+            state,
             uptime_seconds: uptime,
             memory_usage_mb: mem,
             cpu_usage_percent: cpu,
@@ -2146,9 +2143,51 @@ impl AgentRuntime for ContainerRuntime {
     }
 }
 
+/// The state a container's inspect reports, as `InstanceStatus` names it;
+/// a container that reports none is `DEAD`.
+fn container_state_name(inspect: &bollard::models::ContainerInspectResponse) -> String {
+    let state = inspect
+        .state
+        .as_ref()
+        .and_then(|s| s.status)
+        .unwrap_or(bollard::models::ContainerStateStatusEnum::DEAD);
+    format!("{state:?}")
+}
+
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
+    /// A Podman inspect answer for a container in `status`, trimmed to the
+    /// fields the state mapping reads.
+    fn podman_inspect(status: &str) -> String {
+        format!(
+            r#"{{"Id":"0b5c","State":{{"Status":"{status}","Running":false,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,"Pid":0,"ExitCode":0}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_container_podman_reports_stopped_is_stopped() {
+        let inspect: bollard::models::ContainerInspectResponse =
+            serde_json::from_str(&podman_inspect("stopped"))
+                .expect("Podman's 'stopped' state parses");
+        assert_eq!(super::container_state_name(&inspect), "STOPPED");
+    }
+
+    #[test]
+    fn a_container_podman_reports_stopping_is_stopping() {
+        let inspect: bollard::models::ContainerInspectResponse =
+            serde_json::from_str(&podman_inspect("stopping"))
+                .expect("Podman's 'stopping' state parses");
+        assert_eq!(super::container_state_name(&inspect), "STOPPING");
+    }
+
+    #[test]
+    fn a_container_with_no_state_is_dead() {
+        let inspect: bollard::models::ContainerInspectResponse =
+            serde_json::from_str(r#"{"Id":"0b5c"}"#).expect("parses");
+        assert_eq!(super::container_state_name(&inspect), "DEAD");
+    }
+
     use super::{
         ContainerEngine, ContainerRuntime, AEGIS_CONTAINER_KIND_LABEL, AEGIS_EXECUTION_ID_LABEL,
         AEGIS_KEEP_CONTAINER_ON_FAILURE_LABEL, AEGIS_MANAGED_LABEL, AEGIS_RUNTIME_LABEL,
