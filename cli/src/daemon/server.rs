@@ -5321,9 +5321,15 @@ fn builtin_deploy_summary(registered: usize, failed: usize, total: usize) -> Str
 /// deployment's public API origin, `spec.workload_identity.api_origin`, or
 /// `aegis-orchestrator` on a node with none.
 pub(crate) fn seal_token_issuer_name(
-    _spec: &aegis_orchestrator_core::domain::node_config::NodeConfigSpec,
+    spec: &aegis_orchestrator_core::domain::node_config::NodeConfigSpec,
 ) -> Result<String> {
-    Ok("aegis-orchestrator".to_string())
+    match spec.workload_identity.api_origin.as_deref().map(str::trim) {
+        Some(origin) if !origin.is_empty() => {
+            aegis_orchestrator_core::domain::node_config::resolve_env_value(origin)
+                .map_err(|e| anyhow::anyhow!("spec.workload_identity.api_origin: {e}"))
+        }
+        _ => Ok("aegis-orchestrator".to_string()),
+    }
 }
 
 fn normalize_seal_private_key(raw: &str) -> String {
@@ -5430,6 +5436,24 @@ mod tests {
     /// The JWKS roll, step 2: a node with a public API origin names it as
     /// the issuer of its SEAL security tokens, resolving `env:`; a node
     /// with none names `aegis-orchestrator`.
+    /// A PKCS#8 signing key publishes its JWKS as a PKCS#1 key does: the
+    /// deployment's key may be either.
+    #[test]
+    fn a_pkcs8_seal_signing_key_publishes_its_jwks() {
+        use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+        let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap().to_string();
+        let issuer =
+            aegis_orchestrator_core::infrastructure::seal::signature::SecurityTokenIssuer::new(
+                &pem,
+                "https://api.example.test",
+            )
+            .expect("a PKCS#8 key");
+        let jwks = issuer.jwks();
+        assert_eq!(jwks["keys"][0]["kid"].as_str(), Some(issuer.kid()));
+        assert!(!issuer.kid().is_empty());
+    }
+
     #[test]
     fn seal_tokens_name_the_deployments_api_origin_as_their_issuer() {
         use aegis_orchestrator_core::domain::node_config::NodeConfigSpec;

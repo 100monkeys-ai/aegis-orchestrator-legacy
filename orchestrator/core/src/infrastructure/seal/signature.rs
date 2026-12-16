@@ -101,11 +101,15 @@ impl SecurityTokenIssuer {
             return Err(anyhow::anyhow!("issuer must not be empty"));
         }
         let encoding_key = EncodingKey::from_rsa_pem(pem.as_bytes())?;
+        let mut jwk = jsonwebtoken::jwk::Jwk::from_encoding_key(&encoding_key, Algorithm::RS256)?;
+        let kid = jwk.thumbprint(jsonwebtoken::jwk::ThumbprintHash::SHA256);
+        jwk.common.key_id = Some(kid.clone());
+        jwk.common.public_key_use = Some(jsonwebtoken::jwk::PublicKeyUse::Signature);
         Ok(Self {
             encoding_key,
             issuer: issuer.to_string(),
-            kid: String::new(),
-            jwk: serde_json::Value::Null,
+            kid,
+            jwk: serde_json::to_value(&jwk)?,
         })
     }
 
@@ -117,7 +121,7 @@ impl SecurityTokenIssuer {
     /// The JWKS publishing this issuer's public key, as `GET /v1/seal/jwks`
     /// answers it.
     pub fn jwks(&self) -> serde_json::Value {
-        serde_json::json!({ "keys": [] })
+        serde_json::json!({ "keys": [self.jwk] })
     }
 
     /// Sign and encode `claims` as an RS256 JWT string.
@@ -131,7 +135,8 @@ impl SecurityTokenIssuer {
     /// Returns an error if the `EncodingKey` is invalid or serialization fails.
     pub fn issue(&self, claims: &mut ContextClaims) -> Result<String> {
         claims.iss = Some(self.issuer.clone());
-        let header = Header::new(Algorithm::RS256);
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(self.kid.clone());
         let token_str = encode(&header, claims, &self.encoding_key)?;
         Ok(token_str)
     }
