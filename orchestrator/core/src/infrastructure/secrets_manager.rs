@@ -1907,6 +1907,14 @@ mod tests {
 
     /// Every log line written while it is the default subscriber, with its
     /// level, so a test can say no line was an ERROR.
+    ///
+    /// While exactly one scoped subscriber is registered, tracing-core caches
+    /// a callsite's interest from the thread that reaches it first: a
+    /// neighbouring test reaching the HTTP library's span on a thread with no
+    /// subscriber caches it as `never`, and this capture would see nothing.
+    /// [`LevelLog::capture`] keeps a second, silent dispatcher registered for
+    /// as long as the capture lives, as `cli`'s `daemon::test_log_capture`
+    /// does, so every callsite's interest is computed from both.
     #[derive(Clone, Default)]
     struct LevelLog(Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -1924,13 +1932,26 @@ mod tests {
         fn text(&self) -> String {
             String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
         }
-        fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
+        /// Capture this thread's log lines until the guard is dropped.
+        fn capture(
+            &self,
+        ) -> (
+            tracing::dispatcher::Dispatch,
+            tracing::subscriber::DefaultGuard,
+        ) {
+            // Registered first, so the capturing subscriber is never the only one.
+            let second_registered =
+                tracing::dispatcher::Dispatch::new(tracing::subscriber::NoSubscriber::default());
             let writer = self.clone();
-            tracing_subscriber::fmt()
+            let subscriber = tracing_subscriber::fmt()
                 .with_writer(move || writer.clone())
                 .with_ansi(false)
                 .with_max_level(tracing::Level::TRACE)
-                .finish()
+                .finish();
+            (
+                second_registered,
+                tracing::subscriber::set_default(subscriber),
+            )
         }
     }
 
@@ -1943,7 +1964,10 @@ mod tests {
     async fn a_list_answered_404_is_an_empty_list_and_logs_no_error() {
         let mut server = mockito::Server::new_async().await;
         let list = server
-            .mock("LIST", "/v1/tenant-t/kv/metadata/teams/t-1/pending-secret-writes/")
+            .mock(
+                "LIST",
+                "/v1/tenant-t/kv/metadata/teams/t-1/pending-secret-writes/",
+            )
             .match_header("x-vault-token", "test-token")
             .with_status(404)
             .with_header("content-type", "application/json")
@@ -1953,7 +1977,7 @@ mod tests {
             .await;
         let store = openbao_at(&server.url());
         let log = LevelLog::default();
-        let _guard = tracing::subscriber::set_default(log.subscriber());
+        let _capture = log.capture();
 
         let listed = store
             .list("tenant-t/kv", "teams/t-1/pending-secret-writes")
@@ -1962,7 +1986,10 @@ mod tests {
         list.assert_async().await;
         assert_eq!(listed.expect("an empty folder lists"), Vec::<String>::new());
         let text = log.text();
-        assert!(!text.contains("ERROR"), "a 404 on LIST was logged at ERROR:\n{text}");
+        assert!(
+            !text.contains("ERROR"),
+            "a 404 on LIST was logged at ERROR:\n{text}"
+        );
     }
 
     /// A folder with keys lists each, under the folder, sorted.
