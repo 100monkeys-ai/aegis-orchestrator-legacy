@@ -685,6 +685,24 @@ pub(crate) async fn hold_identity_to_person_tier(
 
 #[cfg(test)]
 mod tests {
+    /// Nothing is deleted (AEGIS ADR-148 A2, its Update of 2026-12-16):
+    /// an agent or a workflow leaves its tenant by archive, through
+    /// `/status`, and no route deletes one.
+    #[test]
+    fn no_route_deletes_an_agent_or_a_workflow() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        for handler in ["delete_agent_handler", "delete_workflow_handler"] {
+            assert!(!src.contains(handler), "{handler} is still routed");
+        }
+        for path in [
+            "\"/v1/agents/{id}/status\"",
+            "\"/v1/workflows/{name}/status\"",
+        ] {
+            assert!(src.contains(path), "{path} is not routed");
+        }
+    }
+
     /// POST /v1/stimuli is the stimulus router (ADR-021): it is routed to
     /// the handler that runs it, beside listing and reading stimuli.
     #[test]

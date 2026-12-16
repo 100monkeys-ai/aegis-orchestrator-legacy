@@ -8,6 +8,8 @@ mod approvals;
 mod attachment_args;
 mod attachments;
 mod audit;
+#[cfg(test)]
+mod chat_turn_and_archive_tests;
 mod context_args;
 mod discovery;
 mod documents;

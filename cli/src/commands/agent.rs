@@ -655,3 +655,42 @@ async fn generate_agent(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct AgentTestCli {
+        #[command(subcommand)]
+        command: AgentCommand,
+    }
+
+    /// Nothing is deleted (AEGIS ADR-148 A2, its Update of 2026-12-16): an
+    /// agent version is archived or unarchived, and its versions listed;
+    /// `agent remove` is gone, with no alias.
+    #[test]
+    fn an_agent_is_archived_unarchived_and_listed_never_removed() {
+        for args in [
+            vec!["agent", "archive", "triage", "--version", "1.1.0"],
+            vec!["agent", "archive", "triage"],
+            vec!["agent", "unarchive", "triage", "--version", "1.1.0"],
+            vec!["agent", "versions", "triage"],
+        ] {
+            assert!(
+                AgentTestCli::try_parse_from(&args).is_ok(),
+                "{args:?} does not parse"
+            );
+        }
+        assert!(
+            AgentTestCli::try_parse_from([
+                "agent",
+                "remove",
+                "00000000-0000-0000-0000-000000000001"
+            ])
+            .is_err(),
+            "agent remove still parses"
+        );
+    }
+}

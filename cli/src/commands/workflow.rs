@@ -1360,6 +1360,28 @@ mod tests {
         command: WorkflowCommand,
     }
 
+    /// Nothing is deleted (AEGIS ADR-148 A2, its Update of 2026-12-16): a
+    /// workflow version is archived or unarchived, and its versions listed;
+    /// `workflow delete` is gone, with no alias.
+    #[test]
+    fn a_workflow_is_archived_unarchived_and_listed_by_version_never_deleted() {
+        for args in [
+            vec!["workflow", "archive", "triage", "--version", "1.1.0"],
+            vec!["workflow", "archive", "triage"],
+            vec!["workflow", "unarchive", "triage", "--version", "1.1.0"],
+            vec!["workflow", "versions", "triage"],
+        ] {
+            assert!(
+                WorkflowTestCli::try_parse_from(&args).is_ok(),
+                "{args:?} does not parse"
+            );
+        }
+        assert!(
+            WorkflowTestCli::try_parse_from(["workflow", "delete", "triage"]).is_err(),
+            "workflow delete still parses"
+        );
+    }
+
     #[test]
     fn deploy_command_parses_force_flag() {
         let cli = WorkflowTestCli::try_parse_from(["workflow", "deploy", "./test.yaml", "--force"])
