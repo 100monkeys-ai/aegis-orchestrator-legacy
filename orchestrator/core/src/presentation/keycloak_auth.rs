@@ -332,6 +332,8 @@ mod tests {
         assert!(is_exempt("/v1/seal/context-tools"));
         assert!(is_exempt("/v1/seal/tools"));
         assert!(is_exempt("/v1/webhooks/github"));
+        // The JWKS roll: the SEAL signing keys are public.
+        assert!(is_exempt("/v1/seal/jwks"));
     }
 
     #[test]
