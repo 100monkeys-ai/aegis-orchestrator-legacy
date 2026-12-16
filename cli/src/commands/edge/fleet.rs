@@ -266,6 +266,31 @@ mod tests {
         }
     }
 
+    /// The fleet tool waits for its person (security-audits/017): pending,
+    /// then the approved run.
+    fn gated(tool: &str, args: &Value) -> Value {
+        match tool {
+            "aegis.edge.fleet.invoke" => {
+                json!({ "status": "approval_pending", "approval_id": "ap-1" })
+            }
+            "aegis.edge.fleet.invoke#approved" => answered("aegis.edge.fleet.invoke", args),
+            other => answered(other, args),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fleet_run_waits_for_its_persons_answer_and_reports_the_approved_run() {
+        let (seen, session) = super::super::seal_fake::session(gated).await;
+        let answer = act(&session, run("sequential", "fail-fast"), uuid::Uuid::new_v4())
+            .await
+            .expect("the approved run is reported");
+        assert_eq!(answer["fleet_command_id"], "f-1", "{answer}");
+        assert_eq!(answer["failed_hosts"], 0, "{answer}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.calls.len(), 1, "the run was sent once");
+        assert!(seen.rest.is_empty(), "a REST route was called: {:?}", seen.rest);
+    }
+
     #[tokio::test]
     async fn a_fleet_run_calls_the_fleet_tool_with_its_policy_never_the_rest_route() {
         let (seen, session) = super::super::seal_fake::session(answered).await;
