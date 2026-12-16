@@ -48,10 +48,19 @@ pub(super) async fn session(answer: Answer) -> (Arc<Mutex<Seen>>, SealSession) {
             .route(
                 "/v1/tool-approvals",
                 get(move |State(seen): State<Arc<Mutex<Seen>>>| async move {
-                    let last = seen.lock().unwrap().calls.last().cloned().unwrap_or_default();
+                    let last = seen
+                        .lock()
+                        .unwrap()
+                        .calls
+                        .last()
+                        .cloned()
+                        .unwrap_or_default();
                     let name = last["name"].as_str().unwrap_or_default().to_string();
                     let first = answer(&name, &last["arguments"]);
-                    let id = first["approval_id"].as_str().unwrap_or_default().to_string();
+                    let id = first["approval_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
                     axum::Json(json!({"requests": [{
                         "id": id,
                         "status": "approved_once",
