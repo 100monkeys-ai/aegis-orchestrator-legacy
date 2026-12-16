@@ -42,7 +42,7 @@ pub enum AuthCommand {
         api_key: bool,
         /// What this sign-in is for, as Zaru lists it under Connected
         /// clients, where it can be revoked. Default: "aegis CLI on
-        /// <host>, <date>".
+        /// `<host>`, `<date>`".
         #[arg(long, conflicts_with = "api_key")]
         note: Option<String>,
     },
@@ -108,7 +108,7 @@ pub(crate) fn login_env(flag: Option<String>, aegis_env: Option<String>) -> Stri
 const NOTE_MAX_CHARS: usize = 128;
 
 /// The note a browser sign-in is recorded with: `given`, trimmed, else
-/// "aegis CLI on <host>, <date>". A blank note, or one longer than
+/// "aegis CLI on `<host>`, `<date>`". A blank note, or one longer than
 /// [`NOTE_MAX_CHARS`], is refused.
 pub(crate) fn session_note(
     given: Option<&str>,

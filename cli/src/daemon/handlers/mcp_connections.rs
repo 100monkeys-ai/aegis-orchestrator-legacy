@@ -13,7 +13,7 @@
 //!   POST   /v1/mcp-connections/cli-sessions  — record the CLI's session with its note
 //!
 //! Every connection has a note saying what it is for, never blank: an MCP
-//! connection's starts as "<client name>, <date>". An `aegis-cli` sign-in is
+//! connection's starts as "`<client name>`, `<date>`". An `aegis-cli` sign-in is
 //! recorded by its Keycloak session (`sid`) as a connection of kind `cli`
 //! with the note the CLI sends; it has no workspace and no profile, and
 //! revoking it ends that Keycloak session.
