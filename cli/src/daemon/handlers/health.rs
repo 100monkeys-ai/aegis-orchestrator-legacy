@@ -14,6 +14,9 @@ pub(crate) struct HealthView {
     pub(crate) status: String,
     pub(crate) mode: String,
     pub(crate) uptime_seconds: u64,
+    /// The commit CI built the running executable from; `null` for a local
+    /// build.
+    pub(crate) commit: Option<&'static str>,
 }
 
 pub(crate) async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthView> {
@@ -25,6 +28,7 @@ fn health_view(uptime_seconds: u64) -> HealthView {
         status: "healthy".to_string(),
         mode: "live".to_string(),
         uptime_seconds,
+        commit: crate::daemon::handlers::daemon_release::BUILD_COMMIT,
     }
 }
 

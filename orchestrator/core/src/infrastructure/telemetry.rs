@@ -77,13 +77,14 @@ pub fn node_info_labels(
     node_name: &str,
     region: Option<&str>,
     version: &str,
-    _commit: Option<&str>,
+    commit: Option<&str>,
 ) -> Vec<metrics::Label> {
     vec![
         metrics::Label::new("node_id", node_id.to_string()),
         metrics::Label::new("name", node_name.to_string()),
         metrics::Label::new("region", region.unwrap_or("unknown").to_string()),
         metrics::Label::new("version", version.to_string()),
+        metrics::Label::new("commit", commit.unwrap_or("unknown").to_string()),
     ]
 }
 
