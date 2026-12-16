@@ -362,3 +362,104 @@ async fn revoking_a_cli_connection_ends_its_keycloak_session() {
     assert_eq!(status, StatusCode::OK);
     assert!(body["mcp_connections"].as_array().unwrap().is_empty(), "{body}");
 }
+
+// ── A revoked CLI sign-in is refused on its next call ───────────────────────
+
+/// A route behind the request authentication stack, answering 200.
+fn pinged() -> axum::Router {
+    axum::Router::new().route("/v1/ping", axum::routing::get(|| async { "ok" }))
+}
+
+#[tokio::test]
+async fn a_revoked_cli_sign_in_is_refused_on_its_next_call_and_others_are_not() {
+    use crate::daemon::handlers::test_support::{
+        identity_provider_with_claims, send, serve_with_cli_sessions,
+    };
+    use std::sync::Arc;
+
+    const SID_B: &str = "6c1d7a1f-2222-4333-8444-a55566667777";
+    let store = Arc::new(Connections::default());
+    let identity = consumer(MEMBER);
+    for sid in [SID, SID_B] {
+        cli_session_answer(
+            store.as_ref(),
+            &identity,
+            &cli_claims(MEMBER, Some(sid)),
+            json!({"note": "aegis CLI on build-01, 2026-12-16"}),
+        )
+        .await;
+    }
+    let b = store
+        .rows
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.session_id.as_deref() == Some(SID_B))
+        .unwrap()
+        .id;
+    let (status, _) = revoke_answer(store.as_ref(), None, &identity, b).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut web = cli_claims(MEMBER, Some(SID_B));
+    web["azp"] = json!("zaru-client");
+    let iam = identity_provider_with_claims(&[
+        ("cli-a", identity.clone(), "openid", cli_claims(MEMBER, Some(SID))),
+        ("cli-b", identity.clone(), "openid", cli_claims(MEMBER, Some(SID_B))),
+        (
+            "cli-unrecorded",
+            identity.clone(),
+            "openid",
+            cli_claims(MEMBER, Some("7d2e8b2a-3333-4444-8555-b66677778888")),
+        ),
+        ("web", identity.clone(), "openid", web),
+    ]);
+    let base = serve_with_cli_sessions(pinged(), Some(iam), store.clone()).await;
+    let get = reqwest::Method::GET;
+
+    let (status, _) = send(&base, &get, "/v1/ping", &None, Some("cli-a")).await;
+    assert_eq!(status, 200, "an active CLI sign-in");
+    let (status, body) = send(&base, &get, "/v1/ping", &None, Some("cli-b")).await;
+    assert_eq!(status, 401, "a revoked CLI sign-in: {body}");
+    assert_eq!(body["error"], "cli_session_revoked", "{body}");
+    let (status, _) = send(&base, &get, "/v1/ping", &None, Some("cli-unrecorded")).await;
+    assert_eq!(status, 200, "a CLI sign-in never recorded is not a revoked one");
+    let (status, _) = send(&base, &get, "/v1/ping", &None, Some("web")).await;
+    assert_eq!(status, 200, "another client's token with that sid is not the CLI's");
+
+    let a = store
+        .rows
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.session_id.as_deref() == Some(SID))
+        .unwrap()
+        .id;
+    revoke_answer(store.as_ref(), None, &identity, a).await;
+    let (status, body) = send(&base, &get, "/v1/ping", &None, Some("cli-a")).await;
+    assert_eq!(status, 401, "refused on the very next call: {body}");
+}
+
+#[tokio::test]
+async fn a_revoked_cli_sign_in_cannot_attest_a_seal_session() {
+    use crate::daemon::handlers::seal::{connection_attest, ConnectionAttest};
+
+    let store = Connections::default();
+    let identity = consumer(MEMBER);
+    let (_, body) = cli_session_answer(
+        &store,
+        &identity,
+        &cli_claims(MEMBER, Some(SID)),
+        json!({"note": "aegis CLI on build-01, 2026-12-16"}),
+    )
+    .await;
+    let id: Uuid = serde_json::from_value(body["id"].clone()).unwrap();
+    assert!(matches!(
+        connection_attest(Some(&store), None, &identity, &cli_claims(MEMBER, Some(SID))).await,
+        ConnectionAttest::NotAConnection
+    ));
+    revoke_answer(&store, None, &identity, id).await;
+    assert!(matches!(
+        connection_attest(Some(&store), None, &identity, &cli_claims(MEMBER, Some(SID))).await,
+        ConnectionAttest::Refused
+    ));
+}
