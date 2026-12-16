@@ -2161,8 +2161,9 @@ impl FsalGrpcService {
 /// storage step 4). This host writes no volume back, so it answers at once
 /// for any well-formed request.
 fn answer_sync(req: &ProtoSyncReq) -> Result<FsalMutateResponse, Status> {
-    let _ = req;
-    Err(Status::unimplemented("sync"))
+    resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
+    parse_uuid_field(&req.volume_id, "volume_id")?;
+    Ok(FsalMutateResponse {})
 }
 
 /// Parse a UUID string from a proto field, returning a gRPC `InvalidArgument` on failure.

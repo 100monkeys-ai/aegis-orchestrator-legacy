@@ -2437,6 +2437,9 @@ impl ToolInvocationService {
         args: serde_json::Value,
         tenant_id: &TenantId,
         acting: &GatewayActing,
+        // The run's security context, by name: a CLI tool's call names it so
+        // the gateway resolves the context's credential and policy for it.
+        security_context: &str,
     ) -> Result<serde_json::Value, SealSessionError> {
         if let Some((server, tool)) = self.remote_tool_of(tool_name) {
             // AEGIS ADR-132 Update (13) S11e: `_context` says which chosen
@@ -2522,7 +2525,7 @@ impl ToolInvocationService {
                 tenant_id: tenant_id.as_str().to_string(),
                 acting: Some(acting.to_proto()),
                 sealed_credential: None,
-                security_context: String::new(),
+                security_context: security_context.to_string(),
                 policy: None,
             });
             self.authorize_gateway_request(&mut request).await?;

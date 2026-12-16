@@ -2729,6 +2729,7 @@ impl ToolInvocationService {
                 args,
                 tenant_id,
                 &acting,
+                &security_context.name,
             )
             .await
         } else {
