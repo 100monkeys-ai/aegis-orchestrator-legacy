@@ -436,6 +436,28 @@ jobs:
           podman push "${PGBOUNCER_IMAGE}:pgbouncer-${version}"
           podman push "${PGBOUNCER_IMAGE}:sha-${GITHUB_SHA::7}"
 
+      # The git step's image (docker/Dockerfile.git), in place of Docker
+      # Hub's alpine/git. Its version tag is read from the Dockerfile's
+      # GIT_VERSION; the core's EphemeralCliEngine::DEFAULT_IMAGE names the
+      # digest this push gives.
+      - name: Build and push git step image
+        env:
+          GIT_IMAGE: ${{ env.REGISTRY }}/100monkeys-ai/aegis-git
+        run: |
+          dockerfile=aegis-orchestrator/docker/Dockerfile.git
+          version="$(sed -n 's/^ARG GIT_VERSION=//p' "$dockerfile")"
+          if [ -z "$version" ]; then
+            echo "::error::$dockerfile names no GIT_VERSION"
+            exit 1
+          fi
+          podman build \
+            -f "$dockerfile" \
+            -t "${GIT_IMAGE}:git-${version}" \
+            -t "${GIT_IMAGE}:sha-${GITHUB_SHA::7}" \
+            aegis-orchestrator/docker
+          podman push "${GIT_IMAGE}:git-${version}"
+          podman push "${GIT_IMAGE}:sha-${GITHUB_SHA::7}"
+
       # The speech-to-text model image (docker/Dockerfile.model-whisper), the
       # image a model step naming "model:speech-to-text/whisper-base" runs. Its
       # version tag is read from the Dockerfile's WHISPER_CPP_VERSION and
