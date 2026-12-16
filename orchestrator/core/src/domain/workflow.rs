@@ -922,6 +922,31 @@ pub struct WorkflowState {
     /// before the workflow terminates. Default: 5. Ceiling: 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_state_visits: Option<u32>,
+
+    /// How the run ends when it ends in this state. Only a terminal state
+    /// (no transitions) may be `Failed`.
+    #[serde(default, skip_serializing_if = "StateOutcome::is_completed")]
+    pub outcome: StateOutcome,
+}
+
+/// How a run ends in a terminal state: `Completed` (the default) or `Failed`.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum StateOutcome {
+    /// The run ends completed.
+    #[default]
+    Completed,
+    /// The run ends failed.
+    Failed,
+}
+
+impl StateOutcome {
+    /// Whether this is the default outcome, `Completed`.
+    pub fn is_completed(&self) -> bool {
+        matches!(self, StateOutcome::Completed)
+    }
 }
 
 // ============================================================================
@@ -2014,6 +2039,9 @@ pub enum WorkflowError {
     #[error("Invalid workflow name: {0}")]
     InvalidWorkflowName(String),
 
+    #[error("state '{0}' has transitions, so it cannot end the run: only a terminal state (transitions: []) may say outcome: failed")]
+    FailedOutcomeOnNonTerminalState(StateName),
+
     #[error("Invalid state name: {0}")]
     InvalidStateName(String),
 
@@ -2272,6 +2300,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         states.insert(
@@ -2310,6 +2339,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
 
@@ -2406,6 +2436,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
 
@@ -2463,6 +2494,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         let spec = WorkflowSpec {
@@ -2529,6 +2561,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         let spec = WorkflowSpec {
@@ -2589,6 +2622,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         let spec = WorkflowSpec {
@@ -2634,6 +2668,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         let spec = WorkflowSpec {
@@ -2680,6 +2715,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         let spec = WorkflowSpec {
@@ -2726,6 +2762,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         let spec = WorkflowSpec {
@@ -2767,6 +2804,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         let spec = WorkflowSpec {
@@ -2812,6 +2850,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
 
@@ -2864,6 +2903,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
 

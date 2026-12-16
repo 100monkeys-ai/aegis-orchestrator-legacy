@@ -626,6 +626,7 @@ fn build_test_workflow(name: &str) -> Workflow {
             }],
             timeout: None,
             max_state_visits: None,
+            outcome: Default::default(),
         },
     );
     states.insert(
@@ -639,6 +640,7 @@ fn build_test_workflow(name: &str) -> Workflow {
             transitions: vec![],
             timeout: None,
             max_state_visits: None,
+            outcome: Default::default(),
         },
     );
 
