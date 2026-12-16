@@ -80,6 +80,14 @@ pub fn node_info_labels(
 /// wins over a prefix, and a prefix over a suffix.
 pub fn prometheus_builder() -> anyhow::Result<PrometheusBuilder> {
     Ok(PrometheusBuilder::new()
+        // Database timings: under a millisecond to a member's local pool,
+        // tens of ms across the WAN to the database (ADR-152).
+        .set_buckets_for_metric(
+            Matcher::Prefix("aegis_db_".to_string()),
+            &[
+                0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0,
+            ],
+        )?
         .set_buckets_for_metric(
             Matcher::Suffix("_duration_seconds".to_string()),
             &[

@@ -6,8 +6,8 @@
 //! sqlx reports both as tracing events: `sqlx::pool::acquire` with
 //! `aquired_after_secs` (sic) for each acquire, and `sqlx::query` with
 //! `elapsed_secs` for each statement. The core's pool asks for both at
-//! TRACE ([`super::server::core_pool_options`],
-//! [`super::server::pg_connect_options`]), and [`db_timing_layer`], installed
+//! TRACE (`server::core_pool_options`,
+//! `server::pg_connect_options`), and [`db_timing_layer`], installed
 //! beside the daemon's log output, turns them into:
 //!
 //! - `aegis_db_pool_acquire_duration_seconds`, no labels;
@@ -19,6 +19,7 @@
 //! label. The log output keeps its own filter, so these TRACE events are
 //! never written to the log.
 
+use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::filter::{Filtered, Targets};
 use tracing_subscriber::layer::{Context, Layer};
@@ -47,7 +48,68 @@ where
 }
 
 impl<S: Subscriber> Layer<S> for DbTimingLayer {
-    fn on_event(&self, _event: &Event<'_>, _ctx: Context<'_, S>) {}
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let mut fields = TimingFields::default();
+        event.record(&mut fields);
+        match event.metadata().target() {
+            QUERY_TARGET => {
+                if let Some(seconds) = fields.elapsed_secs {
+                    metrics::histogram!(STATEMENT_SECONDS, "operation" => fields.operation)
+                        .record(seconds);
+                }
+            }
+            ACQUIRE_TARGET => {
+                if let Some(seconds) = fields.aquired_after_secs {
+                    metrics::histogram!(ACQUIRE_SECONDS).record(seconds);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The fields of sqlx's timing events this layer reads.
+struct TimingFields {
+    elapsed_secs: Option<f64>,
+    aquired_after_secs: Option<f64>,
+    operation: &'static str,
+}
+
+impl Default for TimingFields {
+    fn default() -> Self {
+        Self {
+            elapsed_secs: None,
+            aquired_after_secs: None,
+            operation: "other",
+        }
+    }
+}
+
+/// A statement's operation, from the first word of its summary.
+fn operation(summary: &str) -> &'static str {
+    let first = summary.split_whitespace().next().unwrap_or_default();
+    ["select", "insert", "update", "delete"]
+        .into_iter()
+        .find(|op| first.eq_ignore_ascii_case(op))
+        .unwrap_or("other")
+}
+
+impl Visit for TimingFields {
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        match field.name() {
+            "elapsed_secs" => self.elapsed_secs = Some(value),
+            "aquired_after_secs" => self.aquired_after_secs = Some(value),
+            _ => {}
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "summary" {
+            self.operation = operation(value);
+        }
+    }
+
+    fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
 }
 
 #[cfg(test)]
