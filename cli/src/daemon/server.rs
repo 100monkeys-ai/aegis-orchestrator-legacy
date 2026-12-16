@@ -5469,7 +5469,7 @@ fn share_llm_registry<L>(
 // list_stimuli_handler, get_stimulus_handler, list_security_incidents_handler,
 // list_storage_violations_handler, dashboard_summary_handler moved to handlers/observability.rs
 // deploy_agent_handler, execute_agent_handler, stream_agent_events_handler,
-// list_agents_handler, delete_agent_handler, get_agent_handler, lookup_agent_handler moved to handlers/agents.rs
+// list_agents_handler, get_agent_handler, lookup_agent_handler moved to handlers/agents.rs
 
 // dispatch_gateway_handler moved to handlers/dispatch.rs
 

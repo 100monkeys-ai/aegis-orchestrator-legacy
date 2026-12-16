@@ -19,10 +19,9 @@ use crate::daemon::handlers::admin::{
     RateLimitOverrideStore,
 };
 use crate::daemon::handlers::agents::{
-    delete_agent_handler, deploy_agent_handler, execute_agent_handler, get_agent_handler,
-    list_agent_versions_handler, list_agents_handler, lookup_agent_handler,
-    set_agent_status_handler, stream_agent_events_handler, update_agent_handler,
-    update_agent_scope_handler,
+    deploy_agent_handler, execute_agent_handler, get_agent_handler, list_agent_versions_handler,
+    list_agents_handler, lookup_agent_handler, set_agent_status_handler,
+    stream_agent_events_handler, update_agent_handler, update_agent_scope_handler,
 };
 use crate::daemon::handlers::api_keys::{
     create_api_key_handler, list_api_keys_handler, revoke_api_key_handler, update_api_key_handler,
@@ -102,9 +101,9 @@ use crate::daemon::handlers::workflow_executions::{
 };
 use crate::daemon::handlers::workflow_gates::{workflow_gates_router, WorkflowGatesState};
 use crate::daemon::handlers::workflows::{
-    delete_workflow_handler, execute_temporal_workflow_handler, get_workflow_handler,
-    list_workflow_versions_handler, list_workflows_handler, register_temporal_workflow_handler,
-    run_workflow_legacy_handler, set_workflow_status_handler, update_workflow_scope_handler,
+    execute_temporal_workflow_handler, get_workflow_handler, list_workflow_versions_handler,
+    list_workflows_handler, register_temporal_workflow_handler, run_workflow_legacy_handler,
+    set_workflow_status_handler, update_workflow_scope_handler,
 };
 use crate::daemon::state::AppState;
 use aegis_orchestrator_core::domain::vault_audit::VaultAuditSink;
@@ -154,9 +153,7 @@ pub(crate) fn create_router(
         .route("/v1/agents/{id}/versions", get(list_agent_versions_handler))
         .route(
             "/v1/agents/{id}",
-            get(get_agent_handler)
-                .delete(delete_agent_handler)
-                .patch(update_agent_handler),
+            get(get_agent_handler).patch(update_agent_handler),
         )
         .route("/v1/agents/{id}/scope", post(update_agent_scope_handler))
         // AEGIS ADR-148: archive or unarchive a tenant's agent version.
@@ -171,10 +168,7 @@ pub(crate) fn create_router(
             "/v1/workflows/{name}/versions",
             get(list_workflow_versions_handler),
         )
-        .route(
-            "/v1/workflows/{name}",
-            get(get_workflow_handler).delete(delete_workflow_handler),
-        )
+        .route("/v1/workflows/{name}", get(get_workflow_handler))
         .route(
             "/v1/workflows/{name}/scope",
             post(update_workflow_scope_handler),

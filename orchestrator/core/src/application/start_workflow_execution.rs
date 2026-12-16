@@ -1721,14 +1721,6 @@ mod tests {
                 Ok(vec![])
             }
 
-            async fn delete_for_tenant(
-                &self,
-                _tenant_id: &TenantId,
-                _id: WorkflowId,
-            ) -> Result<(), RepositoryError> {
-                Ok(())
-            }
-
             async fn resolve_by_name(
                 &self,
                 _tenant_id: &TenantId,
