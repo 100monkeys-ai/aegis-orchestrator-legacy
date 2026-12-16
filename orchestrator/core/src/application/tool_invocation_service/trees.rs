@@ -195,6 +195,52 @@ const DEPLOY_NO_RUN_GRACE_SECONDS: u64 = 300;
 /// `deploy-wait-arguments-2026-10-17`).
 const DEPLOY_WAIT_ARGUMENTS: &str = "archive_deploy_wait takes a cut name, or a JSON object {\"cut\": ..., \"timeout_seconds\": ..., \"no_run_grace_seconds\": ...}; nothing was waited for";
 
+/// The arguments of one `lane_approve`, as the worker sends them in
+/// `message`: a JSON object `{"verdict": "success" | "failure", "note": ...}`.
+struct LaneVerdict {
+    conclusion: &'static str,
+    note: Option<String>,
+}
+
+impl LaneVerdict {
+    /// The verdict `message` carries; `None` for anything but a JSON object
+    /// whose `verdict` is `success` or `failure` and whose `note`, if any,
+    /// is a string.
+    fn of_message(message: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(message.trim()).ok()?;
+        let conclusion = match value.get("verdict")?.as_str()?.trim() {
+            "success" => "success",
+            "failure" => "failure",
+            _ => return None,
+        };
+        let note = match value.get("note") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(note)) if note.trim().is_empty() => None,
+            Some(Value::String(note)) => Some(note_within_bound(note)),
+            Some(_) => return None,
+        };
+        Some(Self { conclusion, note })
+    }
+}
+
+/// The most characters of a verdict's note Carbon Forge's `lanes.approve`
+/// takes.
+const LANE_NOTE_MAX_CHARS: usize = 1024;
+
+/// `note`, or, past [`LANE_NOTE_MAX_CHARS`], its last characters after an
+/// ellipsis: a failed check's output ends with what failed.
+fn note_within_bound(note: &str) -> String {
+    let count = note.chars().count();
+    if count <= LANE_NOTE_MAX_CHARS {
+        return note.to_string();
+    }
+    let tail: String = note
+        .chars()
+        .skip(count - (LANE_NOTE_MAX_CHARS - 1))
+        .collect();
+    format!("…{tail}")
+}
+
 /// The arguments of one `archive_deploy_wait` (AEGIS ADR-149 C2, Update
 /// `deploy-wait-arguments-2026-10-17`).
 ///
@@ -1288,6 +1334,59 @@ impl ToolInvocationService {
                     Err(e) => refused_or_failed(e, answer),
                 }
             }
+            // The run's verdict on the lane it started on, bound to the
+            // composition its start pinned; see [`LaneVerdict`] for how its
+            // arguments ride `message`.
+            "lane_approve" => {
+                let (Some(lane), Some(composition_hash)) =
+                    (tree.tree.lane.as_deref(), tree.tree.composition_hash.as_deref())
+                else {
+                    return Ok(RepositoryActionAnswer {
+                        sentence: Some(crate::domain::run_tree::LANE_APPROVE_NEEDS_A_LANE.to_string()),
+                        ..answer
+                    });
+                };
+                let Some(verdict) = message.and_then(LaneVerdict::of_message) else {
+                    return Ok(RepositoryActionAnswer {
+                        sentence: Some(crate::domain::run_tree::LANE_APPROVE_VERDICT.to_string()),
+                        ..answer
+                    });
+                };
+                let mut arguments = json!({
+                    "lane": lane,
+                    "composition_hash": composition_hash,
+                    "conclusion": verdict.conclusion,
+                });
+                if let Some(note) = verdict.note {
+                    arguments["note"] = json!(note);
+                }
+                match self
+                    .carbon_forge(
+                        tree.run,
+                        tenant_id,
+                        &tree.acting,
+                        &tree.tree.workspace,
+                        "lanes.approve",
+                        arguments,
+                    )
+                    .await
+                {
+                    Ok(approved) => {
+                        tracing::info!(
+                            workflow_execution_id = %tree.run,
+                            tree = %tree.tree.path,
+                            lane = %lane,
+                            conclusion = %verdict.conclusion,
+                            "A run gave its verdict on its lane"
+                        );
+                        Ok(RepositoryActionAnswer {
+                            commit_sha: string_of(&approved, "approval_id"),
+                            ..answer
+                        })
+                    }
+                    Err(e) => refused_or_failed(e, answer),
+                }
+            }
             "tree_land" => {
                 let message = message
                     .filter(|m| !m.trim().is_empty())
@@ -1347,7 +1446,7 @@ impl ToolInvocationService {
             }
             other => Ok(RepositoryActionAnswer {
                 sentence: Some(format!(
-                    "unknown tree action '{other}': expected tree_diff, tree_write, drift_report, tree_land, tree_cut, archive_render, archive_push or archive_deploy_wait"
+                    "unknown tree action '{other}': expected tree_diff, tree_write, drift_report, tree_land, tree_cut, archive_render, archive_push, archive_deploy_wait or lane_approve"
                 )),
                 ..answer
             }),

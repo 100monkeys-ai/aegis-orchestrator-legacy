@@ -1251,6 +1251,13 @@ pub enum ActionName {
     /// conclude, up to `timeout_seconds`, answering `no_run` when none
     /// appeared within `no_run_grace_seconds` (AEGIS ADR-149 C2).
     ArchiveDeployWait,
+    /// Gives the run's verdict, `verdict` (success or failure) with an
+    /// optional `note`, on the Carbon Forge lane the run started on, at the
+    /// composition its start pinned, through the run's execution token:
+    /// Carbon Forge's `lanes.approve`. An attested run's verdict meets a
+    /// `.landing-rules` gate naming its workflow. Touches nothing: a lane's
+    /// landing is still its own step.
+    LaneApprove,
     /// Plans the HostState named by the argument `name` over its target:
     /// each edge reports what it would change, and changes nothing (AEGIS
     /// ADR-157 D4).
@@ -1327,7 +1334,7 @@ pub enum ActionNeed {
 
 impl ActionName {
     /// Every action, in the order the refusal lists them.
-    pub const ALL: [ActionName; 21] = [
+    pub const ALL: [ActionName; 22] = [
         ActionName::UpdateBlackboard,
         ActionName::RepositoryDiff,
         ActionName::RepositoryCommit,
@@ -1341,6 +1348,7 @@ impl ActionName {
         ActionName::ArchiveRender,
         ActionName::ArchivePush,
         ActionName::ArchiveDeployWait,
+        ActionName::LaneApprove,
         ActionName::HostStatePlan,
         ActionName::HostStateApply,
         ActionName::EdgeFleetInvoke,
@@ -1367,6 +1375,7 @@ impl ActionName {
             ActionName::ArchiveRender => "archive_render",
             ActionName::ArchivePush => "archive_push",
             ActionName::ArchiveDeployWait => "archive_deploy_wait",
+            ActionName::LaneApprove => "lane_approve",
             ActionName::HostStatePlan => "host_state_plan",
             ActionName::HostStateApply => "host_state_apply",
             ActionName::EdgeFleetInvoke => "edge_fleet_invoke",
@@ -1423,6 +1432,10 @@ impl ActionName {
                 required: &["cut"],
                 optional: &["timeout_seconds", "no_run_grace_seconds"],
             },
+            ActionName::LaneApprove => ActionArguments::Declared {
+                required: &["verdict"],
+                optional: &["note"],
+            },
             ActionName::HostStatePlan => ActionArguments::Required(&["name"]),
             // `vars`, a JSON object of strings, is set on the state as its next
             // version before the apply: a deploy of a new image tag.
@@ -1467,7 +1480,8 @@ impl ActionName {
             | ActionName::TreeCut
             | ActionName::ArchiveRender
             | ActionName::ArchivePush
-            | ActionName::ArchiveDeployWait => ActionNeed::RunTreeRef,
+            | ActionName::ArchiveDeployWait
+            | ActionName::LaneApprove => ActionNeed::RunTreeRef,
             ActionName::HostStatePlan
             | ActionName::HostStateApply
             | ActionName::EdgeFleetInvoke

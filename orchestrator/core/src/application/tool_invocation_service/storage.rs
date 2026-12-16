@@ -1354,6 +1354,7 @@ impl ToolInvocationService {
                 | "archive_render"
                 | "archive_push"
                 | "archive_deploy_wait"
+                | "lane_approve"
         ) {
             return self.run_tree_action(tenant_id, run, action, message).await;
         }

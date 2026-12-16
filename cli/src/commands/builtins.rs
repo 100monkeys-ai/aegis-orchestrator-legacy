@@ -182,6 +182,10 @@ pub const BUILTIN_WORKFLOWS: &[(&str, &str)] = &[
         include_str!("../../templates/workflows/carbon-deploy.yaml"),
     ),
     (
+        "carbon-tree-check",
+        include_str!("../../templates/workflows/carbon-tree-check.yaml"),
+    ),
+    (
         "transcribe-audio",
         include_str!("../../templates/workflows/transcribe-audio.yaml"),
     ),

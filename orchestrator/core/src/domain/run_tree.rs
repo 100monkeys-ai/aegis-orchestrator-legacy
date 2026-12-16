@@ -147,6 +147,7 @@ pub const CARBON_FORGE_ACTION_TOOLS: &[(ActionName, &[&str])] = &[
     (ActionName::ArchiveRender, &["archives.render"]),
     (ActionName::ArchivePush, &["archives.push"]),
     (ActionName::ArchiveDeployWait, &["archives.deploy_status"]),
+    (ActionName::LaneApprove, &["lanes.approve"]),
 ];
 
 /// The refusal of a start naming a tree on a node that cannot materialize
