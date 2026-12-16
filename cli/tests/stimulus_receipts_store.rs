@@ -1,6 +1,6 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
-//! The stimulus router's receipts (AEGIS ADR-021, migration 090) against a
+//! The stimulus router's receipts (AEGIS ADR-021, migration 096) against a
 //! real PostgreSQL, with the migrations this binary ships.
 //!
 //! CI starts a PostgreSQL and sets `AEGIS_TEST_POSTGRES_URL` to a database a

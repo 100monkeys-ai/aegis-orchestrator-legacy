@@ -1,4 +1,4 @@
--- Migration 090: stimulus_receipts, the stimulus router's idempotency keys
+-- Migration 096: stimulus_receipts, the stimulus router's idempotency keys
 -- (AEGIS ADR-021, POST /v1/stimuli, the contract agreed with Carbon Forge
 -- ADR-0216 D2 on 2026-12-16).
 --

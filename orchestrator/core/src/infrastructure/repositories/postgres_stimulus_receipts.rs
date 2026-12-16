@@ -1,7 +1,7 @@
 // Copyright (c) 2026 100monkeys.ai
 // SPDX-License-Identifier: AGPL-3.0
 //! The stimulus router's receipts in PostgreSQL (`stimulus_receipts`,
-//! migration 090): one per (tenant, source, key), held for 24 hours by the
+//! migration 096): one per (tenant, source, key), held for 24 hours by the
 //! database clock.
 
 use async_trait::async_trait;
