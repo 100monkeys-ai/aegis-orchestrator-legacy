@@ -195,7 +195,7 @@ pub struct TemporalWorkflowState {
     pub max_state_visits: Option<u32>,
 
     /// How the run ends in this terminal state; sent only when `failed`.
-    #[serde(skip_serializing_if = "StateOutcome::is_completed")]
+    #[serde(default, skip_serializing_if = "StateOutcome::is_completed")]
     pub outcome: StateOutcome,
 
     // Transitions
