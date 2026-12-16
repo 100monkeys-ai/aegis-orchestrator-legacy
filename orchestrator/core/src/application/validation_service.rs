@@ -349,7 +349,8 @@ impl ValidationService {
 /// started with: one entry for each property of the judge's declared
 /// `spec.input_schema`. The content judged, the criteria and the judge's own
 /// name fill their properties; every other property is read from the
-/// request's context by its name.
+/// request's context by its name, and is left out, never sent as null, when
+/// the context has none.
 pub(crate) fn judge_input_payload(
     properties: &serde_json::Map<String, serde_json::Value>,
     request: &ValidationRequest,
@@ -368,13 +369,18 @@ pub(crate) fn judge_input_payload(
             }
             // validation_context is always the judge's own name
             "validation_context" => serde_json::Value::String(judge_name.to_string()),
-            // every other property: the request's context, by its name
-            other => request
+            // every other property: the request's context, by its name, and
+            // left out when the context has none. A null would be refused
+            // against the judge's schema at a top-level start (ADR-092 D7).
+            other => match request
                 .context
                 .as_ref()
                 .and_then(|c| c.get(other))
-                .cloned()
-                .unwrap_or(serde_json::Value::Null),
+                .filter(|v| !v.is_null())
+            {
+                Some(value) => value.clone(),
+                None => continue,
+            },
         };
         payload.insert(prop_name.clone(), value);
     }
@@ -393,17 +399,21 @@ pub(crate) fn semantic_judge_input(
     // rather than a double-encoded string when the agent emits valid JSON.
     let output_value: serde_json::Value = serde_json::from_str(&ctx.output)
         .unwrap_or_else(|_| serde_json::Value::String(ctx.output.clone()));
-    serde_json::json!({
+    let mut input = serde_json::json!({
         "task": ctx.task,
         "output": output_value,
-        "generation_evidence": generation_evidence,
         "program_checks": program_checks_of(tool_audit_history),
         "tool_audit_history": tool_audit_history,
         "worker_mounts": ctx.worker_mounts.clone(),
         "criteria": criteria,
         "policy_violations": policy_violations,
         "validation_context": "semantic_judge"
-    })
+    });
+    // Absent evidence is left out, never sent as null.
+    if let Some(evidence) = generation_evidence.filter(|v| !v.is_null()) {
+        input["generation_evidence"] = evidence;
+    }
+    input
 }
 
 /// The input [`MultiJudgeAgentValidator`] starts each of its judges with.
@@ -417,20 +427,44 @@ pub(crate) fn multi_judge_input(ctx: &ValidationContext, criteria: &str) -> serd
     })
 }
 
-/// A judge that could not be started.
-fn judge_could_not_start(_judge_name: &str, error: anyhow::Error) -> anyhow::Error {
-    error
+/// The counter of judge starts refused, by judge.
+pub const JUDGE_START_FAILURES_METRIC: &str = "aegis_judge_start_failures_total";
+
+/// A judge that could not be started: logged at ERROR and counted by judge,
+/// so a refused start is seen at once, and answered naming the judge and the
+/// start's own error, which the caller's failure carries.
+fn judge_could_not_start(judge_name: &str, error: anyhow::Error) -> anyhow::Error {
+    let reason = format!("{error:#}");
+    tracing::error!(
+        judge_agent = %judge_name,
+        error = %reason,
+        "a judge could not start"
+    );
+    metrics::counter!(JUDGE_START_FAILURES_METRIC, "judge" => judge_name.to_string()).increment(1);
+    anyhow!("judge {judge_name} could not start: {reason}")
 }
 
-/// Too few judges gave a verdict: how many did, of how many.
+/// Too few judges gave a verdict: how many did, of how many, then each
+/// judge's own failure. A judge fault is not repeated here: the shortfall
+/// carries it beneath itself.
 fn judges_shortfall(
     prefix: &str,
     succeeded: usize,
     required: usize,
     total: usize,
-    _failures: &[String],
+    failures: &[String],
 ) -> String {
-    format!("{prefix}: {succeeded} of {required} required (total: {total})")
+    let count = format!("{prefix}: {succeeded} of {required} required (total: {total})");
+    let named: Vec<&str> = failures
+        .iter()
+        .map(String::as_str)
+        .filter(|f| !f.is_empty())
+        .collect();
+    if named.is_empty() {
+        count
+    } else {
+        format!("{count}: {}", named.join("; "))
+    }
 }
 
 /// The wait between two reads of a judge's execution; zero is refused.
