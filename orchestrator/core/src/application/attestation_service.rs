@@ -298,9 +298,10 @@ impl AttestationServiceImpl {
             execution_id: execution_id.0.to_string(),
             security_context: security_context.name.clone(),
             iss: None, // Filled by issuer
-            aud: Some(TokenAudience::Single("aegis-agents".to_string())),
-            exp: Some(chrono::Utc::now().timestamp() + 3600), // 1 hour expiration
-            iat: Some(chrono::Utc::now().timestamp()),
+            // aud, exp and iat: the issuer's, from spec.seal.
+            aud: None,
+            exp: None,
+            iat: None,
             nbf: None,
             jti: Some(uuid::Uuid::new_v4().to_string()),
             sub: agent_id.0.to_string(),
@@ -533,7 +534,15 @@ impl SecurityTokenIssuerPort for SecurityTokenIssuer {
             task_summary: claims.task_summary.clone(),
         };
 
-        SecurityTokenIssuer::issue(self, &mut inner_claims)
+        let token = SecurityTokenIssuer::issue(self, &mut inner_claims)?;
+        claims.iss = inner_claims.iss;
+        claims.aud = inner_claims.aud.map(|a| match a {
+            AudienceClaim::Single(s) => TokenAudience::Single(s),
+            AudienceClaim::Multiple(v) => TokenAudience::Multiple(v),
+        });
+        claims.exp = inner_claims.exp;
+        claims.iat = inner_claims.iat;
+        Ok(token)
     }
 }
 

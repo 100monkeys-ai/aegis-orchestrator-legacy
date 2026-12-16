@@ -1404,27 +1404,19 @@ fn default_secret_backend_secret_id_env_var() -> String {
     "OPENBAO_SECRET_ID".to_string()
 }
 
-/// SEAL protocol configuration (ADR-035 §6)
+/// SEAL protocol configuration (ADR-035 §6): the audiences and lifetime of
+/// the SecurityTokens the orchestrator issues.
 ///
-/// Defines the RSA key material used by the orchestrator to sign and verify
-/// SecurityTokens (JWTs) during the SEAL attestation handshake.
-///
-/// Signing keys are loaded from PEM files on disk (paths specified by
-/// `private_key_path` and `public_key_path`). The private key material
-/// is read once at startup into process memory.
+/// The token issuer is `spec.workload_identity.api_origin`, and the signing
+/// key is the `AEGIS_SEAL_PRIVATE_KEY` secret from the environment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SealConfig {
-    /// Path to RSA private key PEM file (for signing SecurityTokens).
-    pub private_key_path: String,
-    /// Path to RSA public key PEM file (for verifying SecurityTokens).
-    pub public_key_path: String,
-    /// JWT issuer claim (e.g. `"aegis-orchestrator"`).
-    #[serde(default = "default_seal_issuer")]
-    pub issuer: String,
-    /// JWT audience claim(s).
+    /// The `aud` every SecurityToken names. Default: `["aegis-agents"]`.
     #[serde(default = "default_seal_audiences")]
     pub audiences: Vec<String>,
-    /// SecurityToken TTL in seconds. Default: 3600 (1 hour).
+    /// How long a SecurityToken, and the SEAL session it opens, lives, in
+    /// seconds. Default: 3600 (1 hour).
     #[serde(default = "default_seal_token_ttl")]
     pub token_ttl_seconds: u64,
 }
@@ -1432,12 +1424,23 @@ pub struct SealConfig {
 impl Default for SealConfig {
     fn default() -> Self {
         Self {
-            private_key_path: String::new(),
-            public_key_path: String::new(),
-            issuer: default_seal_issuer(),
             audiences: default_seal_audiences(),
             token_ttl_seconds: default_seal_token_ttl(),
         }
+    }
+}
+
+impl SealConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.audiences.is_empty() || self.audiences.iter().any(|a| a.trim().is_empty()) {
+            anyhow::bail!(
+                "spec.seal.audiences must name at least one audience, none of them empty"
+            );
+        }
+        if self.token_ttl_seconds == 0 || i64::try_from(self.token_ttl_seconds).is_err() {
+            anyhow::bail!("spec.seal.token_ttl_seconds must be a positive number of seconds");
+        }
+        Ok(())
     }
 }
 
@@ -2769,9 +2772,6 @@ fn default_s3_region() -> String {
     "us-east-1".to_string()
 }
 
-fn default_seal_issuer() -> String {
-    "aegis-orchestrator".to_string()
-}
 fn default_seal_audiences() -> Vec<String> {
     vec!["aegis-agents".to_string()]
 }
@@ -3445,13 +3445,13 @@ impl NodeConfigManifest {
             }
         }
 
+        if let Some(seal) = &self.spec.seal {
+            seal.validate()?;
+        }
+
         if self.is_production() {
             if self.spec.database.is_none() {
                 anyhow::bail!("Production nodes must configure spec.database");
-            }
-
-            if self.spec.seal.is_none() {
-                anyhow::bail!("Production nodes must configure spec.seal");
             }
 
             if self.spec.iam.is_none() {
