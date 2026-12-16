@@ -4787,4 +4787,67 @@ goals:
         .expect("spec.workload_identity as the deployment writes it");
         assert_eq!(config.api_origin.as_deref(), Some("https://api.myzaru.com"));
     }
+
+    /// `spec.seal` holds the settings that take effect and nothing else:
+    /// the issuer is the API origin and the key a secret from the
+    /// environment, so a block naming either is refused.
+    #[test]
+    fn a_seal_block_names_its_audiences_and_token_lifetime_and_nothing_else() {
+        let seal: SealConfig = serde_json::from_value(serde_json::json!({
+            "audiences": ["aegis-agents", "carbon-forge"],
+            "token_ttl_seconds": 900
+        }))
+        .expect("spec.seal of its audiences and token lifetime");
+        assert_eq!(seal.audiences, ["aegis-agents", "carbon-forge"]);
+        assert_eq!(seal.token_ttl_seconds, 900);
+        for removed in ["private_key_path", "public_key_path", "issuer"] {
+            let mut block = serde_json::Map::new();
+            block.insert(removed.to_string(), "/etc/aegis/seal/key.pem".into());
+            let err = serde_json::from_value::<SealConfig>(block.into())
+                .expect_err("spec.seal naming a key that takes no effect");
+            assert!(err.to_string().contains(removed), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_seal_block_with_no_audience_or_no_token_lifetime_is_refused() {
+        for (seal, refused) in [
+            (
+                serde_json::json!({ "audiences": [] }),
+                "spec.seal.audiences",
+            ),
+            (
+                serde_json::json!({ "audiences": [""] }),
+                "spec.seal.audiences",
+            ),
+            (
+                serde_json::json!({ "token_ttl_seconds": 0 }),
+                "spec.seal.token_ttl_seconds",
+            ),
+        ] {
+            let mut manifest = NodeConfigManifest::default();
+            manifest.spec.seal = Some(
+                serde_json::from_value::<SealConfig>(seal.clone())
+                    .unwrap_or_else(|e| panic!("{seal}: {e}")),
+            );
+            let err = manifest
+                .validate()
+                .expect_err("a seal block with no audience or no lifetime");
+            assert!(err.to_string().contains(refused), "{seal}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_production_node_is_not_asked_for_a_seal_block() {
+        let mut manifest = NodeConfigManifest::default();
+        manifest.spec.node.tags = vec!["production".to_string()];
+        manifest.spec.database = Some(
+            serde_json::from_value(serde_json::json!({ "url": "postgresql://aegis@db/aegis" }))
+                .expect("spec.database"),
+        );
+        let err = manifest
+            .validate()
+            .expect_err("a production node with no IAM");
+        assert!(!err.to_string().contains("spec.seal"), "{err}");
+    }
 }

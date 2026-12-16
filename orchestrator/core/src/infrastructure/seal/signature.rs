@@ -24,6 +24,7 @@
 //!
 //! See ADR-035 §3.3, AGENTS.md §SecurityToken.
 
+use crate::domain::node_config::SealConfig;
 use crate::infrastructure::seal::envelope::ContextClaims;
 use anyhow::Result;
 use jsonwebtoken::{
@@ -93,10 +94,14 @@ pub struct SecurityTokenIssuer {
     kid: String,
     /// The public key as a JWK, published under [`Self::kid`].
     jwk: serde_json::Value,
+    /// The `aud` every token names: `spec.seal.audiences`.
+    audiences: Vec<String>,
+    /// How long a token lives: `spec.seal.token_ttl_seconds`.
+    token_ttl_seconds: i64,
 }
 
 impl SecurityTokenIssuer {
-    pub fn new(pem: &str, issuer: &str) -> Result<Self> {
+    pub fn new(pem: &str, issuer: &str, seal: &SealConfig) -> Result<Self> {
         if issuer.is_empty() {
             return Err(anyhow::anyhow!("issuer must not be empty"));
         }
@@ -110,6 +115,8 @@ impl SecurityTokenIssuer {
             issuer: issuer.to_string(),
             kid,
             jwk: serde_json::to_value(&jwk)?,
+            audiences: seal.audiences.clone(),
+            token_ttl_seconds: i64::try_from(seal.token_ttl_seconds)?,
         })
     }
 
@@ -153,8 +160,12 @@ mod tests {
     fn an_issued_token_names_its_key_by_kid_and_the_jwks_publishes_it() {
         use base64::Engine as _;
         use sha2::Digest as _;
-        let issuer = SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "https://api.example.test")
-            .expect("issuer");
+        let issuer = SecurityTokenIssuer::new(
+            TEST_RSA_PRIVATE_PEM,
+            "https://api.example.test",
+            &SealConfig::default(),
+        )
+        .expect("issuer");
         let mut claims = make_claims_single_aud(None, Some("aegis-agents"), 3600);
         let token = issuer.issue(&mut claims).expect("token");
         let header = jsonwebtoken::decode_header(&token).expect("header");
@@ -199,6 +210,50 @@ mod tests {
         assert_eq!(
             DecodingKey::from_rsa_pem(TEST_RSA_PUBLIC_PEM.as_bytes()).is_ok(),
             true
+        );
+    }
+
+    /// `spec.seal` is live: every token names the configured audiences and
+    /// lives the configured time from its issue, whatever the caller set.
+    #[test]
+    fn an_issued_token_names_the_configured_audiences_and_lives_the_configured_time() {
+        let mut seal = SealConfig::default();
+        seal.audiences = vec!["aegis-agents".to_string(), "carbon-forge".to_string()];
+        seal.token_ttl_seconds = 120;
+        let issuer =
+            SecurityTokenIssuer::new(TEST_RSA_PRIVATE_PEM, "https://api.example.test", &seal)
+                .expect("issuer");
+        let mut claims = make_claims_single_aud(None, Some("someone-else"), 3600);
+        let token = issuer.issue(&mut claims).expect("token");
+
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_issuer(&["https://api.example.test"]);
+        validation.set_audience(&["carbon-forge"]);
+        let decoded = decode::<ContextClaims>(
+            &token,
+            &DecodingKey::from_rsa_pem(TEST_RSA_PUBLIC_PEM.as_bytes()).expect("key"),
+            &validation,
+        )
+        .expect("the token names the configured audiences");
+        match decoded.claims.aud {
+            Some(AudienceClaim::Multiple(ref audiences)) => {
+                assert_eq!(audiences, &seal.audiences)
+            }
+            ref other => panic!("the token names {other:?}, not the configured audiences"),
+        }
+        let (iat, exp) = (
+            decoded.claims.iat.expect("iat"),
+            decoded.claims.exp.expect("exp"),
+        );
+        assert_eq!(
+            exp - iat,
+            120,
+            "the token does not live the configured time"
+        );
+        assert_eq!(
+            (claims.aud.is_some(), claims.exp, claims.iat),
+            (true, Some(exp), Some(iat)),
+            "the caller is not handed the claims the token carries"
         );
     }
     use crate::infrastructure::seal::envelope::AudienceClaim;
