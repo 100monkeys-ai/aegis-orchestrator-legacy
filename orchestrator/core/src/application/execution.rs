@@ -1472,6 +1472,64 @@ impl StandardExecutionService {
         self
     }
 
+    /// Records the session a run is issued at start in core's own store
+    /// (ADR-088 §A8): the run's agent, execution and tenant, its security
+    /// context, the issued key and token, and the token's expiry. A failure
+    /// is logged; the run still starts, and its process may attest.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_issued_session(
+        &self,
+        agent_id: AgentId,
+        execution_id: ExecutionId,
+        tenant_id: &TenantId,
+        security_context: &str,
+        public_key: Vec<u8>,
+        token: &str,
+        exp: Option<i64>,
+    ) {
+        let Some((sessions, contexts)) = &self.issued_session_store else {
+            return;
+        };
+        let context = match contexts.find_by_name(security_context).await {
+            Ok(Some(context)) => context,
+            Ok(None) => {
+                tracing::warn!(
+                    execution_id = %execution_id,
+                    security_context,
+                    "The issued SEAL session's security context is not declared; the session is not recorded in core's store"
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    execution_id = %execution_id,
+                    error = %e,
+                    "Could not read the issued SEAL session's security context; the session is not recorded in core's store"
+                );
+                return;
+            }
+        };
+        let mut session = crate::domain::seal_session::SealSession::new(
+            agent_id,
+            execution_id,
+            public_key,
+            token.to_string(),
+            context,
+            tenant_id.clone(),
+        )
+        .with_attesting_credential(crate::domain::seal_session::AttestingCredential::Issued);
+        if let Some(expires_at) = exp.and_then(|exp| chrono::DateTime::from_timestamp(exp, 0)) {
+            session.expires_at = expires_at;
+        }
+        if let Err(e) = sessions.save(session).await {
+            tracing::warn!(
+                execution_id = %execution_id,
+                error = %e,
+                "Failed to record the issued SEAL session in core's store; its process can still attest"
+            );
+        }
+    }
+
     /// Attach an output handler service for post-execution egress dispatch (ADR-103).
     pub fn with_output_handler_service(
         mut self,
@@ -9734,6 +9792,20 @@ impl StandardExecutionService {
                             .to_rfc3339(),
                         allowed_tool_patterns: pre_create_tool_patterns,
                     };
+
+                    // Core's own store too, with the same token, key and
+                    // expiry: a container reaches only the orchestrator, and
+                    // core's /v1/seal/invoke finds a session there.
+                    self.record_issued_session(
+                        agent_id,
+                        execution_id,
+                        &tenant_id,
+                        &seal_security_context,
+                        public_key_bytes.to_vec(),
+                        &token,
+                        claims.exp,
+                    )
+                    .await;
 
                     if let Err(e) = gateway_client.create_session(session_request).await {
                         tracing::warn!(
