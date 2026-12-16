@@ -286,12 +286,10 @@ pub struct ToolInvocationService {
     person_listings: person_listings::PersonListingMemory,
     /// Carbon Forge ADR-0222 D5: the SEAL key that signs a run's mint
     /// attestation. `None`: runs are minted for without one.
-    #[allow(dead_code)]
     mint_attestation_issuer: Option<Arc<dyn crate::application::ports::SecurityTokenIssuerPort>>,
     /// Whether this process has logged that the tree server's grounding
     /// names no `origin`, so runs on it are minted for without an
     /// attestation: once, not per run.
-    #[allow(dead_code)]
     unattested_server_logged: std::sync::atomic::AtomicBool,
 }
 

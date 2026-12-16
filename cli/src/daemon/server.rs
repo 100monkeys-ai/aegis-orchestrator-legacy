@@ -2126,6 +2126,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     let token_issuer: Arc<
         dyn aegis_orchestrator_core::application::ports::SecurityTokenIssuerPort,
     > = Arc::new(seal_issuer);
+    // Carbon Forge ADR-0222 D5: the same SEAL key signs each run's mint
+    // attestation, so its JWKS is the one key set a gate verifies.
+    let mint_attestation_issuer = token_issuer.clone();
 
     // Operator credentials for the SEAL gateway's operator API (ADR-088 §6.6):
     // a client-credentials token, obtained and refreshed by the orchestrator.
@@ -2674,7 +2677,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .with_program_runner(container_step_runner.clone())
         .with_file_operations_service(file_operations_service.clone())
         .with_user_volume_service(user_volume_service.clone())
-        .with_image_generation(llm_registry.clone());
+        .with_image_generation(llm_registry.clone())
+        .with_mint_attestation_issuer(mint_attestation_issuer);
     if let Some(source) = &seal_gateway_operator_token {
         tool_invocation_service_builder =
             tool_invocation_service_builder.with_seal_gateway_operator_token(source.clone());
