@@ -980,3 +980,7 @@ mod deny_by_default_orchestrator_2_api_keys_tests;
 #[cfg(test)]
 #[path = "key_workspace_api_keys_tests.rs"]
 mod key_workspace_api_keys_tests;
+
+#[cfg(test)]
+#[path = "api_key_names_tests.rs"]
+mod api_key_names_tests;

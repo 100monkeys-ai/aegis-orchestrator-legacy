@@ -577,6 +577,52 @@ mod request_tests {
         );
     }
 
+    fn binding_labelled(label: &str) -> GitRepoBinding {
+        GitRepoBinding::new(
+            aegis_orchestrator_core::domain::tenant::TenantId::consumer(),
+            None,
+            "https://github.com/example/site.git".to_string(),
+            Default::default(),
+            None,
+            aegis_orchestrator_core::domain::shared_kernel::VolumeId::new(),
+            label.to_string(),
+            aegis_orchestrator_core::domain::git_repo::CloneStrategy::Libgit2,
+            false,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// A binding is answered with its note and whether its label can be
+    /// mounted: one made before create checked the label is kept as it
+    /// is, and answered `mountable: false` so the person can replace it.
+    #[test]
+    fn a_binding_is_answered_with_its_note_and_whether_its_label_mounts() {
+        let mut binding = binding_labelled("site");
+        binding.note = Some("docs site".into());
+        let view = redacted_binding(&binding);
+        assert_eq!(view["note"], serde_json::json!("docs site"), "{view}");
+        assert_eq!(view["mountable"], serde_json::json!(true), "{view}");
+
+        let view = redacted_binding(&binding_labelled("my site"));
+        assert_eq!(view["mountable"], serde_json::json!(false), "{view}");
+        assert_eq!(view["note"], serde_json::Value::Null, "{view}");
+    }
+
+    /// A label that cannot be mounted is refused at create with 422 and
+    /// the sentence.
+    #[test]
+    fn an_unmountable_label_is_answered_422() {
+        let (status, Json(body)) =
+            git_repo_error_response(GitRepoError::LabelNotMountable("my site".into()));
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("my site"),
+            "{body}"
+        );
+    }
+
     /// A git binding naming a credential that is not the caller's active
     /// one is answered 422 with the sentence (AEGIS ADR-136 G2a).
     #[test]

@@ -2619,6 +2619,10 @@ pub(crate) async fn delete_secret_handler(
 }
 
 #[cfg(test)]
+#[path = "binding_labels_tests.rs"]
+mod binding_labels_tests;
+
+#[cfg(test)]
 mod tests {
     //! Who may reach a credential binding by id (ADR-078; security audit
     //! 003 F-1): its owner; for a `team:<uuid>` binding, an active member of
