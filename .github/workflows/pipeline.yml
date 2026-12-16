@@ -103,7 +103,7 @@ jobs:
     # on it and drops it at the end.
     services:
       postgres:
-        image: postgres:15-alpine@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81
+        image: public.ecr.aws/docker/library/postgres:15-alpine@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
@@ -113,21 +113,6 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
-      # PgBouncer in front of it, in transaction pooling mode as the
-      # deployment runs it, with one server connection, for the tests of two
-      # processes migrating at once.
-      pgbouncer:
-        image: edoburu/pgbouncer@sha256:4c1ca296ef525f108f5d3552cc337c0c09587cf8dae7f0067fd93349e47dc1cd
-        env:
-          DB_HOST: postgres
-          DB_USER: postgres
-          DB_PASSWORD: unused
-          AUTH_TYPE: trust
-          POOL_MODE: transaction
-          DEFAULT_POOL_SIZE: "1"
-          LISTEN_PORT: "6432"
-        ports:
-          - 6432:6432
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -171,6 +156,23 @@ jobs:
             sleep 2
           done
           docker logs --tail 50 aegis-test-keycloak
+          exit 1
+
+      # PgBouncer in front of the PostgreSQL service, in transaction pooling
+      # mode as the deployment runs it, with one server connection, for the
+      # tests of two processes migrating at once. Built here from
+      # docker/Dockerfile.pgbouncer-ci, on a public.ecr.aws base, because a
+      # service container cannot be a locally built image and no CI image
+      # is pulled from docker.io (scripts/ci/base-images.sh).
+      - name: Start PgBouncer
+        run: |
+          docker build -q -t aegis-pgbouncer-ci -f aegis-orchestrator/docker/Dockerfile.pgbouncer-ci aegis-orchestrator/docker
+          docker run -d --name aegis-test-pgbouncer --network host aegis-pgbouncer-ci
+          for i in $(seq 1 30); do
+            if (exec 3<>/dev/tcp/127.0.0.1/6432) 2>/dev/null; then exit 0; fi
+            sleep 1
+          done
+          docker logs --tail 50 aegis-test-pgbouncer
           exit 1
 
       - name: Run tests

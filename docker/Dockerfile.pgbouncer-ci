@@ -1,0 +1,44 @@
+# PgBouncer for CI's Test job, in front of the job's PostgreSQL service:
+# transaction pooling with one server connection, as the deployment pools
+# (PlanetScale's 6432), for the tests of two processes migrating at once
+# (AEGIS_TEST_PGBOUNCER_URL). It replaces the Docker Hub image
+# edoburu/pgbouncer, which public.ecr.aws does not serve: no CI image is
+# pulled from docker.io (scripts/ci/base-images.sh), so the job builds this
+# one from Alpine's pgbouncer package and runs it with host networking.
+#
+# The settings are edoburu's with the job's environment (DB_USER postgres,
+# AUTH_TYPE trust, POOL_MODE transaction, DEFAULT_POOL_SIZE 1, LISTEN_PORT
+# 6432), and its default of ignoring the extra_float_digits startup
+# parameter, which sqlx sends.
+#
+# Build (the image needs nothing from the context):
+#   docker build -f aegis-orchestrator/docker/Dockerfile.pgbouncer-ci -t aegis-pgbouncer-ci .
+# Run, with the PostgreSQL to pool at 127.0.0.1:5432:
+#   docker run -d --network host aegis-pgbouncer-ci
+
+FROM public.ecr.aws/docker/library/alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+
+# PgBouncer refuses to run as root; the package makes no user of its own.
+RUN apk add --no-cache pgbouncer \
+    && adduser -S -D -H -s /sbin/nologin pgbouncer \
+    && mkdir -p /etc/pgbouncer \
+    && printf '%s\n' \
+        '[databases]' \
+        '* = host=127.0.0.1 port=5432 user=postgres' \
+        '' \
+        '[pgbouncer]' \
+        'listen_addr = 0.0.0.0' \
+        'listen_port = 6432' \
+        'auth_type = trust' \
+        'auth_file = /etc/pgbouncer/userlist.txt' \
+        'admin_users = postgres' \
+        'pool_mode = transaction' \
+        'default_pool_size = 1' \
+        'ignore_startup_parameters = extra_float_digits' \
+        > /etc/pgbouncer/pgbouncer.ini \
+    && printf '"postgres" ""\n' > /etc/pgbouncer/userlist.txt \
+    && chown -R pgbouncer /etc/pgbouncer
+
+USER pgbouncer
+EXPOSE 6432
+CMD ["pgbouncer", "/etc/pgbouncer/pgbouncer.ini"]
