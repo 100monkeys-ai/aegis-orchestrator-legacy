@@ -174,27 +174,138 @@ impl StimulusRouter {
         person: &UserIdentity,
         request: StimulusRequest,
     ) -> Result<StimulusAnswer, StimulusRefusal> {
-        let _ = (
-            tenant,
-            person,
-            request,
-            &self.receipts,
-            &self.workflows,
-            &self.web_origin,
-        );
-        Err(StimulusRefusal::new(501, "not_routed", "not routed"))
+        validate(&request)?;
+        if request.content.proposed {
+            return Err(StimulusRefusal::new(
+                422,
+                "proposed_run_not_supported",
+                PROPOSED_RUN_REASON,
+            ));
+        }
+        let key = ReceiptKey {
+            tenant_id: tenant.clone(),
+            source: request.source.clone(),
+            idempotency_key: request.idempotency_key.clone(),
+        };
+        let stimulus_id = StimulusId::new();
+        match self
+            .receipts
+            .reserve(&key, stimulus_id)
+            .await
+            .map_err(unavailable)?
+        {
+            Reservation::Held {
+                stimulus_id,
+                workflow_execution_id: Some(execution),
+            } => {
+                return Ok(StimulusAnswer::Repeated(
+                    self.receipt(stimulus_id, execution),
+                ));
+            }
+            Reservation::Held { .. } => {
+                return Err(StimulusRefusal::new(
+                    409,
+                    "in_flight",
+                    "A stimulus with this idempotency key is still starting its run. Send it again in a moment.",
+                ));
+            }
+            Reservation::Fresh => {}
+        }
+        let (name, version) = request.workflow_and_version();
+        let input = serde_json::json!({
+            "event": request.content.event,
+            "input": request.content.input,
+            "trees": request.content.trees,
+        });
+        let started = match self
+            .workflows
+            .start_execution_for_tenant(
+                tenant,
+                start_request(name, version, tenant, input),
+                Some(person),
+            )
+            .await
+        {
+            Ok(started) => started,
+            Err(e) => {
+                if let Err(released) = self.receipts.release(&key).await {
+                    tracing::warn!(error = %released, "could not let a stimulus key go");
+                }
+                return Err(StimulusRefusal::new(
+                    422,
+                    "workflow_not_started",
+                    format!(
+                        "The workflow '{}' was not started: {e}",
+                        request.route.workflow
+                    ),
+                ));
+            }
+        };
+        if let Err(e) = self.receipts.complete(&key, &started.execution_id).await {
+            tracing::warn!(error = %e, execution = %started.execution_id,
+                "a stimulus started its run but its receipt was not completed");
+        }
+        Ok(StimulusAnswer::Accepted(
+            self.receipt(stimulus_id, started.execution_id),
+        ))
+    }
+
+    fn receipt(&self, stimulus_id: StimulusId, workflow_execution_id: String) -> StimulusReceipt {
+        let html_url = self.web_origin.as_ref().map(|origin| {
+            format!(
+                "{}/dashboard/executions/{workflow_execution_id}?type=workflow",
+                origin.trim_end_matches('/')
+            )
+        });
+        StimulusReceipt {
+            stimulus_id,
+            workflow_execution_id,
+            html_url,
+        }
     }
 }
+
+/// A source is lowercase letters, digits and `-`; a key is 1 to 128
+/// characters; a route names a workflow.
+fn validate(request: &StimulusRequest) -> Result<(), StimulusRefusal> {
+    let invalid = |reason: &str| Err(StimulusRefusal::new(400, "invalid_stimulus", reason));
+    let source = &request.source;
+    if source.is_empty()
+        || source.len() > 64
+        || !source
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return invalid("`source` must be 1 to 64 lowercase letters, digits and '-'.");
+    }
+    let key = &request.idempotency_key;
+    if key.is_empty() || key.chars().count() > MAX_IDEMPOTENCY_KEY_LEN {
+        return invalid("`idempotency_key` must be 1 to 128 characters.");
+    }
+    let (name, version) = request.workflow_and_version();
+    if name.trim().is_empty() || version.is_some_and(|v| v.trim().is_empty()) {
+        return invalid("`route.workflow` must name a workflow: `<name>` or `<name>@<version>`.");
+    }
+    Ok(())
+}
+
+fn unavailable(e: anyhow::Error) -> StimulusRefusal {
+    tracing::warn!(error = %e, "the stimulus receipts could not be read");
+    StimulusRefusal::new(
+        503,
+        "receipts_unavailable",
+        "The stimulus was not accepted: its idempotency key could not be checked. Send it again.",
+    )
+}
+
+/// A receipt held in memory: its stimulus, its run once started, and when
+/// it was received.
+type HeldReceipt = (StimulusId, Option<String>, chrono::DateTime<chrono::Utc>);
 
 /// Receipts held in memory, for a node with no database and for tests.
 #[derive(Default)]
 pub struct InMemoryStimulusReceipts {
-    held: tokio::sync::Mutex<
-        std::collections::HashMap<
-            ReceiptKey,
-            (StimulusId, Option<String>, chrono::DateTime<chrono::Utc>),
-        >,
-    >,
+    held: tokio::sync::Mutex<std::collections::HashMap<ReceiptKey, HeldReceipt>>,
 }
 
 impl InMemoryStimulusReceipts {
@@ -240,11 +351,6 @@ impl StimulusReceipts for InMemoryStimulusReceipts {
     }
 }
 
-#[cfg(test)]
-#[path = "stimulus_router_tests.rs"]
-mod tests;
-
-// Keeps the request type's builder in one place for the handler and tests.
 impl StimulusRequest {
     /// Splits `route.workflow` into its name and optional version.
     pub fn workflow_and_version(&self) -> (&str, Option<&str>) {
@@ -255,7 +361,6 @@ impl StimulusRequest {
     }
 }
 
-#[allow(dead_code)]
 fn start_request(
     name: &str,
     version: Option<&str>,
@@ -272,3 +377,7 @@ fn start_request(
         intent: None,
     }
 }
+
+#[cfg(test)]
+#[path = "stimulus_router_tests.rs"]
+mod tests;

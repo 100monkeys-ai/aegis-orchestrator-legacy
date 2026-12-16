@@ -24,22 +24,74 @@ impl PostgresStimulusReceipts {
 
 #[async_trait]
 impl StimulusReceipts for PostgresStimulusReceipts {
+    /// One statement: insert the key, or take over a row past its 24 hours;
+    /// a row inside them is left as it is and read back.
     async fn reserve(
         &self,
         key: &ReceiptKey,
         stimulus_id: StimulusId,
     ) -> anyhow::Result<Reservation> {
-        let _ = (key, stimulus_id, &self.pool, RECEIPT_TTL_HOURS);
-        anyhow::bail!("stimulus receipts are not stored")
+        let taken: Option<(uuid::Uuid,)> = sqlx::query_as(
+            "INSERT INTO stimulus_receipts \
+               (tenant_id, source, idempotency_key, stimulus_id, workflow_execution_id, received_at) \
+             VALUES ($1, $2, $3, $4, NULL, now()) \
+             ON CONFLICT (tenant_id, source, idempotency_key) DO UPDATE \
+               SET stimulus_id = EXCLUDED.stimulus_id, \
+                   workflow_execution_id = NULL, \
+                   received_at = EXCLUDED.received_at \
+               WHERE stimulus_receipts.received_at <= now() - make_interval(hours => $5) \
+             RETURNING stimulus_id",
+        )
+        .bind(key.tenant_id.as_str())
+        .bind(&key.source)
+        .bind(&key.idempotency_key)
+        .bind(stimulus_id.0)
+        .bind(RECEIPT_TTL_HOURS as i32)
+        .fetch_optional(&self.pool)
+        .await?;
+        if taken.is_some() {
+            return Ok(Reservation::Fresh);
+        }
+        let (held, execution): (uuid::Uuid, Option<String>) = sqlx::query_as(
+            "SELECT stimulus_id, workflow_execution_id FROM stimulus_receipts \
+             WHERE tenant_id = $1 AND source = $2 AND idempotency_key = $3",
+        )
+        .bind(key.tenant_id.as_str())
+        .bind(&key.source)
+        .bind(&key.idempotency_key)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(Reservation::Held {
+            stimulus_id: StimulusId(held),
+            workflow_execution_id: execution,
+        })
     }
 
     async fn complete(&self, key: &ReceiptKey, workflow_execution_id: &str) -> anyhow::Result<()> {
-        let _ = (key, workflow_execution_id);
-        anyhow::bail!("stimulus receipts are not stored")
+        sqlx::query(
+            "UPDATE stimulus_receipts SET workflow_execution_id = $4 \
+             WHERE tenant_id = $1 AND source = $2 AND idempotency_key = $3",
+        )
+        .bind(key.tenant_id.as_str())
+        .bind(&key.source)
+        .bind(&key.idempotency_key)
+        .bind(workflow_execution_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn release(&self, key: &ReceiptKey) -> anyhow::Result<()> {
-        let _ = key;
-        anyhow::bail!("stimulus receipts are not stored")
+        sqlx::query(
+            "DELETE FROM stimulus_receipts \
+             WHERE tenant_id = $1 AND source = $2 AND idempotency_key = $3 \
+               AND workflow_execution_id IS NULL",
+        )
+        .bind(key.tenant_id.as_str())
+        .bind(&key.source)
+        .bind(&key.idempotency_key)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 }
