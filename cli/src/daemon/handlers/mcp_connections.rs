@@ -736,3 +736,7 @@ pub(crate) async fn purge_realms(
 #[cfg(test)]
 #[path = "mcp_connections_tests.rs"]
 mod mcp_connections_tests;
+
+#[cfg(test)]
+#[path = "connection_notes_tests.rs"]
+mod connection_notes_tests;

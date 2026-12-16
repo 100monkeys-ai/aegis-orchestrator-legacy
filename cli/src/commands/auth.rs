@@ -516,3 +516,7 @@ mod tests {
         assert!(Cli::try_parse_from(["aegis", "login", "--api-key=aegis_x"]).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "auth_note_tests.rs"]
+mod auth_note_tests;
