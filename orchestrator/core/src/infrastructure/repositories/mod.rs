@@ -58,6 +58,7 @@ pub mod postgres_canvas;
 pub mod postgres_credential;
 pub mod postgres_execution;
 pub mod postgres_git_repo;
+pub mod postgres_global_scope_audit;
 pub mod postgres_goal;
 pub mod postgres_host_apply;
 pub mod postgres_host_state;
@@ -68,6 +69,7 @@ pub mod postgres_provider_state;
 pub mod postgres_realm;
 pub mod postgres_schedule;
 pub mod postgres_script;
+pub mod postgres_stimulus_receipts;
 pub mod postgres_storage_event;
 pub mod postgres_team;
 pub mod postgres_tenant;
@@ -88,6 +90,7 @@ pub use postgres_script::PostgresScriptRepository;
 pub use postgres_team::{PgMembershipRepository, PgTeamInvitationRepository, PgTeamRepository};
 pub mod postgres_workflow;
 pub mod postgres_workflow_execution;
+pub mod postgres_workload_identity;
 #[cfg(test)]
 pub(crate) mod test_db;
 
@@ -241,18 +244,6 @@ impl AgentRepository for InMemoryAgentRepository {
         Ok(result)
     }
 
-    async fn delete_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        id: AgentId,
-    ) -> Result<(), RepositoryError> {
-        let mut agents = self.agents.write().unwrap();
-        if let Some(tenant_agents) = agents.get_mut(tenant_id) {
-            tenant_agents.remove(&id);
-        }
-        Ok(())
-    }
-
     async fn list_versions_for_tenant(
         &self,
         _tenant_id: &TenantId,
@@ -373,6 +364,24 @@ use crate::domain::agent::AgentManifest;
 
 #[async_trait]
 impl AgentLifecycleService for InMemoryAgentRepository {
+    async fn list_agent_versions_by_name(
+        &self,
+        _: &crate::domain::tenant::TenantId,
+        _: &str,
+    ) -> anyhow::Result<Vec<crate::domain::agent::Agent>> {
+        Ok(Vec::new())
+    }
+
+    async fn change_agent_status(
+        &self,
+        _: &crate::domain::tenant::TenantId,
+        _: &str,
+        _: Option<&str>,
+        _: crate::domain::agent::AgentStatus,
+    ) -> anyhow::Result<crate::domain::repository::StatusChange<crate::domain::agent::Agent>> {
+        Ok(crate::domain::repository::StatusChange::NotFound)
+    }
+
     async fn deploy_agent_for_tenant(
         &self,
         tenant_id: &TenantId,
@@ -447,16 +456,6 @@ impl AgentLifecycleService for InMemoryAgentRepository {
         self.save_for_tenant(tenant_id, &agent)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to update agent: {e}"))
-    }
-
-    async fn delete_agent_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        id: AgentId,
-    ) -> anyhow::Result<()> {
-        self.delete_for_tenant(tenant_id, id)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to delete agent: {e}"))
     }
 
     async fn list_agents_for_tenant(&self, tenant_id: &TenantId) -> anyhow::Result<Vec<Agent>> {
@@ -1045,18 +1044,6 @@ impl WorkflowRepository for InMemoryWorkflowRepository {
         }
         Ok(None)
     }
-
-    async fn delete_for_tenant(
-        &self,
-        tenant_id: &TenantId,
-        id: WorkflowId,
-    ) -> Result<(), RepositoryError> {
-        let mut workflows = self.workflows.write().unwrap();
-        if let Some(tenant_workflows) = workflows.get_mut(tenant_id) {
-            tenant_workflows.remove(&id);
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone)]
@@ -1604,10 +1591,6 @@ mod tests {
             .await
             .unwrap();
         assert!(result.is_none());
-
-        // Test deleting non-existent agent (should not error)
-        let delete_result = repo.delete_for_tenant(&tenant, non_existent_id).await;
-        assert!(delete_result.is_ok());
     }
 
     #[tokio::test]
@@ -1774,6 +1757,7 @@ mod tests {
             started_at: chrono::DateTime::from_timestamp(started_secs, 0).unwrap(),
             last_transition_at: chrono::DateTime::from_timestamp(started_secs, 0).unwrap(),
             initiating_user_sub: None,
+            initiating_identity_kind: None,
         }
     }
 

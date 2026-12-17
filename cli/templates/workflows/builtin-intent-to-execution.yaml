@@ -54,7 +54,7 @@ metadata:
       container_image:
         type: string
         description: OCI container image used to execute the generated code
-        default: python:3.12-slim
+        default: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
       inputs:
         type: object
         description: Named input values embedded into the generated code
@@ -168,16 +168,19 @@ spec:
           target: EXECUTION_FAILED
 
     WRITE_FAILED:
-      kind: System
-      command: "echo 'Pipeline failed at WRITE_CODE'"
+      kind: Action
+      action: update_blackboard
+      args:
+        failed_at: "WRITE_CODE"
       transitions: []
 
     EXECUTION_FAILED:
-      kind: System
+      kind: Action
+      action: update_blackboard
       max_state_visits: 2
-      command: 'echo "Pipeline failed at EXECUTE_CODE, exit_code=$EXIT_CODE"'
-      env:
-        EXIT_CODE: "{{blackboard.EXECUTE_CODE.output.exit_code}}"
+      args:
+        failed_at: "EXECUTE_CODE"
+        exit_code: "{{blackboard.EXECUTE_CODE.output.exit_code}}"
       transitions:
         - condition: on_success
           target: WRITE_CODE

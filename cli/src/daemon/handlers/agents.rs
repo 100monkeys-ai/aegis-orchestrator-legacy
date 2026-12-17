@@ -14,15 +14,17 @@ use uuid::Uuid;
 
 use aegis_orchestrator_core::application::agent::AgentLifecycleService;
 use aegis_orchestrator_core::application::execution::ExecutionService;
-use aegis_orchestrator_core::application::scope_requester::ScopeChangeRequester;
 use aegis_orchestrator_core::domain::agent::{AgentId, AgentScope};
 use aegis_orchestrator_core::domain::execution::ExecutionInput;
-use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
+use aegis_orchestrator_core::domain::global_scope::{
+    append_after_write, GlobalScopeAction, GlobalScopeAuditRow,
+};
+use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 
 use crate::daemon::handlers::{
-    is_operator, tenant_id_from_identity, tenant_id_from_request, TENANT_DELEGATION_HEADER,
+    is_operator, tenant_for_request, tenant_id_from_request, TENANT_DELEGATION_HEADER,
 };
 use crate::daemon::state::AppState;
 
@@ -133,10 +135,28 @@ fn manifest_refusing_spec_schedule(
     })
 }
 
+/// The tenant an agent request acts in: the team workspace the tenant
+/// middleware admitted for the request (`workspace`, from `X-Tenant-Id`),
+/// which it admits only for an active member of the team and refuses for
+/// anyone else (ADR-111); otherwise the caller's own tenant, with a service
+/// account's `X-Tenant-Id` delegation honoured (ADR-100). Without the team,
+/// `aegis agent deploy --workspace <team>` landed in the person's own tenant.
+pub(crate) fn agent_request_tenant(
+    identity: Option<&UserIdentity>,
+    workspace: Option<&TenantId>,
+    delegation: Option<&str>,
+) -> TenantId {
+    match workspace {
+        Some(team) if team.is_team() => team.clone(),
+        _ => tenant_id_from_request(identity, delegation),
+    }
+}
+
 pub(crate) async fn deploy_agent_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<DeployAgentQuery>,
     Json(raw): Json<serde_json::Value>,
@@ -158,12 +178,17 @@ pub(crate) async fn deploy_agent_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
+    let tenant_id = agent_request_tenant(
+        identity.as_ref().map(|e| &e.0),
+        workspace.as_ref().map(|w| &w.0),
+        delegation,
+    );
 
-    let agent_scope = match query.scope.as_deref() {
-        Some("global") => AgentScope::Global,
-        _ => AgentScope::Tenant,
-    };
+    let agent_scope = deploy_scope(query.scope.as_deref(), identity.as_ref().map(|e| &e.0))?;
+    let audited = (
+        manifest.metadata.name.clone(),
+        manifest.metadata.version.clone(),
+    );
 
     super::refuse_definition_profile(
         &state,
@@ -186,12 +211,27 @@ pub(crate) async fn deploy_agent_handler(
             &effective_tenant_id,
             manifest,
             query.force,
-            agent_scope,
+            agent_scope.clone(),
             identity.as_ref().map(|e| &e.0),
         )
         .await
     {
-        Ok(id) => Ok((StatusCode::OK, Json(serde_json::json!({"agent_id": id.0})))),
+        Ok(id) => {
+            if matches!(agent_scope, AgentScope::Global) {
+                append_after_write(
+                    state.global_scope_audit.as_ref(),
+                    global_agent_audit_row(
+                        identity.as_ref().map(|e| &e.0),
+                        GlobalScopeAction::AgentRegister,
+                        &audited.0,
+                        &audited.1,
+                        query.force,
+                    ),
+                )
+                .await;
+            }
+            Ok((StatusCode::OK, Json(serde_json::json!({"agent_id": id.0}))))
+        }
         Err(e) => Ok((
             agent_write_refusal_status(&e),
             Json(serde_json::json!({"error": e.to_string()})),
@@ -214,10 +254,27 @@ fn agent_write_refusal_status(error: &anyhow::Error) -> StatusCode {
     }
 }
 
+/// The context a REST execute starts in: the caller's (ADR-083). A request
+/// with no identity is answered 401 (AEGIS security-audits/015, A).
+fn execute_security_context(
+    identity: Option<&UserIdentity>,
+) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
+    identity
+        .map(|identity| identity.to_security_context_name())
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({"error": "an execution needs an authenticated caller"})),
+            )
+        })
+}
+
 pub(crate) async fn execute_agent_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
-    identity: Option<Extension<UserIdentity>>,
+    // The caller and the team workspace the tenant middleware admitted, as
+    // one extractor so the handler stays within seven arguments.
+    (identity, workspace): (Option<Extension<UserIdentity>>, Option<Extension<TenantId>>),
     headers: HeaderMap,
     Path(agent_id): Path<Uuid>,
     Query(query): Query<ExecuteAgentQuery>,
@@ -227,7 +284,11 @@ pub(crate) async fn execute_agent_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
+    let tenant_id = agent_request_tenant(
+        identity.as_ref().map(|e| &e.0),
+        workspace.as_ref().map(|w| &w.0),
+        delegation,
+    );
 
     // If a version query parameter is provided, verify the agent's manifest version matches
     if let Some(ref requested_version) = query.version {
@@ -285,10 +346,7 @@ pub(crate) async fn execute_agent_handler(
     };
 
     // ADR-083: derive security context from authenticated identity
-    let security_context_name = identity
-        .as_ref()
-        .map(|ext| ext.0.to_security_context_name())
-        .unwrap_or_else(|| "aegis-system-operator".to_string());
+    let security_context_name = execute_security_context(identity.as_ref().map(|ext| &ext.0))?;
 
     match state
         .execution_service
@@ -348,6 +406,7 @@ pub(crate) async fn stream_agent_events_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     Path(agent_id): Path<Uuid>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> axum::response::Response {
@@ -357,7 +416,10 @@ pub(crate) async fn stream_agent_events_handler(
     let follow = params.get("follow").map(|v| v != "false").unwrap_or(false);
     let verbose = params.get("verbose").map(|v| v == "true").unwrap_or(false);
     let aid = aegis_orchestrator_core::domain::agent::AgentId(agent_id);
-    let tenant_id = tenant_id_from_identity(identity.as_ref().map(|identity| &identity.0));
+    let tenant_id = tenant_for_request(
+        identity.as_ref().map(|identity| &identity.0),
+        workspace.as_ref().map(|w| &w.0),
+    );
     let activity_service = state.correlated_activity_stream_service.clone();
 
     let stream = async_stream::stream! {
@@ -394,6 +456,7 @@ pub(crate) async fn list_agents_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<ListAgentsQuery>,
 ) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
@@ -402,7 +465,8 @@ pub(crate) async fn list_agents_handler(
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
     let identity_ref = identity.as_ref().map(|e| &e.0);
-    let tenant_id = tenant_id_from_request(identity_ref, delegation);
+    let tenant_id =
+        agent_request_tenant(identity_ref, workspace.as_ref().map(|w| &w.0), delegation);
 
     // Operator cross-tenant aggregation (ADR-097): when the caller is an
     // operator and no explicit `?scope=global` filter is supplied, return
@@ -503,116 +567,55 @@ pub(crate) async fn list_agents_handler(
     }
 }
 
-pub(crate) async fn delete_agent_handler(
-    State(state): State<Arc<AppState>>,
-    scope_guard: ScopeGuard,
-    identity: Option<Extension<UserIdentity>>,
-    headers: HeaderMap,
-    Path(agent_id): Path<Uuid>,
-) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
-    scope_guard.require("agent:delete")?;
-    let delegation = headers
-        .get(TENANT_DELEGATION_HEADER)
-        .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
-
-    // Check scope authorization before deleting
-    let aid = AgentId(agent_id);
-    match state
-        .agent_service
-        .get_agent_for_tenant(&tenant_id, aid)
-        .await
-    {
-        Ok(agent) => {
-            let roles = build_roles(&identity);
-            let authorized = agent_admin_authorized(&agent.scope, &roles);
-
-            if !authorized {
-                // Audit 002 §4.37.7 — for Global-scope agents, an unauthorised
-                // tenant user cannot prove the agent exists by probing the
-                // delete endpoint. Returning 403 leaks the existence of the
-                // Global agent (the only branch that returns 404 is "agent
-                // not visible to this tenant"). Collapse the unauthorised
-                // case into the same 404 the lookup path returns so an
-                // attacker cannot distinguish "exists but I can't touch it"
-                // from "doesn't exist".
-                tracing::warn!(
-                    agent_id = %agent_id,
-                    scope = ?agent.scope,
-                    "rejected delete on Global agent without operator/admin role; surfacing as 404"
-                );
-                return Ok((
-                    StatusCode::NOT_FOUND,
-                    Json(serde_json::json!({"error": "Agent not found"})),
-                ));
-            }
-
-            match state
-                .agent_service
-                .delete_agent_for_tenant(&tenant_id, aid)
-                .await
-            {
-                Ok(_) => Ok((StatusCode::OK, Json(serde_json::json!({"success": true})))),
-                Err(e) => Ok((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": e.to_string()})),
-                )),
-            }
-        }
-        Err(_) => Ok((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Agent not found"})),
-        )),
-    }
-}
-
-/// Audit 002 §4.37.7 — decide whether `roles` are sufficient to administer an
-/// agent of the given `scope`. Pure function so the policy can be unit-tested
-/// without spinning up the full handler. A `Tenant`-scoped agent is always
-/// administrable by the caller (tenant isolation already enforced upstream by
-/// `get_agent_for_tenant`); a `Global` agent requires `aegis:operator` or
-/// `aegis:admin`.
-fn agent_admin_authorized(scope: &AgentScope, roles: &[String]) -> bool {
+/// Audit 002 §4.37.7 — whether the caller may update an agent of
+/// `scope`. A `Tenant`-scoped agent is the caller's own (tenant isolation is
+/// enforced upstream by `get_agent_for_tenant`); a `Global` agent is an
+/// operator's alone (AEGIS security-audits/020): a service account, a tenant
+/// user, a consumer and a request with no identity are each refused, and the
+/// caller folds the refusal into the 404 of a missing agent.
+fn agent_admin_authorized(scope: &AgentScope, identity: Option<&UserIdentity>) -> bool {
     match scope {
-        AgentScope::Global => roles
-            .iter()
-            .any(|r| r == "aegis:operator" || r == "aegis:admin"),
+        AgentScope::Global => super::is_operator(identity),
         AgentScope::Tenant => true,
     }
 }
 
-/// Build the list of roles asserted by the request's authenticated identity.
-///
-/// SECURITY (audit 4.36, BC-13): when identity is absent — i.e. a route was
-/// reached without identity middleware attaching a `UserIdentity` — this
-/// function MUST return an empty role set. Any caller that gates an
-/// operator-tier action must therefore fail closed against the empty set.
-/// Defaulting to `aegis:operator` (the prior behavior) silently grants
-/// operator privileges to any misconfigured route and is a privilege-
-/// escalation surface.
-fn build_roles(identity: &Option<Extension<UserIdentity>>) -> Vec<String> {
-    let Some(ext) = identity.as_ref() else {
-        // Fail closed. The absence of an identity extension is a
-        // configuration anomaly worth surfacing in logs, but it MUST NOT
-        // grant any roles.
-        tracing::warn!(
-            "build_roles called without identity extension; returning empty role set \
-             (route is missing identity middleware or token validation failed silently)"
-        );
-        return Vec::new();
-    };
-    match &ext.0.identity_kind {
-        IdentityKind::Operator { aegis_role } => vec![aegis_role.as_claim_str().to_string()],
-        IdentityKind::ServiceAccount { .. } => vec!["aegis:operator".to_string()],
-        IdentityKind::TenantUser { .. } => vec!["tenant:admin".to_string()],
-        IdentityKind::ConsumerUser { .. } => vec!["user".to_string()],
+/// The scope a deploy writes: `scope=global` writes the platform-wide agent,
+/// an operator's alone (AEGIS security-audits/020).
+fn deploy_scope(
+    scope: Option<&str>,
+    identity: Option<&UserIdentity>,
+) -> Result<AgentScope, (StatusCode, Json<serde_json::Value>)> {
+    if scope == Some("global") {
+        super::refuse_global_write(true, identity)?;
+        return Ok(AgentScope::Global);
     }
+    Ok(AgentScope::Tenant)
+}
+
+/// The audit row of a write to a global agent (AEGIS security-audits/020).
+fn global_agent_audit_row(
+    identity: Option<&UserIdentity>,
+    action: GlobalScopeAction,
+    name: &str,
+    version: &str,
+    force: bool,
+) -> GlobalScopeAuditRow {
+    GlobalScopeAuditRow::agent(
+        identity.map(|i| i.sub.clone()).unwrap_or_default(),
+        action,
+        name,
+        version,
+        force,
+        None,
+    )
 }
 
 pub(crate) async fn get_agent_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
@@ -621,7 +624,8 @@ pub(crate) async fn get_agent_handler(
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
     let identity_ref = identity.as_ref().map(|e| &e.0);
-    let tenant_id = tenant_id_from_request(identity_ref, delegation);
+    let tenant_id =
+        agent_request_tenant(identity_ref, workspace.as_ref().map(|w| &w.0), delegation);
     let agent_result = if is_operator(identity_ref) {
         // Operator cross-tenant fetch (ADR-097). Returns the agent regardless
         // of which tenant owns it; projection includes `tenant_id`.
@@ -676,6 +680,7 @@ pub(crate) async fn list_agent_versions_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     Path(agent_id): Path<Uuid>,
 ) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
@@ -683,7 +688,11 @@ pub(crate) async fn list_agent_versions_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
+    let tenant_id = agent_request_tenant(
+        identity.as_ref().map(|e| &e.0),
+        workspace.as_ref().map(|w| &w.0),
+        delegation,
+    );
     match state
         .agent_service
         .list_versions_for_tenant(&tenant_id, AgentId(agent_id))
@@ -709,6 +718,7 @@ pub(crate) async fn set_agent_status_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     Path(id_or_name): Path<String>,
     Json(body): Json<crate::daemon::handlers::workflows::SetStatusBody>,
@@ -730,7 +740,11 @@ pub(crate) async fn set_agent_status_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
+    let tenant_id = agent_request_tenant(
+        identity.as_ref().map(|e| &e.0),
+        workspace.as_ref().map(|w| &w.0),
+        delegation,
+    );
     match state
         .agent_service
         .change_agent_status(&tenant_id, &id_or_name, body.version.as_deref(), status)
@@ -770,6 +784,7 @@ pub(crate) async fn lookup_agent_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<impl IntoResponse, (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
@@ -777,7 +792,11 @@ pub(crate) async fn lookup_agent_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
+    let tenant_id = agent_request_tenant(
+        identity.as_ref().map(|e| &e.0),
+        workspace.as_ref().map(|w| &w.0),
+        delegation,
+    );
     match state
         .agent_service
         .lookup_agent_visible_for_tenant(&tenant_id, &name)
@@ -800,6 +819,7 @@ pub(crate) async fn update_agent_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     Path(agent_id): Path<Uuid>,
     Json(raw): Json<serde_json::Value>,
@@ -821,7 +841,11 @@ pub(crate) async fn update_agent_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
+    let tenant_id = agent_request_tenant(
+        identity.as_ref().map(|e| &e.0),
+        workspace.as_ref().map(|w| &w.0),
+        delegation,
+    );
     let aid = AgentId(agent_id);
 
     // Load agent to check scope authorization
@@ -831,11 +855,10 @@ pub(crate) async fn update_agent_handler(
         .await
     {
         Ok(agent) => {
-            let roles = build_roles(&identity);
-            let authorized = agent_admin_authorized(&agent.scope, &roles);
+            let authorized = agent_admin_authorized(&agent.scope, identity.as_ref().map(|e| &e.0));
 
             if !authorized {
-                // Audit 002 §4.37.7 — same info-leak fix as `delete_agent_handler`.
+                // Audit 002 §4.37.7 — an unauthorised caller cannot prove a Global agent exists.
                 // Collapse 403-on-Global to 404 so the existence of a Global
                 // agent cannot be probed by an unauthorised tenant.
                 tracing::warn!(
@@ -861,14 +884,34 @@ pub(crate) async fn update_agent_handler(
                 return Ok(refusal.into_response());
             }
 
+            let audited = (
+                manifest.metadata.name.clone(),
+                manifest.metadata.version.clone(),
+            );
             match state
                 .agent_service
                 .update_agent_for_tenant(&tenant_id, aid, manifest)
                 .await
             {
-                Ok(_) => Ok(
-                    (StatusCode::OK, Json(serde_json::json!({"success": true}))).into_response()
-                ),
+                Ok(_) => {
+                    if matches!(agent.scope, AgentScope::Global) {
+                        append_after_write(
+                            state.global_scope_audit.as_ref(),
+                            global_agent_audit_row(
+                                identity.as_ref().map(|e| &e.0),
+                                GlobalScopeAction::AgentUpdate,
+                                &audited.0,
+                                &audited.1,
+                                false,
+                            ),
+                        )
+                        .await;
+                    }
+                    Ok(
+                        (StatusCode::OK, Json(serde_json::json!({"success": true})))
+                            .into_response(),
+                    )
+                }
                 Err(e) => Ok((
                     agent_write_refusal_status(&e),
                     Json(serde_json::json!({"error": e.to_string()})),
@@ -889,6 +932,7 @@ pub(crate) async fn update_agent_scope_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     Path(agent_id): Path<Uuid>,
     Json(body): Json<serde_json::Value>,
@@ -899,14 +943,11 @@ pub(crate) async fn update_agent_scope_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
-    let user_id = identity
-        .as_ref()
-        .map(|ext| ext.0.sub.clone())
-        .unwrap_or_default();
-
-    let roles = build_roles(&identity);
-
+    let tenant_id = agent_request_tenant(
+        identity.as_ref().map(|e| &e.0),
+        workspace.as_ref().map(|w| &w.0),
+        delegation,
+    );
     // Parse target_scope from body
     let target_scope_str = match body.get("target_scope").and_then(|v| v.as_str()) {
         Some(s) => s.to_string(),
@@ -931,12 +972,12 @@ pub(crate) async fn update_agent_scope_handler(
         }
     };
 
+    // Every scope change is to or from global: an operator's alone (AEGIS
+    // security-audits/020).
+    super::refuse_global_write(true, identity.as_ref().map(|e| &e.0))?;
+
     let aid = AgentId(agent_id);
-    let requester = ScopeChangeRequester {
-        user_id,
-        roles,
-        tenant_id,
-    };
+    let requester = super::scope_change_requester(identity.as_ref().map(|e| &e.0), tenant_id);
 
     match state
         .agent_scope_service
@@ -980,18 +1021,47 @@ pub(crate) async fn update_agent_scope_handler(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use aegis_orchestrator_core::domain::iam::AegisRole;
+#[path = "agents_team_tests.rs"]
+mod agents_team_tests;
 
-    /// Audit finding 4.36 (BC-13 / BC-1) regression test.
-    ///
-    /// `build_roles` previously returned `vec!["aegis:operator"]` when the
-    /// `Option<Extension<UserIdentity>>` was `None`. That meant any route
-    /// that reached this function without identity middleware silently
-    /// granted operator privileges. After the fix, missing identity MUST
-    /// resolve to the empty role set, and any operator-tier check must
-    /// fail closed against it.
+#[cfg(test)]
+mod tests {
+    /// AEGIS security-audits/015, A: an execute with no identity is
+    /// answered 401, never started in the operator's context.
+    #[test]
+    fn execute_without_identity_is_refused_401() {
+        let (status, _) = super::execute_security_context(None)
+            .expect_err("an execute with no identity is refused");
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    /// AEGIS security-audits/015, A: a consumer's execute still starts in
+    /// its tier's context.
+    #[test]
+    fn execute_with_consumer_identity_still_starts_in_its_tier_context() {
+        use aegis_orchestrator_core::domain::iam::{IdentityKind, ZaruTier};
+        let consumer = UserIdentity {
+            sub: "u-consumer".to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind: IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Pro,
+                tenant_id: aegis_orchestrator_core::domain::tenant::TenantId::consumer(),
+            },
+        };
+        assert_eq!(
+            super::execute_security_context(Some(&consumer)).unwrap(),
+            "zaru-pro"
+        );
+    }
+
+    use super::*;
+    use crate::daemon::handlers::global_scope_identities::{
+        assert_refused, consumer, non_operators, operator,
+    };
+
     /// AEGIS ADR-139 N12: a manifest deployed or updated as JSON that still
     /// carries `spec.schedule` is refused with its sentence, never dropped
     /// unread; one without it deserializes, its `spec.default_schedule` kept.
@@ -1034,67 +1104,65 @@ mod tests {
         );
     }
 
-    #[test]
-    fn build_roles_without_identity_returns_empty_role_set_not_operator() {
-        let roles = build_roles(&None);
-        assert!(
-            roles.is_empty(),
-            "audit 4.36: missing identity MUST yield empty role set, got {:?}",
-            roles
-        );
-        assert!(
-            !roles.iter().any(|r| r == "aegis:operator"),
-            "audit 4.36: missing identity MUST NOT grant aegis:operator (privilege escalation)"
-        );
-    }
-
-    // ─── Audit 002 §4.37.7 — Global-agent existence info-leak ───────────────
+    // ─── Audit 002 §4.37.7 and security-audits/020 — global agents ──────────
     //
-    // The previous code returned 403 FORBIDDEN when a tenant user without
-    // operator/admin role attempted to delete or update a Global-scope
-    // agent. That distinguished "agent exists but you can't touch it" from
-    // "agent doesn't exist", letting an attacker enumerate Global agent ids
-    // by probing for 403s. The fix collapses unauthorised Global access to
-    // 404 NOT_FOUND so the response is indistinguishable from a missing
-    // agent. The pure-function `agent_admin_authorized` carries the policy
-    // so the regression test pins the decision matrix without spinning up
-    // the full HTTP handler.
+    // An unauthorised update or delete of a Global agent answers the 404 of
+    // a missing agent, so its existence cannot be probed. Only an operator
+    // identity is authorised (security-audits/020): a service account, which
+    // was given the role "aegis:operator", is not one, and neither is a
+    // request with no identity (audit 4.36).
 
     #[test]
-    fn agent_admin_authorized_global_requires_operator_or_admin() {
-        // Tenant user with no operator-tier role MUST NOT be able to admin
-        // a Global agent. Caller folds this `false` into a 404 response.
-        assert!(!agent_admin_authorized(&AgentScope::Global, &[]));
-        assert!(!agent_admin_authorized(
-            &AgentScope::Global,
-            &["tenant:admin".to_string()]
-        ));
-        assert!(!agent_admin_authorized(
-            &AgentScope::Global,
-            &["user".to_string()]
-        ));
-
-        // Operator and admin are both allowed.
+    fn a_global_agent_is_updated_or_deleted_by_an_operator_alone() {
+        for who in non_operators() {
+            assert!(
+                !agent_admin_authorized(&AgentScope::Global, who.as_ref()),
+                "{who:?}"
+            );
+        }
         assert!(agent_admin_authorized(
             &AgentScope::Global,
-            &["aegis:operator".to_string()]
-        ));
-        assert!(agent_admin_authorized(
-            &AgentScope::Global,
-            &["aegis:admin".to_string()]
+            Some(&operator())
         ));
     }
 
     #[test]
-    fn agent_admin_authorized_tenant_always_passes_after_isolation_check() {
-        // Tenant-scope agents are gated by tenant isolation in the
-        // repository call; once the agent is loaded for the caller's
-        // tenant, no additional role check is needed.
-        assert!(agent_admin_authorized(&AgentScope::Tenant, &[]));
-        assert!(agent_admin_authorized(
-            &AgentScope::Tenant,
-            &["user".to_string()]
-        ));
+    fn a_tenant_agent_passes_after_the_isolation_check() {
+        for who in non_operators() {
+            assert!(agent_admin_authorized(&AgentScope::Tenant, who.as_ref()));
+        }
+    }
+
+    #[test]
+    fn deploying_with_scope_global_is_refused_to_every_non_operator() {
+        for who in non_operators() {
+            assert_refused(deploy_scope(Some("global"), who.as_ref()).expect_err("refused"));
+        }
+        assert_eq!(
+            deploy_scope(Some("global"), Some(&operator())).expect("an operator"),
+            AgentScope::Global
+        );
+        assert_eq!(
+            deploy_scope(None, Some(&consumer())).expect("own tenant"),
+            AgentScope::Tenant
+        );
+    }
+
+    #[test]
+    fn a_global_agent_write_is_recorded_with_its_writer_version_and_force() {
+        let row = global_agent_audit_row(
+            Some(&operator()),
+            GlobalScopeAction::AgentRegister,
+            "agent-creator-agent",
+            "1.2.0",
+            true,
+        );
+        assert_eq!(row.actor_id, "sub-1");
+        assert_eq!(row.target_resource, "agent:agent-creator-agent@1.2.0");
+        assert_eq!(
+            row.after_state,
+            serde_json::json!({"name": "agent-creator-agent", "version": "1.2.0", "force": true})
+        );
     }
 
     /// AEGIS ADR-005 O6: an execution the start path refuses answers 422 with
@@ -1168,23 +1236,5 @@ mod tests {
             Some(&serde_json::json!(profile)),
             "the execute route dropped the caller's profile"
         );
-    }
-
-    /// Confirms the operator path still resolves correctly when identity IS
-    /// attached — the fix must only close the empty-identity hole.
-    #[test]
-    fn build_roles_with_operator_identity_returns_operator_role() {
-        let identity = Extension(UserIdentity {
-            sub: "op-sub".to_string(),
-            realm_slug: "aegis-system".to_string(),
-            email: None,
-            email_verified: false,
-            name: None,
-            identity_kind: IdentityKind::Operator {
-                aegis_role: AegisRole::Operator,
-            },
-        });
-        let roles = build_roles(&Some(identity));
-        assert_eq!(roles, vec!["aegis:operator".to_string()]);
     }
 }

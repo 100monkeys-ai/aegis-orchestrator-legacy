@@ -353,6 +353,7 @@ fn listed(name: &str, kind: &str) -> ToolSummary {
         input_schema_json: r#"{"type":"object"}"#.to_string(),
         tags: vec![kind.to_string()],
         category: "external".to_string(),
+        tenant_secret: None,
     }
 }
 
@@ -577,6 +578,24 @@ struct OneAgent(Agent);
 
 #[async_trait]
 impl AgentLifecycleService for OneAgent {
+    async fn list_agent_versions_by_name(
+        &self,
+        _: &crate::domain::tenant::TenantId,
+        _: &str,
+    ) -> anyhow::Result<Vec<crate::domain::agent::Agent>> {
+        Ok(Vec::new())
+    }
+
+    async fn change_agent_status(
+        &self,
+        _: &crate::domain::tenant::TenantId,
+        _: &str,
+        _: Option<&str>,
+        _: crate::domain::agent::AgentStatus,
+    ) -> anyhow::Result<crate::domain::repository::StatusChange<crate::domain::agent::Agent>> {
+        Ok(crate::domain::repository::StatusChange::NotFound)
+    }
+
     async fn deploy_agent_for_tenant(
         &self,
         _: &TenantId,
@@ -596,9 +615,6 @@ impl AgentLifecycleService for OneAgent {
         _: AgentId,
         _: AgentManifest,
     ) -> Result<()> {
-        anyhow::bail!("not exercised")
-    }
-    async fn delete_agent_for_tenant(&self, _: &TenantId, _: AgentId) -> Result<()> {
         anyhow::bail!("not exercised")
     }
     async fn list_agents_for_tenant(&self, _: &TenantId) -> Result<Vec<Agent>> {
@@ -683,6 +699,8 @@ struct Harness {
     personless_execution: ExecutionId,
     /// An execution of the same tenant whose person is `user-2`.
     other_users_execution: ExecutionId,
+    /// The volumes the service finds a run's FSAL mounts in.
+    volumes: NfsVolumeRegistry,
 }
 
 /// What a harness is built with.
@@ -757,6 +775,7 @@ async fn harness(setup: Setup) -> Harness {
                 started_at: chrono::Utc::now(),
                 last_transition_at: chrono::Utc::now(),
                 initiating_user_sub: Some(USER.to_string()),
+                initiating_identity_kind: None,
             };
             crate::domain::repository::WorkflowExecutionRepository::save_for_tenant(
                 workflow_executions.as_ref(),
@@ -818,6 +837,7 @@ async fn harness(setup: Setup) -> Harness {
     let executions = Arc::new(Executions(std::sync::Mutex::new(
         executions.into_iter().map(|e| (e.id, e)).collect(),
     )));
+    let volumes = NfsVolumeRegistry::new();
     let service = ToolInvocationService::new(
         sessions.clone(),
         security_context_repo,
@@ -830,7 +850,7 @@ async fn harness(setup: Setup) -> Harness {
         }),
         Arc::new(setup.router),
         fsal,
-        NfsVolumeRegistry::new(),
+        volumes.clone(),
         Arc::new(OneAgent(agent)),
         executions.clone(),
         Arc::new(crate::infrastructure::web_tools::ReqwestWebToolAdapter::unconfigured()),
@@ -863,6 +883,7 @@ async fn harness(setup: Setup) -> Harness {
         execution,
         personless_execution,
         other_users_execution,
+        volumes,
     }
 }
 
@@ -910,6 +931,68 @@ fn shown(error: &SealSessionError) -> &SealSessionError {
         SealSessionError::Answered { shown, .. } => shown,
         other => other,
     }
+}
+
+impl Harness {
+    /// Gives `execution` a `/workspace` volume, as a run's start registers
+    /// one: a CLI tool's call carries it as an FSAL mount.
+    fn mount_workspace(&self, execution: ExecutionId) {
+        self.volumes
+            .register(crate::application::nfs_gateway::VolumeRegistration {
+                volume_id: crate::domain::volume::VolumeId::new(),
+                execution_id: execution,
+                workflow_execution_id: None,
+                run_repository: None,
+                container_uid: 1000,
+                container_gid: 1000,
+                policy: crate::domain::fsal::FsalAccessPolicy {
+                    read: vec!["/*".to_string()],
+                    write: vec!["/*".to_string()],
+                },
+                mount_point: std::path::PathBuf::from("/workspace"),
+                remote_path: String::new(),
+            });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ADR-167 D11.3: a CLI tool runs under the run's own security context
+// ---------------------------------------------------------------------------
+
+/// **A CLI tool's call names the run's security context** (AEGIS ADR-167
+/// D11.3), which decides at the gateway, among other things, whether the
+/// tool's container may reach the network. An empty name would run it under
+/// the gateway's `internal` context whatever the run's own allows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cli_tool_call_names_the_runs_security_context() {
+    let stub = StubGateway::new(
+        vec![listed("ext.deploy", "cli")],
+        Answer::Result("deployed".to_string()),
+    );
+    let (url, _shutdown) = serve_plaintext(stub.clone()).await;
+    let h = harness(Setup::gateway(&url)).await;
+    h.mount_workspace(h.execution);
+
+    h.call_with(
+        h.execution,
+        "ext.deploy",
+        json!({"subcommand": "pages", "args": ["deploy", "site"]}),
+    )
+    .await
+    .expect("answered");
+    let received = stub.received.lock().unwrap();
+    assert_eq!(received.clis.len(), 1, "the CLI tool was not invoked");
+    let cli = &received.clis[0];
+    assert_eq!(cli.tool_name, "ext.deploy");
+    assert_eq!(cli.subcommand, "pages");
+    assert_eq!(
+        cli.security_context, CONTEXT,
+        "the CLI call does not name the run's security context"
+    );
+    assert!(
+        cli.sealed_credential.is_none(),
+        "a tool that names no tenant secret is sent a credential"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -12,6 +12,8 @@ on:
     tags: ['*.*.*']
   pull_request:
     branches: [main]
+  # The merge queue's combined commit: the required checks run on it.
+  merge_group:
 
 env:
   CARGO_TERM_COLOR: always
@@ -34,7 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
           path: aegis-proto
 
       - name: Install dependencies
@@ -69,7 +71,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
           path: aegis-proto
 
       - name: Install dependencies
@@ -101,7 +103,7 @@ jobs:
     # on it and drops it at the end.
     services:
       postgres:
-        image: postgres:15-alpine@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/postgres:15-alpine@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
@@ -111,21 +113,6 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
-      # PgBouncer in front of it, in transaction pooling mode as the
-      # deployment runs it, with one server connection, for the tests of two
-      # processes migrating at once.
-      pgbouncer:
-        image: edoburu/pgbouncer@sha256:4c1ca296ef525f108f5d3552cc337c0c09587cf8dae7f0067fd93349e47dc1cd
-        env:
-          DB_HOST: postgres
-          DB_USER: postgres
-          DB_PASSWORD: unused
-          AUTH_TYPE: trust
-          POOL_MODE: transaction
-          DEFAULT_POOL_SIZE: "1"
-          LISTEN_PORT: "6432"
-        ports:
-          - 6432:6432
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -134,7 +121,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
           path: aegis-proto
 
       - name: Install dependencies
@@ -154,7 +141,8 @@ jobs:
           workspaces: aegis-orchestrator -> target
 
       # The Keycloak the deployment moves to under AEGIS ADR-128
-      # (quay.io/keycloak/keycloak:26.8.0, pinned by its linux/amd64 digest),
+      # (quay.io/keycloak/keycloak:26.8.0 from our mirror, pinned by its
+      # linux/amd64 digest),
       # in development mode on the loopback interface, for the Keycloak admin
       # client's tests against the real thing. 26 reads the bootstrap admin
       # from KC_BOOTSTRAP_ADMIN_USERNAME and KC_BOOTSTRAP_ADMIN_PASSWORD.
@@ -162,7 +150,7 @@ jobs:
         run: |
           docker run -d --name aegis-test-keycloak -p 127.0.0.1:18080:8080 \
             -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
-            quay.io/keycloak/keycloak@sha256:d79bc4bf1c54e802735ef91926b5c003de1fbb50b1a93382611972277219c9ad \
+            ghcr.io/100monkeys-ai/mirror/quay.io/keycloak/keycloak@sha256:d79bc4bf1c54e802735ef91926b5c003de1fbb50b1a93382611972277219c9ad \
             start-dev
           for i in $(seq 1 90); do
             if curl -sf http://127.0.0.1:18080/realms/master >/dev/null; then exit 0; fi
@@ -170,6 +158,45 @@ jobs:
           done
           docker logs --tail 50 aegis-test-keycloak
           exit 1
+
+      # PgBouncer in front of the PostgreSQL service, in transaction pooling
+      # mode as the deployment runs it, with one server connection, for the
+      # tests of two processes migrating at once: the image the deployment's
+      # database pod runs (docker/Dockerfile.pgbouncer), built here because a
+      # service container cannot be a locally built image, with the
+      # environment the job's edoburu/pgbouncer service had. Every CI image is
+      # pulled from our mirror (scripts/ci/base-images.sh). It listens on every
+      # address, IPv6 too, as the service's published port did: the tests
+      # reach localhost:6432, which resolves to ::1 first, and the slow-link
+      # tests (cli/src/daemon/pool_round_trips_tests.rs) connect to that
+      # first address only.
+      - name: Start PgBouncer
+        run: |
+          docker build -q -t aegis-pgbouncer -f aegis-orchestrator/docker/Dockerfile.pgbouncer aegis-orchestrator/docker
+          docker run -d --name aegis-test-pgbouncer --network host \
+            -e DB_HOST=127.0.0.1 -e DB_USER=postgres -e DB_PASSWORD=unused \
+            -e AUTH_TYPE=trust -e POOL_MODE=transaction -e DEFAULT_POOL_SIZE=1 -e LISTEN_ADDR='*' -e LISTEN_PORT=6432 \
+            aegis-pgbouncer
+          for i in $(seq 1 30); do
+            if (exec 3<>/dev/tcp/127.0.0.1/6432) 2>/dev/null; then exit 0; fi
+            sleep 1
+          done
+          docker logs --tail 50 aegis-test-pgbouncer
+          exit 1
+
+      # The git step's image (docker/Dockerfile.git), built here under the
+      # reference the core names (EphemeralCliEngine::DEFAULT_IMAGE), so the
+      # tests that run a git step in a container run it in this image, the
+      # one this commit publishes, and pull nothing (IfNotPresent).
+      - name: Build the git step image
+        run: |
+          src=aegis-orchestrator/orchestrator/core/src/application/git_clone_executor.rs
+          image="$(sed -n 's/.*const DEFAULT_IMAGE: &.static str = "\([^"]*\)";/\1/p' "$src")"
+          if [ -z "$image" ]; then
+            echo "::error::$src names no DEFAULT_IMAGE"
+            exit 1
+          fi
+          docker build -q -t "${image%@*}" -f aegis-orchestrator/docker/Dockerfile.git aegis-orchestrator/docker
 
       - name: Run tests
         working-directory: aegis-orchestrator
@@ -201,7 +228,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
           path: aegis-proto
 
       - name: Install dependencies
@@ -262,6 +289,12 @@ jobs:
           shellcheck scripts/ci/*.sh
           bats tests/ci
 
+      # Every image is pulled from ghcr.io/100monkeys-ai/: our own, or the
+      # mirror of a third-party one (scripts/ci/base-images.sh).
+      - name: Images from our registry
+        working-directory: aegis-orchestrator
+        run: scripts/ci/base-images.sh
+
   # ── Stage 1b: the release binary, built alongside the checks ──────────────
   # Compiling it takes as long as the tests, so it starts with them rather
   # than after them; publishing below still waits for every check.
@@ -285,7 +318,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
           path: aegis-proto
           clean: false
 
@@ -339,7 +372,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
           path: aegis-proto
           clean: false
 
@@ -395,6 +428,50 @@ jobs:
             .
           podman push "${RENDERER_IMAGE}:${version_tag}"
           podman push "${RENDERER_IMAGE}:sha-${GITHUB_SHA::7}"
+
+      # PgBouncer (docker/Dockerfile.pgbouncer), the image the deployment's
+      # database pod runs in place of Docker Hub's edoburu/pgbouncer. Its
+      # version tag is read from the Dockerfile's PGBOUNCER_VERSION; the pod
+      # names the digest this push gives.
+      - name: Build and push PgBouncer image
+        env:
+          PGBOUNCER_IMAGE: ${{ env.REGISTRY }}/100monkeys-ai/aegis-pgbouncer
+        run: |
+          dockerfile=aegis-orchestrator/docker/Dockerfile.pgbouncer
+          version="$(sed -n 's/^ARG PGBOUNCER_VERSION=//p' "$dockerfile")"
+          if [ -z "$version" ]; then
+            echo "::error::$dockerfile names no PGBOUNCER_VERSION"
+            exit 1
+          fi
+          podman build \
+            -f "$dockerfile" \
+            -t "${PGBOUNCER_IMAGE}:pgbouncer-${version}" \
+            -t "${PGBOUNCER_IMAGE}:sha-${GITHUB_SHA::7}" \
+            aegis-orchestrator/docker
+          podman push "${PGBOUNCER_IMAGE}:pgbouncer-${version}"
+          podman push "${PGBOUNCER_IMAGE}:sha-${GITHUB_SHA::7}"
+
+      # The git step's image (docker/Dockerfile.git), in place of Docker
+      # Hub's alpine/git. Its version tag is read from the Dockerfile's
+      # GIT_VERSION; the core's EphemeralCliEngine::DEFAULT_IMAGE names the
+      # digest this push gives.
+      - name: Build and push git step image
+        env:
+          GIT_IMAGE: ${{ env.REGISTRY }}/100monkeys-ai/aegis-git
+        run: |
+          dockerfile=aegis-orchestrator/docker/Dockerfile.git
+          version="$(sed -n 's/^ARG GIT_VERSION=//p' "$dockerfile")"
+          if [ -z "$version" ]; then
+            echo "::error::$dockerfile names no GIT_VERSION"
+            exit 1
+          fi
+          podman build \
+            -f "$dockerfile" \
+            -t "${GIT_IMAGE}:git-${version}" \
+            -t "${GIT_IMAGE}:sha-${GITHUB_SHA::7}" \
+            aegis-orchestrator/docker
+          podman push "${GIT_IMAGE}:git-${version}"
+          podman push "${GIT_IMAGE}:sha-${GITHUB_SHA::7}"
 
       # The speech-to-text model image (docker/Dockerfile.model-whisper), the
       # image a model step naming "model:speech-to-text/whisper-base" runs. Its

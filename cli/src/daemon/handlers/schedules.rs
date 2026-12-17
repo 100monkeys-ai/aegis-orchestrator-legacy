@@ -189,6 +189,7 @@ fn schedule_view(view: &ScheduleView) -> Value {
     };
     json!({
         "id": s.id.to_string(),
+        "tenant_id": s.tenant_id.as_str(),
         "name": s.name,
         "target_kind": s.target_kind.as_str(),
         "target": s.target,
@@ -337,7 +338,9 @@ pub(crate) async fn resume_schedule_handler(
 }
 
 /// `POST /v1/schedules/{id}/run`: one run of the owner's schedule started
-/// now, active or paused, answered as the runs route lists it.
+/// now, active or paused, from whichever workspace the owner is standing
+/// in, answered as the runs route lists it. It runs in the schedule's own
+/// workspace.
 pub(crate) async fn run_schedule_now_handler(
     State(state): State<SchedulesState>,
     scope_guard: ScopeGuard,
@@ -346,9 +349,9 @@ pub(crate) async fn run_schedule_now_handler(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Refusal> {
     scope_guard.require("schedule:write")?;
-    let (owner, tenant_id) = person(identity.as_deref(), tenant.as_deref())?;
+    let (owner, _) = person(identity.as_deref(), tenant.as_deref())?;
     let run = service(&state)?
-        .run_now(&tenant_id, owner, parse_id(&id)?)
+        .run_now(owner, parse_id(&id)?)
         .await
         .map_err(from_service_error)?;
     Ok(Json(json!({ "run": run_view(&run) })))
@@ -742,6 +745,27 @@ mod tests {
             .to_string()
     }
 
+    /// A schedule's answer names the workspace it belongs to and runs in,
+    /// so a page can show it whichever workspace the person stands in.
+    #[tokio::test]
+    async fn a_schedule_is_answered_with_the_workspace_it_belongs_to() {
+        let f = fixture().await;
+        let id = create(&f).await;
+        let (status, body) = send(
+            &f.base,
+            &Method::GET,
+            &format!("/v1/schedules/{id}"),
+            &None,
+            Some("owner"),
+        )
+        .await;
+        assert_eq!(
+            (status, body["schedule"]["tenant_id"].clone()),
+            (200, json!(owner_tenant())),
+            "a schedule was not answered with its workspace: {body}"
+        );
+    }
+
     /// N10: the owner makes, reads, pauses, resumes and deletes; each
     /// answer carries `next_run_at` and `last_run`.
     #[tokio::test]
@@ -927,7 +951,7 @@ mod tests {
     }
 
     const AGENT_YAML: &str = "apiVersion: 100monkeys.ai/v1\nkind: Agent\nmetadata:\n  name: NAME\n  version: \"1.0.0\"\nspec:\n  runtime:\n    language: python\n    version: \"3.11\"\n  task:\n    instruction: Triage the inbox.\n";
-    const WORKFLOW_YAML: &str = "apiVersion: 100monkeys.ai/v1\nkind: Workflow\nmetadata:\n  name: email-inbox-triage\n  version: \"1.0.0\"\nspec:\n  initial_state: done\n  states:\n    done:\n      kind: System\n      command: echo done\n      transitions: []\n";
+    const WORKFLOW_YAML: &str = "apiVersion: 100monkeys.ai/v1\nkind: Workflow\nmetadata:\n  name: email-inbox-triage\n  version: \"1.0.0\"\nspec:\n  initial_state: done\n  states:\n    done:\n      kind: Action\n      action: update_blackboard\n      args:\n        note: done\n      transitions: []\n";
     const DEFAULT: &str = "  default_schedule:\n    cron: \"0 15 * * 1-5\"\n    timezone: Europe/Berlin\n    jitter_seconds: 600\n";
 
     /// Store an agent named `name` in the owner's tenant, recommending
