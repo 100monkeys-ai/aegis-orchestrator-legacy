@@ -682,21 +682,46 @@ impl AegisRuntime for AegisRuntimeService {
         request: Request<ValidateRequest>,
     ) -> Result<Response<ValidateResponse>, Status> {
         let auth = self.authorize(&request, "ValidateWithJudges").await?;
-        let tenant_id = match auth {
-            Some((_id, tid, _sg)) => tid,
-            None => Self::tenant_id_from_request(None, &request),
-        };
+        // The run's tenant: the workflow interpreter's service account names
+        // it by `x-tenant-id`; any other caller acts in its own tenant and
+        // the header is ignored.
+        let tenant_id = Self::step_tenant(auth, &request, "");
         let req = request.into_inner();
 
-        // Parse judge agent IDs and preserve per-judge weights (ADR-017)
-        let judge_configs: Vec<(AgentId, f64)> = req
-            .judges
-            .iter()
-            .map(|j| {
-                AgentId::from_string(&j.agent_id).map(|id| (id, normalize_judge_weight(j.weight)))
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| Status::invalid_argument(format!("Invalid judge agent_id: {e}")))?;
+        // Each judge by its agent id or its name, the name looked for among
+        // the agents the run's tenant sees, as ExecuteAgent takes an agent;
+        // per-judge weights are preserved (ADR-017).
+        let mut judge_configs: Vec<(AgentId, f64)> = Vec::with_capacity(req.judges.len());
+        for j in &req.judges {
+            let judge_id = if let Ok(id) = AgentId::from_string(&j.agent_id) {
+                id
+            } else if let Some(ref svc) = self.agent_service {
+                match svc
+                    .lookup_agent_visible_for_tenant(&tenant_id, &j.agent_id)
+                    .await
+                {
+                    Ok(Some(id)) => id,
+                    Ok(None) => {
+                        return Err(Status::not_found(format!(
+                            "Judge agent '{}' not found",
+                            j.agent_id
+                        )))
+                    }
+                    Err(e) => {
+                        return Err(Status::internal(format!(
+                            "Failed to resolve judge agent '{}': {e}",
+                            j.agent_id
+                        )))
+                    }
+                }
+            } else {
+                return Err(Status::invalid_argument(format!(
+                    "Invalid judge agent_id '{}': not a UUID and agent name resolution is unavailable",
+                    j.agent_id
+                )));
+            };
+            judge_configs.push((judge_id, normalize_judge_weight(j.weight)));
+        }
 
         // Parse context_json once; extract execution_id/agent_id for proper child-execution linking
         let context_value: Option<serde_json::Value> = if req.context_json.is_empty() {
