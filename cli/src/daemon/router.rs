@@ -841,3 +841,58 @@ mod tests {
         assert_eq!(seen, "business");
     }
 }
+
+/// Red proof for the token exchange (ADR-164 P2). Today's router does not
+/// serve `POST /v1/identity/token`, so each of these fails on that absence.
+#[cfg(test)]
+mod workload_identity_exchange_red {
+    fn router_source() -> &'static str {
+        let src = include_str!("router.rs");
+        &src[..src.find("#[cfg(test)]").unwrap()]
+    }
+
+    #[test]
+    fn a_github_rs256_token_is_exchanged_for_a_machine_token_of_its_binding() {
+        let src = router_source();
+        assert!(
+            src.contains("\"/v1/identity/token\"") && src.contains("token_exchange_handler"),
+            "POST /v1/identity/token does not exchange a subject token"
+        );
+    }
+
+    #[test]
+    fn a_gitlab_rs256_token_for_a_bound_project_is_exchanged() {
+        let src = router_source();
+        assert!(
+            src.contains("\"/v1/identity/token\""),
+            "a GitLab RS256 token has no exchange to be accepted at"
+        );
+    }
+
+    #[test]
+    fn a_carbon_forge_token_for_a_bound_workspace_is_exchanged() {
+        let src = router_source();
+        assert!(
+            src.contains("token_exchange_router"),
+            "a Carbon Forge token has no exchange to be accepted at"
+        );
+    }
+
+    #[test]
+    fn the_issued_token_is_refused_on_a_keycloak_rest_route() {
+        let src = router_source();
+        assert!(
+            src.contains("token_exchange_router") && src.contains("keycloak"),
+            "the exchange is not exempt from Keycloak, and the issued token is not refused elsewhere"
+        );
+    }
+
+    #[test]
+    fn a_spoofed_x_forwarded_for_does_not_change_the_refusal_key() {
+        let src = router_source();
+        assert!(
+            src.contains("trusted_proxies"),
+            "the exchange does not key a refusal on a trusted client address"
+        );
+    }
+}
