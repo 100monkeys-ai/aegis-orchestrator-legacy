@@ -132,10 +132,13 @@ impl OutputHandlerService for StandardOutputHandlerService {
     ) -> Result<Option<String>, OutputHandlerError> {
         let handler_type = config.handler_type_name();
 
-        // Use the parent execution ID for event correlation when available,
-        // otherwise generate a synthetic one for observability.
-        let correlation_id = parent_execution_id
-            .copied()
+        // The handler's start and outcome go on the workflow run it belongs
+        // to, so the run's logs say what its handler did, `required: false`
+        // included; outside a workflow, on the agent execution whose output
+        // it handles; with neither, on an id of their own.
+        let correlation_id = workflow_execution_id
+            .map(ExecutionId)
+            .or_else(|| parent_execution_id.copied())
             .unwrap_or_else(ExecutionId::new);
 
         self.event_bus

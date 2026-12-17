@@ -299,6 +299,10 @@ fn event_type_str(event: &ExecutionEvent) -> &'static str {
         // AEGIS ADR-141's Update of 2026-10-15: a workflow run's landing, a
         // row of the run as its siblings are.
         ExecutionEvent::RepositoryLanded { .. } => "repository_landed",
+        // A workflow state's output handler, on the run it belongs to.
+        ExecutionEvent::OutputHandlerStarted { .. } => "OutputHandlerStarted",
+        ExecutionEvent::OutputHandlerCompleted { .. } => "OutputHandlerCompleted",
+        ExecutionEvent::OutputHandlerFailed { .. } => "OutputHandlerFailed",
         _ => "ExecutionEvent",
     }
 }
