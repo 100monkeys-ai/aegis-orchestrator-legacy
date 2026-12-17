@@ -8,10 +8,12 @@
 //! it; ((secret.planetscale/pgq-reader#url)) in a workflow), read inside
 //! the orchestrator and
 //! never answered: not in the rows, not in an error, not in a log line. The
-//! role it names must be one that cannot write (no superuser, no
-//! `pg_write_all_data`, no `postgres`, no table of its own); every session is
-//! read-only (`default_transaction_read_only`) with a statement timeout, and
-//! the answer is capped. Every query, answered or refused, writes a vault
+//! role it names must be one that cannot write, itself or through any role
+//! it belongs to (no superuser, no `pg_write_all_data`, no `postgres`, no
+//! relation of its own, no write grant). A query is one statement, run in a
+//! read-only transaction that has already taken its snapshot, on a session
+//! whose default is read-only, with a statement timeout; the answer is
+//! capped. Every query, answered or refused, writes a vault
 //! audit row (`vault.workspace_secret_used`).
 
 use std::str::FromStr;
@@ -27,7 +29,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::postgres::{PgConnectOptions, PgConnection};
-use sqlx::{Column, Connection, Either, Row};
+use sqlx::{Column, Connection, Either, Executor, Row};
 
 use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::domain::secrets::{AccessContext, SecretsError, SensitiveString};
@@ -217,15 +219,31 @@ pub(crate) fn redact(message: &str, url: &str) -> String {
     out
 }
 
-/// Whether the connected role can write: a superuser, a member of
-/// `pg_write_all_data` or `postgres`, or the owner of any table.
-const ROLE_MAY_WRITE: &str = "SELECT r.rolsuper \
-     OR EXISTS (SELECT 1 FROM pg_roles w \
-                WHERE w.rolname IN ('pg_write_all_data', 'postgres') \
-                  AND pg_has_role(r.oid, w.oid, 'MEMBER')) \
-     OR EXISTS (SELECT 1 FROM pg_class c \
-                WHERE c.relowner = r.oid AND c.relkind IN ('r', 'p')) \
-     FROM pg_roles r WHERE r.rolname = current_user";
+/// Whether the connected role can write. It can when it, or any role it
+/// belongs to (inherited or not, since a member may `SET ROLE`), is a
+/// superuser, is `pg_write_all_data` or `postgres`, owns a table, view,
+/// sequence or materialized view, holds INSERT, UPDATE, DELETE or TRUNCATE
+/// on a table or view (a column's INSERT or UPDATE included), or holds
+/// USAGE or UPDATE on a sequence.
+const ROLE_MAY_WRITE: &str = "SELECT EXISTS (\
+     SELECT 1 FROM pg_roles m \
+     WHERE pg_has_role(current_user, m.oid, 'MEMBER') \
+       AND (m.rolsuper \
+            OR m.rolname IN ('pg_write_all_data', 'postgres') \
+            OR EXISTS (SELECT 1 FROM pg_class c \
+                       WHERE c.relkind IN ('r', 'p', 'v', 'f', 'm', 'S') \
+                         AND (c.relowner = m.oid \
+                              OR (c.relkind = 'S' \
+                                  AND has_sequence_privilege(m.oid, c.oid, 'USAGE, UPDATE')) \
+                              OR (c.relkind <> 'S' \
+                                  AND (has_table_privilege(m.oid, c.oid, \
+                                           'INSERT, UPDATE, DELETE, TRUNCATE') \
+                                       OR has_any_column_privilege(m.oid, c.oid, \
+                                           'INSERT, UPDATE')))))))";
+
+/// Opens the transaction a query runs in: read-only, with its snapshot
+/// already taken, so no statement in it can set it read-write.
+const BEGIN_READ_ONLY: &str = "BEGIN TRANSACTION READ ONLY; SELECT 1";
 
 /// The connection options `url` names. libpq's `sslrootcert=system` (trust
 /// the system's roots) is not a file, so it is taken as the TLS client's
@@ -280,6 +298,18 @@ pub(crate) async fn run_read_only(
         let _ = conn.close().await;
         return Err(QueryRefusal::RoleMayWrite);
     }
+
+    // One statement: parsed as a prepared statement, which refuses several.
+    // A second statement could end the read-only transaction and turn the
+    // session's default off before writing.
+    if let Err(e) = (&mut conn).prepare(sql).await {
+        let _ = conn.close().await;
+        return Err(refusal_of(&e, url));
+    }
+    sqlx::raw_sql(BEGIN_READ_ONLY)
+        .execute(&mut conn)
+        .await
+        .map_err(|e| refusal_of(&e, url))?;
 
     let mut answer = QueryAnswer {
         results: Vec::new(),
@@ -375,14 +405,26 @@ pub(crate) async fn db_query_handler(
     workspace: Option<Extension<TenantId>>,
     Json(body): Json<DbQueryBody>,
 ) -> Response {
+    let workspace = workspace.map(|w| w.0);
+    let reference = SecretRef::parse(DB_QUERY_SECRET).expect("the query secret's reference parses");
     let identity = match super::require_identity(identity.as_ref().map(|e| &e.0)) {
         Ok(identity) => identity.clone(),
-        Err(refusal) => return refusal.into_response(),
+        Err(refusal) => {
+            audit(
+                &state,
+                ANONYMOUS,
+                workspace.as_ref(),
+                "authentication_required",
+            )
+            .await;
+            return refusal.into_response();
+        }
     };
-    let Some(team) = workspace.map(|w| w.0).filter(|t| t.is_team()) else {
-        return QueryRefusal::NotATeam.into_response();
+    let Some(team) = workspace.filter(|t| t.is_team()) else {
+        let refusal = QueryRefusal::NotATeam;
+        audit(&state, &identity.sub, workspace.as_ref(), refusal.code()).await;
+        return refusal.into_response();
     };
-    let reference = SecretRef::parse(DB_QUERY_SECRET).expect("the query secret's reference parses");
     let at = reference.location(&team);
     let answer = query(
         &state,
@@ -395,32 +437,50 @@ pub(crate) async fn db_query_handler(
     )
     .await;
     let outcome = match &answer {
-        Ok(_) => OUTCOME_ANSWERED.to_string(),
-        Err(refusal) => refusal.code().to_string(),
+        Ok(_) => OUTCOME_ANSWERED,
+        Err(refusal) => refusal.code(),
+    };
+    audit(&state, &identity.sub, Some(&team), outcome).await;
+    match answer {
+        Ok(answer) => (StatusCode::OK, Json(answer)).into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// The actor of a request that came with no identity.
+const ANONYMOUS: &str = "anonymous";
+
+/// Write the audit row of one request: who, the workspace it acted in (the
+/// secret's path there; the bare path when it acted in none) and its
+/// outcome.
+async fn audit(state: &DbQueryState, actor: &str, workspace: Option<&TenantId>, outcome: &str) {
+    let reference = SecretRef::parse(DB_QUERY_SECRET).expect("the query secret's reference parses");
+    let (mount, path) = match workspace {
+        Some(workspace) => {
+            let at = reference.location(workspace);
+            (at.effective_mount(), at.path)
+        }
+        None => (String::new(), reference.path.clone()),
     };
     append_after_act(
         state.audit.as_ref(),
         VaultAuditRow::secret_path(
-            identity.sub.clone(),
+            actor,
             VaultAction::WorkspaceSecretUsed,
-            &at.effective_mount(),
-            &at.path,
+            &mount,
+            &path,
             &BindingAuditState {
                 caller: VaultCaller::Session,
-                tenant_id: Some(team.as_str().to_string()),
+                tenant_id: workspace.map(|w| w.as_str().to_string()),
                 provider: None,
                 binding_type: None,
                 purpose: Some("db-query".to_string()),
-                outcome,
+                outcome: outcome.to_string(),
                 execution_id: None,
             },
         ),
     )
     .await;
-    match answer {
-        Ok(answer) => (StatusCode::OK, Json(answer)).into_response(),
-        Err(refusal) => refusal.into_response(),
-    }
 }
 
 /// Refuse a caller who is not the team's owner or an admin: in the AEGIS
