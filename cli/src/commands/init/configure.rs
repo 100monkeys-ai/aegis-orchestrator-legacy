@@ -677,21 +677,25 @@ impl ConfigWizard {
           model: "{model}"
           capabilities: ["code", "reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
         - alias: "smart"
           model: "{model}"
           capabilities: ["code", "reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
         - alias: "judge"
           model: "{model}"
           capabilities: ["reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
         - alias: "tool-judge"
           model: "{model}"
           capabilities: ["reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
 "#,
                     model = config.ollama_model
@@ -710,21 +714,25 @@ impl ConfigWizard {
           model: "gpt-4o"
           capabilities: ["code", "reasoning"]
           context_window: 128000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.005
         - alias: "smart"
           model: "gpt-4o"
           capabilities: ["code", "reasoning"]
           context_window: 128000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.005
         - alias: "judge"
           model: "gpt-4o"
           capabilities: ["reasoning"]
           context_window: 128000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.005
         - alias: "tool-judge"
           model: "gpt-4o"
           capabilities: ["reasoning"]
           context_window: 128000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.005
 "#
                 .to_string(),
@@ -742,21 +750,25 @@ impl ConfigWizard {
           model: "claude-haiku-4-5"
           capabilities: ["code", "reasoning"]
           context_window: 200000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.0008
         - alias: "smart"
           model: "claude-sonnet-4-5"
           capabilities: ["code", "reasoning"]
           context_window: 200000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.003
         - alias: "judge"
           model: "claude-sonnet-4-5"
           capabilities: ["reasoning"]
           context_window: 200000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.003
         - alias: "tool-judge"
           model: "claude-sonnet-4-5"
           capabilities: ["reasoning"]
           context_window: 200000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.003
 "#
                 .to_string(),
@@ -775,21 +787,25 @@ impl ConfigWizard {
           model: "{model}"
           capabilities: ["code", "reasoning"]
           context_window: 1048576
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.0
         - alias: "smart"
           model: "{model}"
           capabilities: ["code", "reasoning"]
           context_window: 1048576
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.0
         - alias: "judge"
           model: "{model}"
           capabilities: ["reasoning"]
           context_window: 1048576
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.0
         - alias: "tool-judge"
           model: "{model}"
           capabilities: ["reasoning"]
           context_window: 1048576
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.0
 "#,
                     model = config.gemini_model.as_deref().unwrap_or("gemini-2.5-flash")
@@ -809,21 +825,25 @@ impl ConfigWizard {
           model: "{model}"
           capabilities: ["code", "reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
         - alias: "smart"
           model: "{model}"
           capabilities: ["code", "reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
         - alias: "judge"
           model: "{model}"
           capabilities: ["reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
         - alias: "tool-judge"
           model: "{model}"
           capabilities: ["reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
 "#,
                     endpoint = config
@@ -851,16 +871,19 @@ impl ConfigWizard {
           model: "{smart_model}"
           capabilities: ["code", "reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
         - alias: "judge"
           model: "{judge_model}"
           capabilities: ["reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
         - alias: "tool-judge"
           model: "{judge_model}"
           capabilities: ["reasoning"]
           context_window: 8192
+          attempt_timeout_secs: 600
           cost_per_1k_tokens: 0.0
 "#,
                 endpoint = config.advanced.lmstudio_endpoint,
@@ -885,16 +908,19 @@ impl ConfigWizard {
           model: "{smart_model}"
           capabilities: ["code", "reasoning"]
           context_window: 200000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.003
         - alias: "judge"
           model: "{judge_model}"
           capabilities: ["reasoning"]
           context_window: 200000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.003
         - alias: "tool-judge"
           model: "{judge_model}"
           capabilities: ["reasoning"]
           context_window: 200000
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.003
 "#,
                 smart_model = config.advanced.anthropic_smart_model,
@@ -916,16 +942,19 @@ impl ConfigWizard {
           model: "{smart_model}"
           capabilities: ["code", "reasoning"]
           context_window: 1048576
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.0
         - alias: "judge"
           model: "{judge_model}"
           capabilities: ["reasoning"]
           context_window: 1048576
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.0
         - alias: "tool-judge"
           model: "{judge_model}"
           capabilities: ["reasoning"]
           context_window: 1048576
+          attempt_timeout_secs: 190
           cost_per_1k_tokens: 0.0
 "#,
                 endpoint = config.advanced.gemini_endpoint,

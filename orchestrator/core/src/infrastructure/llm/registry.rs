@@ -122,8 +122,10 @@ pub struct ProviderRegistry {
     /// attempt of a call on that alias. An attempt that runs it out ends the
     /// call with `LLMError::Network("attempt timeout after Ns: ...")` and is
     /// not sent again to the same model (AEGIS ADR-124, Update of 2026-12-17
-    /// `update-2026-12-17-bounds-per-alias`, clauses 1 and 2). An alias
-    /// absent here is not bounded by the registry.
+    /// `update-2026-12-17-bounds-per-alias`, clauses 1 and 2). Every chat
+    /// alias of a validated configuration is here (`validate` refuses a chat
+    /// entry without the key); only a registry built for a test without it
+    /// leaves an alias out.
     alias_attempt_timeouts: HashMap<String, u64>,
 }
 
@@ -1927,8 +1929,8 @@ impl ProviderRegistry {
     }
 
     /// The bound on one attempt of a call on `alias`, its model entry's
-    /// `attempt_timeout_secs`; `None` for an alias whose entry sets none or
-    /// that the registry does not hold. It is the per-call bound of an agent
+    /// `attempt_timeout_secs`; `None` for an alias the registry does not hold
+    /// or holds with no bound (an image generation alias, or a test's). It is the per-call bound of an agent
     /// on that alias that writes no `llm_timeout_seconds` (AEGIS ADR-124,
     /// Update of 2026-12-17, clause 4).
     pub fn attempt_timeout_for(&self, alias: &str) -> Option<std::time::Duration> {
@@ -3052,6 +3054,7 @@ mod tests {
       model: "m-smart"
       capabilities: ["chat"]
       context_window: 8192
+      attempt_timeout_secs: 600
       max_output_tokens: 16384
       temperature: 0.25
       {smart_fallback}
@@ -3064,6 +3067,7 @@ mod tests {
       model: "m-coder"
       capabilities: ["chat"]
       context_window: 8192
+      attempt_timeout_secs: 600
       max_output_tokens: 4321
       temperature: 0.5
 "#
@@ -3079,6 +3083,7 @@ mod tests {
       model: "m-node"
       capabilities: ["chat"]
       context_window: 8192
+      attempt_timeout_secs: 600
 "#
             ));
         }
@@ -3554,12 +3559,12 @@ mod tests {
     }
 
     /// [`alias_fallback_providers`] with `coder`'s entry bounded at
-    /// `attempt_timeout_secs: 2`, which lowers the fallback's 78 s bound to
+    /// `attempt_timeout_secs: 2` in place of its 600, which lowers the fallback's 78 s bound to
     /// 2 s so a silent fallback is seen inside a test.
     fn short_attempt_providers(smart_url: &str, coder_url: &str, smart_fallback: &str) -> String {
         alias_fallback_providers(smart_url, coder_url, None, smart_fallback).replace(
-            "      temperature: 0.5\n",
-            "      temperature: 0.5\n      attempt_timeout_secs: 2\n",
+            "      model: \"m-coder\"\n      capabilities: [\"chat\"]\n      context_window: 8192\n      attempt_timeout_secs: 600\n",
+            "      model: \"m-coder\"\n      capabilities: [\"chat\"]\n      context_window: 8192\n      attempt_timeout_secs: 2\n",
         )
     }
 

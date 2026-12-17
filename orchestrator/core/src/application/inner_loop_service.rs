@@ -2890,7 +2890,8 @@ const COMMAND_TIMED_OUT: &str = "[AEGIS] Command timed out after";
 /// manifest's `llm_timeout_seconds` where it writes one; else its model
 /// alias's `attempt_timeout_secs`, so a slow model is waited for to its own
 /// bound and never cut off at a number written for another; else, on an alias
-/// that sets none, the try's own bound.
+/// the registry holds with no bound (a test's; a validated configuration
+/// bounds every chat alias), the try's own bound.
 pub fn per_call_bound_secs(
     written: Option<u64>,
     alias_attempt: Option<std::time::Duration>,

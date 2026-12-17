@@ -103,18 +103,15 @@ async fn stand_in(script: Vec<Answer>) -> (String, Arc<AtomicUsize>) {
 
 /// The registry an operator's configuration builds: one openai-compatible
 /// provider on the stand-in mapping the aliases `default` and `judge`, each
-/// entry with the `attempt_timeout_secs` given (none when `None`), and the
-/// `llm_selection` block as written.
+/// entry with the `attempt_timeout_secs` given, which every chat entry must
+/// carry, and the `llm_selection` block as written.
 fn registry_with(
     endpoint: &str,
-    default_attempt: Option<u64>,
-    judge_attempt: Option<u64>,
+    default_attempt: u64,
+    judge_attempt: u64,
     llm_selection_yaml: &str,
 ) -> ProviderRegistry {
-    let bound = |secs: Option<u64>| {
-        secs.map(|s| format!("    attempt_timeout_secs: {s}\n"))
-            .unwrap_or_default()
-    };
+    let bound = |secs: u64| format!("    attempt_timeout_secs: {secs}\n");
     let provider: LLMProviderConfig = serde_yaml::from_str(&format!(
         r#"name: workers-ai
 type: openai-compatible
@@ -146,11 +143,14 @@ models:
     ProviderRegistry::from_config(&manifest).expect("registry builds")
 }
 
-/// [`registry_with`], `default` bounded by `default_attempt` and `judge` not
-/// bounded.
-fn registry(endpoint: &str, default_attempt: Option<u64>) -> ProviderRegistry {
-    registry_with(endpoint, default_attempt, None, SELECTION)
+/// [`registry_with`], `default` bounded by `default_attempt` and `judge` by
+/// production's 480 s.
+fn registry(endpoint: &str, default_attempt: u64) -> ProviderRegistry {
+    registry_with(endpoint, default_attempt, 480, SELECTION)
 }
+
+/// A bound no test's stand-in comes near, for the tests of what is retried.
+const LONG_BOUND: u64 = 600;
 
 /// The `llm_selection` block of every test: three attempts, a short delay.
 const SELECTION: &str = "max_retries: 3\nretry_delay_ms: 10\n";
@@ -192,7 +192,7 @@ async fn a_timed_out_attempt_ends_the_call_and_is_not_sent_again() {
         ok_answer(Duration::ZERO),
     ])
     .await;
-    let registry = registry(&endpoint, Some(1));
+    let registry = registry(&endpoint, 1);
 
     let start = Instant::now();
     let res = chat(&registry).await;
@@ -222,29 +222,10 @@ async fn a_timed_out_attempt_ends_the_call_and_is_not_sent_again() {
 #[tokio::test]
 async fn a_slow_alias_is_waited_for_to_its_own_bound() {
     let (endpoint, count) = stand_in(vec![ok_answer(Duration::from_secs(3))]).await;
-    let registry = registry_with(&endpoint, Some(1), Some(6), SELECTION);
+    let registry = registry_with(&endpoint, 1, 6, SELECTION);
 
     let start = Instant::now();
     let res = chat_on(&registry, "judge").await;
-    let elapsed = start.elapsed();
-
-    assert_ok(&res);
-    assert_eq!(count.load(Ordering::SeqCst), 1, "one request, no retry");
-    assert!(
-        elapsed >= Duration::from_secs(3),
-        "the slow answer is waited for: {elapsed:?}"
-    );
-}
-
-/// An alias whose entry declares no bound is not bounded by the registry: a
-/// slow answer is waited for and returned, from one request.
-#[tokio::test]
-async fn an_alias_without_a_bound_waits_for_a_slow_attempt() {
-    let (endpoint, count) = stand_in(vec![ok_answer(Duration::from_secs(3))]).await;
-    let registry = registry(&endpoint, None);
-
-    let start = Instant::now();
-    let res = chat(&registry).await;
     let elapsed = start.elapsed();
 
     assert_ok(&res);
@@ -260,7 +241,7 @@ async fn an_alias_without_a_bound_waits_for_a_slow_attempt() {
 #[tokio::test]
 async fn no_node_wide_budget_ends_a_call_inside_its_aliass_bound() {
     let (endpoint, count) = stand_in(vec![ok_answer(Duration::from_secs(31))]).await;
-    let registry = registry(&endpoint, Some(40));
+    let registry = registry(&endpoint, 40);
 
     let res = chat(&registry).await;
 
@@ -277,7 +258,7 @@ async fn a_5xx_is_retried_under_an_attempt_bound() {
         ok_answer(Duration::ZERO),
     ])
     .await;
-    let registry = registry(&endpoint, Some(5));
+    let registry = registry(&endpoint, 5);
 
     let res = chat(&registry).await;
 
@@ -301,7 +282,7 @@ const CONTEXT_LENGTH_400: &str = r#"{"errors":[{"message":"AiError: Bad input: m
 #[tokio::test]
 async fn a_provider_400_fails_at_once_with_the_providers_message() {
     let (endpoint, count) = stand_in(vec![error_answer(400, CONTEXT_LENGTH_400)]).await;
-    let registry = registry(&endpoint, None);
+    let registry = registry(&endpoint, LONG_BOUND);
 
     let res = chat(&registry).await;
 
@@ -328,7 +309,7 @@ async fn a_408_a_429_and_a_5xx_are_still_retried() {
             ok_answer(Duration::ZERO),
         ])
         .await;
-        let registry = registry(&endpoint, None);
+        let registry = registry(&endpoint, LONG_BOUND);
 
         let res = chat(&registry).await;
 

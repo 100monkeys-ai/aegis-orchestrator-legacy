@@ -562,9 +562,12 @@ pub struct ModelConfig {
     /// clause 1). An attempt not answered when it elapses ends the call with
     /// the timeout error and is not sent again to the same model (clause 2).
     /// It is also the per-call bound of an agent on this alias that writes no
-    /// `llm_timeout_seconds` (clause 4). Absent: the registry does not bound
-    /// an attempt on this alias. When set, a positive number (checked by
-    /// `validate`).
+    /// `llm_timeout_seconds` (clause 4). Required, and a positive number, on
+    /// every entry but an image generation one: `validate` refuses a chat
+    /// entry without it, because an unbounded model call is how a run hangs
+    /// forever. An image generation entry refuses it: its calls go to the
+    /// image adapter, which bounds each request itself, and nothing would
+    /// read the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_timeout_secs: Option<u64>,
 }
@@ -3313,11 +3316,24 @@ impl NodeConfigManifest {
                     );
                 }
 
-                if model.attempt_timeout_secs == Some(0) {
-                    anyhow::bail!(
+                match (model.generates_images(), model.attempt_timeout_secs) {
+                    (true, Some(_)) => anyhow::bail!(
+                        "model alias '{}': attempt_timeout_secs is not read on an image_generation entry; \
+                         the image adapter bounds each request itself, so remove the key",
+                        model.alias
+                    ),
+                    (true, None) => {}
+                    (false, None) => anyhow::bail!(
+                        "model alias '{}': attempt_timeout_secs is required, a positive number of seconds \
+                         bounding one attempt of a call on this alias (set it from the model's slowest \
+                         answer at its max_output_tokens)",
+                        model.alias
+                    ),
+                    (false, Some(0)) => anyhow::bail!(
                         "model alias '{}': attempt_timeout_secs must be a positive number of seconds, got 0",
                         model.alias
-                    );
+                    ),
+                    (false, Some(_)) => {}
                 }
             }
         }
@@ -3588,7 +3604,7 @@ mod tests {
                         max_output_tokens: None,
                         temperature: None,
                         fallback_alias: None,
-                        attempt_timeout_secs: None,
+                        attempt_timeout_secs: Some(190),
                     }],
                 }],
                 llm_selection: LLMSelection::default(),
@@ -4066,7 +4082,7 @@ path: "/metrics"
                 max_output_tokens: None,
                 temperature: None,
                 fallback_alias: None,
-                attempt_timeout_secs: None,
+                attempt_timeout_secs: Some(190),
             }],
         }];
         manifest
@@ -4425,11 +4441,13 @@ grpc_port: 50051
       model: "m-smart"
       capabilities: ["chat"]
       context_window: 8192
+      attempt_timeout_secs: 190
       {smart_extra}
     - alias: "coder"
       model: "m-coder"
       capabilities: ["chat"]
       context_window: 8192
+      attempt_timeout_secs: 190
       {coder_extra}
 - name: off
   type: openai-compatible
@@ -4440,6 +4458,7 @@ grpc_port: 50051
       model: "m-spare"
       capabilities: ["chat"]
       context_window: 8192
+      attempt_timeout_secs: 190
 "#
         )
     }
