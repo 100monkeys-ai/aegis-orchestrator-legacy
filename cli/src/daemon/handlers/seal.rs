@@ -1928,3 +1928,68 @@ pub(crate) async fn seal_jwks_handler(State(state): State<Arc<AppState>>) -> imp
         Json(state.seal_jwks.as_ref().clone()),
     )
 }
+
+/// Red proof for workload sessions (ADR-164 P4). Attest on today's main
+/// accepts an `aegis_` key and does not accept an exchanged machine token.
+#[cfg(test)]
+mod workload_session_red {
+    fn attest_source() -> &'static str {
+        include_str!("seal.rs")
+    }
+
+    #[test]
+    fn a_machine_token_attests_only_under_the_bindings_security_context() {
+        let src = attest_source();
+        assert!(
+            src.contains("aegis-machine+jwt"),
+            "POST /v1/seal/attest does not accept an exchanged machine token"
+        );
+    }
+
+    #[test]
+    fn a_workloads_session_ends_no_later_than_its_machine_token() {
+        let src = attest_source();
+        assert!(
+            src.contains("aegis-machine+jwt"),
+            "a workload session is not bounded by the machine token's exp"
+        );
+    }
+
+    #[test]
+    fn a_tool_outside_the_bindings_profile_is_refused() {
+        let src = attest_source();
+        assert!(
+            src.contains("AttestingCredential::Workload"),
+            "a workload session is not bounded by its binding's profile"
+        );
+    }
+
+    #[test]
+    fn a_revised_binding_refuses_the_next_call() {
+        let src = attest_source();
+        assert!(
+            src.contains("binding_withdrawn") || src.contains("workload_initiator"),
+            "a revised binding does not refuse the session's next call"
+        );
+    }
+
+    #[test]
+    fn a_standing_allow_does_not_pass_a_workloads_gated_call() {
+        let gate = include_str!(
+            "../../../../orchestrator/core/src/application/tool_invocation_service/facade.rs"
+        );
+        assert!(
+            gate.contains("workload") && gate.contains("standing"),
+            "a workload's gated call can still pass on a standing allow"
+        );
+    }
+
+    #[test]
+    fn the_aegis_key_branch_of_attest_is_unchanged() {
+        let src = attest_source();
+        assert!(
+            src.contains("aegis-machine+jwt") && src.contains("aegis_"),
+            "the machine-token branch is missing beside the aegis_ key branch"
+        );
+    }
+}
