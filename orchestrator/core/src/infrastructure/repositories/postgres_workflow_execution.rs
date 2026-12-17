@@ -62,13 +62,6 @@ use sqlx::postgres::PgPool;
 use sqlx::Row;
 use std::collections::HashMap;
 
-/// The identity kind recorded with a run's person (migration 095): a value
-/// that does not read as a kind is none, so its caller rebuilds as before.
-fn recorded_kind(row: &sqlx::postgres::PgRow) -> Option<crate::domain::iam::IdentityKind> {
-    row.get::<Option<serde_json::Value>, _>("initiating_user_kind")
-        .and_then(|v| serde_json::from_value(v).ok())
-}
-
 /// The workload recorded as a run's starter (AEGIS ADR-164 W9; migration
 /// 095). A value that does not read as one is none.
 fn recorded_workload(
@@ -81,7 +74,7 @@ fn recorded_workload(
 /// A `workflow_executions` row selected with the columns `id`,
 /// `workflow_id`, `input_params`, `status`, `current_state`, `blackboard`,
 /// `state_outputs`, `final_output`, `started_at`, `last_transition_at` and
-/// `initiating_user_sub`, `initiating_user_kind` and `workload_initiator`,
+/// `initiating_user_sub`, `initiating_identity_kind` and `workload_initiator`,
 /// as a [`WorkflowExecution`] of `tenant_id`.
 fn workflow_execution_from_row(
     row: &sqlx::postgres::PgRow,
@@ -112,7 +105,6 @@ fn workflow_execution_from_row(
         })
         .unwrap_or_default();
     WorkflowExecution {
-        initiating_user_kind: recorded_kind(row),
         workload_initiator: recorded_workload(row),
         id: ExecutionId(row.get("id")),
         workflow_id: WorkflowId(row.get("workflow_id")),
@@ -127,7 +119,18 @@ fn workflow_execution_from_row(
         started_at: row.get("started_at"),
         last_transition_at: row.get("last_transition_at"),
         initiating_user_sub: row.get("initiating_user_sub"),
+        initiating_identity_kind: identity_kind_of(row),
     }
+}
+
+/// The starter's identity kind a row records (AEGIS security-audits/015):
+/// `None` when the column is NULL, or holds a kind this build cannot read,
+/// which is judged as no tenant user.
+fn identity_kind_of(row: &sqlx::postgres::PgRow) -> Option<crate::domain::iam::IdentityKind> {
+    row.try_get::<Option<serde_json::Value>, _>("initiating_identity_kind")
+        .ok()
+        .flatten()
+        .and_then(|kind| serde_json::from_value(kind).ok())
 }
 
 pub struct PostgresWorkflowExecutionRepository {
@@ -177,7 +180,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs, state_history,
                 final_output,
                 started_at, last_transition_at, completed_at,
-                initiating_user_sub, initiating_user_kind, workload_initiator
+                initiating_user_sub, initiating_identity_kind, workload_initiator
             )
             VALUES (
                 $1, $2, $3, $4, $5,
@@ -206,9 +209,9 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                     workflow_executions.initiating_user_sub,
                     EXCLUDED.initiating_user_sub
                 ),
-                initiating_user_kind = COALESCE(
-                    workflow_executions.initiating_user_kind,
-                    EXCLUDED.initiating_user_kind
+                initiating_identity_kind = COALESCE(
+                    workflow_executions.initiating_identity_kind,
+                    EXCLUDED.initiating_identity_kind
                 ),
                 workload_initiator = COALESCE(
                     workflow_executions.workload_initiator,
@@ -233,7 +236,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
         .bind(&execution.initiating_user_sub)
         .bind(
             execution
-                .initiating_user_kind
+                .initiating_identity_kind
                 .as_ref()
                 .map(serde_json::to_value)
                 .transpose()
@@ -305,7 +308,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs,
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
-                initiating_user_kind, workload_initiator
+                initiating_identity_kind, workload_initiator
             FROM workflow_executions
             WHERE tenant_id = $1 AND id = $2
             "#,
@@ -346,6 +349,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
             let started_at: chrono::DateTime<chrono::Utc> = row.get("started_at");
             let last_transition_at: chrono::DateTime<chrono::Utc> = row.get("last_transition_at");
             let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let initiating_identity_kind = identity_kind_of(&row);
 
             let status = match status_str.as_str() {
                 "pending" => ExecutionStatus::Pending,
@@ -374,7 +378,6 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .unwrap_or_default();
 
             Ok(Some(WorkflowExecution {
-                initiating_user_kind: recorded_kind(&row),
                 workload_initiator: recorded_workload(&row),
                 id: ExecutionId(id),
                 workflow_id: WorkflowId(workflow_id),
@@ -389,6 +392,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 started_at,
                 last_transition_at,
                 initiating_user_sub,
+                initiating_identity_kind,
             }))
         } else {
             Ok(None)
@@ -431,7 +435,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs,
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
-                initiating_user_kind, workload_initiator
+                initiating_identity_kind, workload_initiator
             FROM workflow_executions
             WHERE tenant_id = $1 AND status = 'running'
             "#,
@@ -454,6 +458,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
             let started_at: chrono::DateTime<chrono::Utc> = row.get("started_at");
             let last_transition_at: chrono::DateTime<chrono::Utc> = row.get("last_transition_at");
             let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let initiating_identity_kind = identity_kind_of(&row);
 
             let status = match status_str.as_str() {
                 "running" => ExecutionStatus::Running,
@@ -477,7 +482,6 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .unwrap_or_default();
 
             executions.push(WorkflowExecution {
-                initiating_user_kind: recorded_kind(&row),
                 workload_initiator: recorded_workload(&row),
                 id: ExecutionId(id),
                 workflow_id: WorkflowId(workflow_id),
@@ -492,6 +496,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 started_at,
                 last_transition_at,
                 initiating_user_sub,
+                initiating_identity_kind,
             });
         }
         Ok(executions)
@@ -511,7 +516,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs,
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
-                initiating_user_kind, workload_initiator
+                initiating_identity_kind, workload_initiator
             FROM workflow_executions
             WHERE tenant_id = $1 AND workflow_id = $2
             ORDER BY started_at DESC
@@ -539,6 +544,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
             let started_at: chrono::DateTime<chrono::Utc> = row.get("started_at");
             let last_transition_at: chrono::DateTime<chrono::Utc> = row.get("last_transition_at");
             let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let initiating_identity_kind = identity_kind_of(&row);
 
             let status = match status_str.as_str() {
                 "pending" => ExecutionStatus::Pending,
@@ -566,7 +572,6 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .unwrap_or_default();
 
             executions.push(WorkflowExecution {
-                initiating_user_kind: recorded_kind(&row),
                 workload_initiator: recorded_workload(&row),
                 id: ExecutionId(id),
                 workflow_id: WorkflowId(workflow_id),
@@ -581,6 +586,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 started_at,
                 last_transition_at,
                 initiating_user_sub,
+                initiating_identity_kind,
             });
         }
 
@@ -773,7 +779,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 w.current_state, '{}'::jsonb AS blackboard,
                 '{}'::jsonb AS state_outputs, NULL::jsonb AS final_output,
                 w.started_at, w.last_transition_at, w.initiating_user_sub,
-                w.initiating_user_kind, w.workload_initiator,
+                w.initiating_identity_kind, w.workload_initiator,
                 p.newest_gate_at,
                 (SELECT f.name FROM workflows f
                  WHERE f.id = w.workflow_id AND f.tenant_id IN ($1, 'aegis-system')
@@ -950,7 +956,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs,
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
-                initiating_user_kind, workload_initiator
+                initiating_identity_kind, workload_initiator
             FROM workflow_executions
             WHERE tenant_id = $1
             ORDER BY started_at DESC
@@ -977,6 +983,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
             let started_at: chrono::DateTime<chrono::Utc> = row.get("started_at");
             let last_transition_at: chrono::DateTime<chrono::Utc> = row.get("last_transition_at");
             let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let initiating_identity_kind = identity_kind_of(&row);
 
             let status = match status_str.as_str() {
                 "pending" => ExecutionStatus::Pending,
@@ -1004,7 +1011,6 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .unwrap_or_default();
 
             executions.push(WorkflowExecution {
-                initiating_user_kind: recorded_kind(&row),
                 workload_initiator: recorded_workload(&row),
                 id: ExecutionId(id),
                 workflow_id: WorkflowId(workflow_id),
@@ -1019,6 +1025,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 started_at,
                 last_transition_at,
                 initiating_user_sub,
+                initiating_identity_kind,
             });
         }
         Ok(executions)
@@ -1036,7 +1043,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 current_state, blackboard, state_outputs,
                 final_output,
                 started_at, last_transition_at, initiating_user_sub,
-                initiating_user_kind, workload_initiator
+                initiating_identity_kind, workload_initiator
             FROM workflow_executions
             ORDER BY started_at DESC
             LIMIT $1 OFFSET $2
@@ -1062,6 +1069,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
             let started_at: chrono::DateTime<chrono::Utc> = row.get("started_at");
             let last_transition_at: chrono::DateTime<chrono::Utc> = row.get("last_transition_at");
             let initiating_user_sub: Option<String> = row.get("initiating_user_sub");
+            let initiating_identity_kind = identity_kind_of(&row);
 
             let tenant_id = TenantId::from_string(&tenant_id_str).map_err(|e| {
                 RepositoryError::Serialization(format!("Invalid tenant_id in database: {e}"))
@@ -1093,7 +1101,6 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 .unwrap_or_default();
 
             executions.push(WorkflowExecution {
-                initiating_user_kind: recorded_kind(&row),
                 workload_initiator: recorded_workload(&row),
                 id: ExecutionId(id),
                 workflow_id: WorkflowId(workflow_id),
@@ -1108,6 +1115,7 @@ impl WorkflowExecutionRepository for PostgresWorkflowExecutionRepository {
                 started_at,
                 last_transition_at,
                 initiating_user_sub,
+                initiating_identity_kind,
             });
         }
         Ok(executions)

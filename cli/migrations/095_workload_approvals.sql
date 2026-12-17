@@ -10,10 +10,9 @@
 --   the issuer and the source claims (`src`: repository, commit, run URL) of
 --   the workload whose call waits. NULL for a person's call, which is
 --   answered by its `user_sub` exactly as before.
--- - workflow_executions.initiating_user_kind: the identity kind of the
---   person in `initiating_user_sub`, as executions.initiating_user_kind
---   (migration 094) records it for an execution: JSON, the serde form of
---   IdentityKind, set only from the authenticated caller.
+-- The kind of the person in workflow_executions.initiating_user_sub is
+-- migration 097's initiating_identity_kind; a workload's run records its
+-- kind there.
 -- - workflow_executions.workload_initiator and executions.workload_initiator:
 --   the workload that started the run, in the shape above, set only from the
 --   attested session and inherited by every run and execution it starts.
@@ -26,8 +25,6 @@
 -- (PgBouncer, transaction mode).
 
 ALTER TABLE tool_approval_requests ADD COLUMN IF NOT EXISTS workload_initiator JSONB;
-
-ALTER TABLE workflow_executions ADD COLUMN IF NOT EXISTS initiating_user_kind JSONB;
 
 ALTER TABLE workflow_executions ADD COLUMN IF NOT EXISTS workload_initiator JSONB;
 

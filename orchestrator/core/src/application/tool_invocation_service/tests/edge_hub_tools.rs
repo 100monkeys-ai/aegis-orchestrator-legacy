@@ -334,7 +334,7 @@ fn world_with(
         Arc::new(ToolRouter::new(ToolRouter::builtin_dispatchers())),
         fsal,
         volume_registry,
-        Arc::new(FilteringAgentLifecycleService { agent }),
+        Arc::new(FilteringAgentLifecycleService { agent, owner: None }),
         Arc::new(LogsTestExecutionService { execution }),
         Arc::new(crate::infrastructure::web_tools::ReqwestWebToolAdapter::unconfigured()),
         Arc::new(crate::infrastructure::event_bus::EventBus::new(64)),
@@ -787,7 +787,6 @@ async fn run_with_input(w: &World, sub: &str, input: Value) -> uuid::Uuid {
     let id = ExecutionId::new();
     let now = chrono::Utc::now();
     let run = WorkflowExecution {
-        initiating_user_kind: None,
         workload_initiator: None,
         id,
         workflow_id: WorkflowId::new(),
@@ -801,6 +800,7 @@ async fn run_with_input(w: &World, sub: &str, input: Value) -> uuid::Uuid {
         started_at: now,
         last_transition_at: now,
         initiating_user_sub: Some(sub.to_string()),
+        initiating_identity_kind: None,
     };
     w.runs.save_for_tenant(&tenant(sub), &run).await.unwrap();
     id.0

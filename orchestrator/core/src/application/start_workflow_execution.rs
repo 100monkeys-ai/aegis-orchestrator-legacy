@@ -896,15 +896,16 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
         // states run act for this person (AEGIS ADR-132's Update, G2).
         workflow_execution.initiating_user_sub =
             crate::application::execution::person_sub(identity);
-        // With the person, their identity kind, from the authenticated
-        // caller only (as an execution's, AEGIS security-audits/014 §5, B's
-        // caveat), and the workload that started the run, from its attested
-        // session only, never from the input (AEGIS ADR-164 W9).
-        workflow_execution.initiating_user_kind =
+        // With the person, what kind of person (AEGIS security-audits/015,
+        // so a state's manifest naming the tenant users' context is judged
+        // by its starter), from the authenticated caller only, and the
+        // workload that started the run, from its attested session only,
+        // never from the input (AEGIS ADR-164 W9).
+        workflow_execution.initiating_identity_kind =
             crate::application::execution::person_kind(identity);
         workflow_execution.workload_initiator = request.workload_initiator.clone().filter(|_| {
             matches!(
-                workflow_execution.initiating_user_kind,
+                workflow_execution.initiating_identity_kind,
                 Some(crate::domain::iam::IdentityKind::Workload { .. })
             )
         });
@@ -1423,7 +1424,7 @@ mod tests {
             record.initiating_user_sub.as_deref(),
             Some(workload.sub.as_str())
         );
-        assert_eq!(record.initiating_user_kind, Some(workload.identity_kind));
+        assert_eq!(record.initiating_identity_kind, Some(workload.identity_kind));
         assert_eq!(record.workload_initiator, Some(initiator));
     }
 
@@ -1453,21 +1454,45 @@ mod tests {
                 Some(caller.sub.as_str())
             );
             assert_eq!(
-                record.initiating_user_kind.as_ref(),
+                record.initiating_identity_kind.as_ref(),
                 Some(&caller.identity_kind)
             );
             assert_eq!(record.workload_initiator, None);
         }
+    }
+
+    /// AEGIS security-audits/015: a workflow execution records what kind of
+    /// person started it, so a state's manifest naming the tenant users'
+    /// context is judged by its starter; a service account or no caller
+    /// records none.
+    #[tokio::test]
+    async fn a_workflow_execution_records_its_starters_identity_kind() {
+        let tenant_user_kind = crate::domain::iam::IdentityKind::TenantUser {
+            tenant_slug: "acme".to_string(),
+        };
+        let tenant_user = identity("u-tenant", tenant_user_kind.clone());
+        assert_eq!(
+            started_record(Some(&tenant_user), None)
+                .await
+                .initiating_identity_kind,
+            Some(tenant_user_kind)
+        );
+
         let worker = identity(
             "service-account-aegis-temporal-worker",
             crate::domain::iam::IdentityKind::ServiceAccount {
                 client_id: "aegis-temporal-worker".to_string(),
             },
         );
-        let record = started_record(Some(&worker), Some(initiator)).await;
+        let record = started_record(Some(&worker), Some(a_workload().0)).await;
         assert_eq!(record.initiating_user_sub, None);
-        assert_eq!(record.initiating_user_kind, None);
+        assert_eq!(record.initiating_identity_kind, None);
         assert_eq!(record.workload_initiator, None);
+        assert_eq!(
+            started_record(Some(&worker), None).await.initiating_identity_kind,
+            None
+        );
+        assert_eq!(started_record(None, None).await.initiating_identity_kind, None);
     }
 
     /// AEGIS ADR-132's Update, G2: a workflow execution records the person

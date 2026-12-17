@@ -148,7 +148,7 @@ fn workflow_run(
 ) -> WorkflowExecution {
     let now = Utc::now();
     WorkflowExecution {
-        initiating_user_kind: kind,
+        initiating_identity_kind: kind,
         workload_initiator: workload,
         id: ExecutionId::new(),
         workflow_id: WorkflowId(workflow),
@@ -165,7 +165,7 @@ fn workflow_run(
     }
 }
 
-/// Migration 095 adds four nullable columns, and run again changes nothing.
+/// Migration 095 adds three nullable columns, and run again changes nothing.
 #[tokio::test]
 async fn migration_095_adds_nullable_columns_and_run_again_changes_nothing() {
     let Some(db) = Db::new().await else { return };
@@ -174,7 +174,6 @@ async fn migration_095_adds_nullable_columns_and_run_again_changes_nothing() {
             "SELECT table_name, column_name, data_type, is_nullable FROM information_schema.columns \
               WHERE (table_name, column_name) IN ( \
                 ('tool_approval_requests', 'workload_initiator'), \
-                ('workflow_executions', 'initiating_user_kind'), \
                 ('workflow_executions', 'workload_initiator'), \
                 ('executions', 'workload_initiator')) \
               ORDER BY table_name, column_name",
@@ -194,7 +193,7 @@ async fn migration_095_adds_nullable_columns_and_run_again_changes_nothing() {
         .collect::<Vec<_>>()
     };
     let before = columns().await;
-    assert_eq!(before.len(), 4, "{before:?}");
+    assert_eq!(before.len(), 3, "{before:?}");
     assert!(
         before.iter().all(|(_, _, t, n)| t == "jsonb" && n == "YES"),
         "{before:?}"
@@ -266,13 +265,13 @@ async fn a_workflow_runs_kind_and_workload_round_trip_and_survive_a_transition()
 
     let check = |found: &WorkflowExecution| {
         if found.id == run.id {
-            assert_eq!(found.initiating_user_kind, Some(workload_kind(&workload)));
+            assert_eq!(found.initiating_identity_kind, Some(workload_kind(&workload)));
             assert_eq!(found.workload_initiator.as_ref(), Some(&workload));
         } else if found.id == operators.id {
-            assert_eq!(found.initiating_user_kind, Some(operator.clone()));
+            assert_eq!(found.initiating_identity_kind, Some(operator.clone()));
             assert_eq!(found.workload_initiator, None);
         } else if found.id == persons.id {
-            assert_eq!(found.initiating_user_kind, None);
+            assert_eq!(found.initiating_identity_kind, None);
             assert_eq!(found.workload_initiator, None);
             assert_eq!(found.initiating_user_sub.as_deref(), Some("u-person"));
         }
@@ -304,7 +303,7 @@ async fn a_workflow_runs_kind_and_workload_round_trip_and_survive_a_transition()
         .iter()
         .for_each(check);
 
-    run.initiating_user_kind = None;
+    run.initiating_identity_kind = None;
     run.workload_initiator = None;
     run.status = ExecutionStatus::Completed;
     repo.save_for_tenant(&tenant(), &run).await.unwrap();
@@ -314,7 +313,7 @@ async fn a_workflow_runs_kind_and_workload_round_trip_and_survive_a_transition()
         .unwrap()
         .unwrap();
     assert!(matches!(read.status, ExecutionStatus::Completed));
-    assert_eq!(read.initiating_user_kind, Some(workload_kind(&workload)));
+    assert_eq!(read.initiating_identity_kind, Some(workload_kind(&workload)));
     assert_eq!(read.workload_initiator, Some(workload));
     db.drop().await;
 }

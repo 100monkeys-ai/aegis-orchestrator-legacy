@@ -748,7 +748,6 @@ async fn harness(setup: Setup) -> Harness {
     let workflow_run = match setup.workflow_id {
         Some(workflow_id) => {
             let run = crate::domain::workflow::WorkflowExecution {
-                initiating_user_kind: None,
                 workload_initiator: None,
                 id: ExecutionId::new(),
                 workflow_id: crate::domain::workflow::WorkflowId::from_uuid(workflow_id),
@@ -762,6 +761,7 @@ async fn harness(setup: Setup) -> Harness {
                 started_at: chrono::Utc::now(),
                 last_transition_at: chrono::Utc::now(),
                 initiating_user_sub: Some(USER.to_string()),
+                initiating_identity_kind: None,
             };
             crate::domain::repository::WorkflowExecutionRepository::save_for_tenant(
                 workflow_executions.as_ref(),

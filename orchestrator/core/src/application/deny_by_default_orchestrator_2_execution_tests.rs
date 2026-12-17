@@ -137,7 +137,6 @@ async fn an_agent_state_cannot_choose_a_binding_its_workflow_did_not() {
         workflows.as_ref(),
         &tenant_id,
         &crate::domain::workflow::WorkflowExecution {
-            initiating_user_kind: None,
             workload_initiator: None,
             id: crate::domain::execution::ExecutionId(workflow_execution_id),
             workflow_id: crate::domain::workflow::WorkflowId::new(),
@@ -154,6 +153,7 @@ async fn an_agent_state_cannot_choose_a_binding_its_workflow_did_not() {
             started_at: now,
             last_transition_at: now,
             initiating_user_sub: Some("u-starter".to_string()),
+            initiating_identity_kind: None,
         },
     )
     .await
