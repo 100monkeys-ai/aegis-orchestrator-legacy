@@ -1424,7 +1424,10 @@ mod tests {
             record.initiating_user_sub.as_deref(),
             Some(workload.sub.as_str())
         );
-        assert_eq!(record.initiating_identity_kind, Some(workload.identity_kind));
+        assert_eq!(
+            record.initiating_identity_kind,
+            Some(workload.identity_kind)
+        );
         assert_eq!(record.workload_initiator, Some(initiator));
     }
 
@@ -1489,10 +1492,15 @@ mod tests {
         assert_eq!(record.initiating_identity_kind, None);
         assert_eq!(record.workload_initiator, None);
         assert_eq!(
-            started_record(Some(&worker), None).await.initiating_identity_kind,
+            started_record(Some(&worker), None)
+                .await
+                .initiating_identity_kind,
             None
         );
-        assert_eq!(started_record(None, None).await.initiating_identity_kind, None);
+        assert_eq!(
+            started_record(None, None).await.initiating_identity_kind,
+            None
+        );
     }
 
     /// AEGIS ADR-132's Update, G2: a workflow execution records the person

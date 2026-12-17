@@ -265,7 +265,10 @@ async fn a_workflow_runs_kind_and_workload_round_trip_and_survive_a_transition()
 
     let check = |found: &WorkflowExecution| {
         if found.id == run.id {
-            assert_eq!(found.initiating_identity_kind, Some(workload_kind(&workload)));
+            assert_eq!(
+                found.initiating_identity_kind,
+                Some(workload_kind(&workload))
+            );
             assert_eq!(found.workload_initiator.as_ref(), Some(&workload));
         } else if found.id == operators.id {
             assert_eq!(found.initiating_identity_kind, Some(operator.clone()));
@@ -313,7 +316,10 @@ async fn a_workflow_runs_kind_and_workload_round_trip_and_survive_a_transition()
         .unwrap()
         .unwrap();
     assert!(matches!(read.status, ExecutionStatus::Completed));
-    assert_eq!(read.initiating_identity_kind, Some(workload_kind(&workload)));
+    assert_eq!(
+        read.initiating_identity_kind,
+        Some(workload_kind(&workload))
+    );
     assert_eq!(read.workload_initiator, Some(workload));
     db.drop().await;
 }

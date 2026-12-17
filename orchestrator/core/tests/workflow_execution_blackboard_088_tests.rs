@@ -45,9 +45,8 @@ use test_db::TestDb;
 const MIGRATION_088: &str =
     include_str!("../../../cli/migrations/088_workflow_execution_blackboard_flat.sql");
 const MIGRATION_095: &str = include_str!("../../../cli/migrations/095_workload_approvals.sql");
-const MIGRATION_097: &str = include_str!(
-    "../../../cli/migrations/097_workflow_execution_initiating_identity_kind.sql"
-);
+const MIGRATION_097: &str =
+    include_str!("../../../cli/migrations/097_workflow_execution_initiating_identity_kind.sql");
 
 /// A database holding every migration before 088.
 async fn before_088() -> Option<TestDb> {
