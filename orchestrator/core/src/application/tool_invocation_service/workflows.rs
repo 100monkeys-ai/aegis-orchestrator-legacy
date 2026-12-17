@@ -1764,6 +1764,7 @@ impl ToolInvocationService {
                 90,
                 500,
                 &tenant_id,
+                &crate::application::validation_service::JudgeAttribution::workflow_step(None),
             )
             .await
         {

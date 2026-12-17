@@ -67,7 +67,9 @@
 //!     judges,
 //!     Some(config),
 //!     30,
-//!     100
+//!     100,
+//!     &tenant_id,
+//!     &JudgeAttribution::workflow_step(None),
 //! ).await?;
 //! # Ok(())
 //! # }
@@ -92,6 +94,43 @@ use crate::domain::workflow::{ConfidenceWeighting, ConsensusConfig, ConsensusStr
 use anyhow::{anyhow, Result};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// The internal service a judge runs as when no person stands behind it
+/// (AEGIS security-audits/015, C).
+pub const JUDGE_SERVICE: &str = "aegis-judge";
+
+/// Who a judge started as a top-level execution acts as (AEGIS
+/// security-audits/015, C): never the operator. A child judge inherits its
+/// parent's identity and is not affected.
+#[derive(Debug, Clone)]
+pub struct JudgeAttribution {
+    /// The identity the judge is started by.
+    pub caller: crate::domain::iam::UserIdentity,
+    /// The workflow execution the judged state belongs to, recorded on the
+    /// judge's input, so the judge acts for that workflow's starter.
+    pub workflow_execution_id: Option<uuid::Uuid>,
+}
+
+impl JudgeAttribution {
+    /// A workflow state's judges, which the worker asks for: started by the
+    /// service identity [`JUDGE_SERVICE`] in `workflow_execution_id`, so each
+    /// acts for the person who started that workflow, or for no person.
+    pub fn workflow_step(workflow_execution_id: Option<uuid::Uuid>) -> Self {
+        Self {
+            caller: crate::domain::iam::UserIdentity::internal_service(JUDGE_SERVICE),
+            workflow_execution_id,
+        }
+    }
+
+    /// Judges a person's own call asks for, such as `aegis.workflow.create`
+    /// from a chat session: started as that caller.
+    pub fn caller(caller: crate::domain::iam::UserIdentity) -> Self {
+        Self {
+            caller,
+            workflow_execution_id: None,
+        }
+    }
+}
 
 pub struct ValidationService {
     event_bus: Arc<crate::infrastructure::event_bus::EventBus>,
@@ -141,6 +180,7 @@ impl ValidationService {
         timeout_seconds: u64,
         poll_interval_ms: u64,
         tenant_id: &TenantId,
+        attribution: &JudgeAttribution,
     ) -> Result<MultiJudgeConsensus> {
         if judges.is_empty() {
             return Err(anyhow!("No judges provided for validation"));
@@ -175,6 +215,7 @@ impl ValidationService {
             let tenant = tenant_id.clone();
             let event_bus = self.event_bus.clone();
             let judge_context = self.judge_context.clone();
+            let attribution = attribution.clone();
 
             futures.push(tokio::spawn(async move {
                 match Self::run_judge(
@@ -188,6 +229,7 @@ impl ValidationService {
                     poll_interval,
                     event_bus,
                     judge_context,
+                    attribution,
                 )
                 .await
                 {
@@ -275,6 +317,7 @@ impl ValidationService {
         poll_interval_ms: u64,
         event_bus: Arc<crate::infrastructure::event_bus::EventBus>,
         judge_context: Option<Arc<dyn JudgeContextSource>>,
+        _attribution: JudgeAttribution,
     ) -> Result<(AgentId, GradientResult)> {
         // Fetch the judge agent manifest to read its declared input_schema.
         // Use the system tenant so global judge agents (aegis-system scope) are always found.

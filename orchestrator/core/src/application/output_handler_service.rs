@@ -94,6 +94,7 @@ pub trait OutputHandlerService: Send + Sync {
         parent_execution_id: Option<&ExecutionId>,
         tenant_id: &TenantId,
         intent: Option<&str>,
+        workflow_execution_id: Option<uuid::Uuid>,
     ) -> Result<Option<String>, OutputHandlerError>;
 }
 
@@ -127,6 +128,7 @@ impl OutputHandlerService for StandardOutputHandlerService {
         parent_execution_id: Option<&ExecutionId>,
         tenant_id: &TenantId,
         intent: Option<&str>,
+        workflow_execution_id: Option<uuid::Uuid>,
     ) -> Result<Option<String>, OutputHandlerError> {
         let handler_type = config.handler_type_name();
 
@@ -158,6 +160,7 @@ impl OutputHandlerService for StandardOutputHandlerService {
                 *timeout_seconds,
                 intent,
                 tenant_id,
+                workflow_execution_id,
             )
             .await
             .map_err(OutputHandlerError::from),
@@ -235,6 +238,7 @@ async fn invoke_agent_handler(
     timeout_seconds: Option<u64>,
     intent: Option<&str>,
     tenant_id: &TenantId,
+    _workflow_execution_id: Option<uuid::Uuid>,
 ) -> anyhow::Result<Option<String>> {
     // Resolve the agent by name or ID. Use the system tenant so global agents are always
     // visible regardless of the execution's tenant context.
@@ -488,6 +492,10 @@ mod tests {
     /// Lifecycle service that returns a single test agent matching `agent_name`.
     struct OneAgentLifecycle {
         agent: Agent,
+        /// When set, the one tenant that sees the agent (a tenant's own
+        /// handler agent): every other tenant, the system tenant included,
+        /// sees none.
+        only_for: Option<TenantId>,
     }
 
     #[async_trait]
@@ -519,11 +527,11 @@ mod tests {
         async fn list_agents_for_tenant(&self, _tenant_id: &TenantId) -> Result<Vec<Agent>> {
             Ok(vec![self.agent.clone()])
         }
-        async fn list_agents_visible_for_tenant(
-            &self,
-            _tenant_id: &TenantId,
-        ) -> Result<Vec<Agent>> {
-            Ok(vec![self.agent.clone()])
+        async fn list_agents_visible_for_tenant(&self, tenant_id: &TenantId) -> Result<Vec<Agent>> {
+            match &self.only_for {
+                Some(only) if only != tenant_id => Ok(Vec::new()),
+                _ => Ok(vec![self.agent.clone()]),
+            }
         }
         async fn lookup_agent_for_tenant(
             &self,
@@ -562,6 +570,8 @@ mod tests {
     /// immediately.
     struct CapturingExecutionService {
         captured: Mutex<Vec<ExecutionInput>>,
+        /// The context and the caller of each top-level start.
+        started_as: Mutex<Vec<(String, Option<crate::domain::iam::UserIdentity>)>>,
         exec_id: ExecutionId,
         tenant_id: TenantId,
         agent_id: Mutex<Option<AgentId>>,
@@ -571,6 +581,7 @@ mod tests {
         fn new(tenant_id: TenantId) -> Self {
             Self {
                 captured: Mutex::new(Vec::new()),
+                started_as: Mutex::new(Vec::new()),
                 exec_id: ExecutionId::new(),
                 tenant_id,
                 agent_id: Mutex::new(None),
@@ -588,11 +599,15 @@ mod tests {
             &self,
             agent_id: AgentId,
             input: ExecutionInput,
-            _security_context_name: String,
-            _identity: Option<&crate::domain::iam::UserIdentity>,
+            security_context_name: String,
+            identity: Option<&crate::domain::iam::UserIdentity>,
         ) -> Result<ExecutionId> {
             *self.agent_id.lock().unwrap() = Some(agent_id);
             self.captured.lock().unwrap().push(input);
+            self.started_as
+                .lock()
+                .unwrap()
+                .push((security_context_name, identity.cloned()));
             Ok(self.exec_id)
         }
 
@@ -747,11 +762,93 @@ mod tests {
     /// (so tenant resolution succeeds) and `workflow_input` (so
     /// `extract_user_input` returns the prompt text verbatim for
     /// `{{input}}` rendering).
+    /// AEGIS security-audits/015, D: an output handler with no parent
+    /// execution (a ParallelAgents or ContainerRun state's) starts in the
+    /// agent runtime's context, by the output-handler service, naming the
+    /// workflow execution it belongs to, so it acts for that workflow's
+    /// starter; with no workflow it acts for no person. Never as operator.
+    #[tokio::test]
+    async fn a_rootless_output_handler_runs_in_agent_runtime_as_workflow_starter_or_output_handler_service_never_operator(
+    ) {
+        let agent_name = "test-formatter";
+        let tenant = TenantId::from_string("u-test-tenant-12345").expect("valid tenant");
+        let workflow_execution_id = uuid::Uuid::new_v4();
+        for workflow in [Some(workflow_execution_id), None] {
+            let lifecycle: Arc<dyn AgentLifecycleService> = Arc::new(OneAgentLifecycle {
+                agent: test_agent(agent_name),
+                only_for: None,
+            });
+            let capturing = Arc::new(CapturingExecutionService::new(tenant.clone()));
+            let exec_svc: Arc<dyn ExecutionService> = capturing.clone();
+
+            invoke_agent_handler(
+                &exec_svc,
+                &lifecycle,
+                agent_name,
+                None,
+                "raw-final-output",
+                None,
+                Some(5),
+                None,
+                &tenant,
+                workflow,
+            )
+            .await
+            .expect("the handler runs");
+
+            let input = &capturing.captured_inputs()[0];
+            assert_eq!(input.workflow_execution_id, workflow);
+            let (context, caller) = capturing.started_as.lock().unwrap()[0].clone();
+            assert_eq!(context, "aegis-system-agent-runtime", "{workflow:?}");
+            assert_eq!(
+                caller.map(|c| c.identity_kind),
+                Some(crate::domain::iam::IdentityKind::ServiceAccount {
+                    client_id: "aegis-output-handler".to_string()
+                }),
+                "{workflow:?}"
+            );
+        }
+    }
+
+    /// AEGIS security-audits/015 §7, step 2: a tenant's own handler agent is
+    /// found in the tenant the workflow runs in, not only among the system
+    /// tenant's agents ("Output handler agent 'gate015-echo' not found").
+    #[tokio::test]
+    async fn a_tenants_own_output_handler_agent_is_found_in_its_tenant() {
+        let agent_name = "tenant-formatter";
+        let tenant = TenantId::from_string("u-test-tenant-12345").expect("valid tenant");
+        let lifecycle: Arc<dyn AgentLifecycleService> = Arc::new(OneAgentLifecycle {
+            agent: test_agent(agent_name),
+            only_for: Some(tenant.clone()),
+        });
+        let capturing = Arc::new(CapturingExecutionService::new(tenant.clone()));
+        let exec_svc: Arc<dyn ExecutionService> = capturing.clone();
+
+        invoke_agent_handler(
+            &exec_svc,
+            &lifecycle,
+            agent_name,
+            None,
+            "raw-final-output",
+            None,
+            Some(5),
+            None,
+            &tenant,
+            Some(uuid::Uuid::new_v4()),
+        )
+        .await
+        .expect("the tenant's handler agent is found and runs");
+        assert_eq!(capturing.captured_inputs().len(), 1);
+    }
+
     #[tokio::test]
     async fn invoke_agent_handler_embeds_tenant_id_and_workflow_input_in_synthetic_payload() {
         let agent_name = "test-formatter";
         let agent = test_agent(agent_name);
-        let lifecycle: Arc<dyn AgentLifecycleService> = Arc::new(OneAgentLifecycle { agent });
+        let lifecycle: Arc<dyn AgentLifecycleService> = Arc::new(OneAgentLifecycle {
+            agent,
+            only_for: None,
+        });
         let tenant = TenantId::from_string("u-test-tenant-12345").expect("valid tenant");
 
         let capturing = Arc::new(CapturingExecutionService::new(tenant.clone()));
@@ -767,6 +864,7 @@ mod tests {
             Some(5),
             Some("summarize"),
             &tenant,
+            None,
         )
         .await
         .expect("invoke_agent_handler should succeed");
@@ -811,7 +909,10 @@ mod tests {
     async fn invoke_agent_handler_does_not_html_escape_rendered_template() {
         let agent_name = "test-formatter";
         let agent = test_agent(agent_name);
-        let lifecycle: Arc<dyn AgentLifecycleService> = Arc::new(OneAgentLifecycle { agent });
+        let lifecycle: Arc<dyn AgentLifecycleService> = Arc::new(OneAgentLifecycle {
+            agent,
+            only_for: None,
+        });
         let tenant = TenantId::from_string("u-test-tenant-12345").expect("valid tenant");
 
         let capturing = Arc::new(CapturingExecutionService::new(tenant.clone()));
@@ -831,6 +932,7 @@ mod tests {
             Some(5),
             Some("format & emit"),
             &tenant,
+            None,
         )
         .await
         .expect("invoke_agent_handler should succeed");
