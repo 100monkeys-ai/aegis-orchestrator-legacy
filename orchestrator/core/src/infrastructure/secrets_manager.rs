@@ -998,7 +998,7 @@ impl SecretsManager {
     /// and leave the cache as it was.
     ///
     /// For a secret another orchestrator process may have written or deleted
-    /// since this one last read it, where a value up to [`CACHE_TTL`] old is
+    /// since this one last read it, where a value up to 30 seconds old is
     /// a wrong answer: a client's session tokens (AEGIS ADR-150 V10).
     pub async fn read_secret_live(
         &self,
