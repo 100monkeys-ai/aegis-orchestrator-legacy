@@ -589,3 +589,12 @@ fn sslrootcert_system_is_the_clients_own_trust_roots() {
     let url = options.to_url_lossy().to_string();
     assert!(!url.contains("sslrootcert"), "{url}");
 }
+
+/// The query's future is `Send`, as the route's handler must be; built,
+/// never polled.
+#[test]
+fn the_query_future_is_send() {
+    fn send<T: Send>(_: T) {}
+    let url = SensitiveString::new(String::new());
+    send(run_read_only(&url, "SELECT 1"));
+}

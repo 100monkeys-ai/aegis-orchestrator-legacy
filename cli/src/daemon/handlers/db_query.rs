@@ -306,10 +306,14 @@ pub(crate) async fn run_read_only(
         let _ = conn.close().await;
         return Err(refusal_of(&e, url));
     }
-    sqlx::raw_sql(BEGIN_READ_ONLY)
-        .execute(&mut conn)
-        .await
-        .map_err(|e| refusal_of(&e, url))?;
+    // `fetch_many`, a boxed stream, like the query below: `RawSql::execute`
+    // is an `async fn` whose `Executor` bound leaves the handler not `Send`.
+    {
+        let mut begin = sqlx::raw_sql(BEGIN_READ_ONLY).fetch_many(&mut conn);
+        while let Some(item) = begin.next().await {
+            item.map_err(|e| refusal_of(&e, url))?;
+        }
+    }
 
     let mut answer = QueryAnswer {
         results: Vec::new(),
