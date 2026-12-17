@@ -93,7 +93,15 @@ impl GlobalScopeAuditRow {
         force: bool,
         scope_change: Option<(&str, &str)>,
     ) -> Self {
-        Self::of("workflow", actor_id, action, name, version, force, scope_change)
+        Self::of(
+            "workflow",
+            actor_id,
+            action,
+            name,
+            version,
+            force,
+            scope_change,
+        )
     }
 
     /// A row about the agent `name` at `version`.
@@ -105,7 +113,15 @@ impl GlobalScopeAuditRow {
         force: bool,
         scope_change: Option<(&str, &str)>,
     ) -> Self {
-        Self::of("agent", actor_id, action, name, version, force, scope_change)
+        Self::of(
+            "agent",
+            actor_id,
+            action,
+            name,
+            version,
+            force,
+            scope_change,
+        )
     }
 
     fn of(
