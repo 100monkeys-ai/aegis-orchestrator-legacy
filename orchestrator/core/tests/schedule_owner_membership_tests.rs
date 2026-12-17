@@ -9,13 +9,15 @@
 //! workspace, and nothing starts. A schedule in the owner's own workspace is
 //! never refused this way.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aegis_orchestrator_core::application::ports::{
     ScheduleEnginePort, TemporalScheduleDescription, TemporalScheduleSpec,
 };
 use aegis_orchestrator_core::application::schedule_service::{
-    ScheduleError, ScheduleReader, ScheduleService, ScheduledRunPort,
+    ScheduleError, ScheduleReader, ScheduleService, ScheduledRunPort, MEMBERSHIP_UNREAD_REFUSAL,
+    WORKSPACE_GONE_REFUSAL,
 };
 use aegis_orchestrator_core::domain::execution::{ExecutionId, ExecutionStatus};
 use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
@@ -127,9 +129,10 @@ impl TeamRepository for Teams {
     }
 }
 
-/// The team's active members, by `sub`.
+/// The team's active members, by `sub`; while `unreadable` is set, the
+/// read of a membership fails.
 #[derive(Default)]
-struct Members(Mutex<Vec<String>>);
+struct Members(Mutex<Vec<String>>, AtomicBool);
 
 #[async_trait]
 impl MembershipRepository for Members {
@@ -152,6 +155,11 @@ impl MembershipRepository for Members {
         Ok(Vec::new())
     }
     async fn is_active_member(&self, user_id: &str, _: &TeamId) -> Result<bool, RepositoryError> {
+        if self.1.load(Ordering::SeqCst) {
+            return Err(RepositoryError::Database(
+                "the store cannot be reached".into(),
+            ));
+        }
         Ok(self.0.lock().unwrap().iter().any(|sub| sub == user_id))
     }
     async fn count_active(&self, _: &TeamId) -> Result<u32, RepositoryError> {
@@ -177,7 +185,10 @@ fn fixture() -> Fixture {
         .expect("team");
     let store = Arc::new(InMemoryScheduleRepository::new());
     let starts = Arc::new(Starts::default());
-    let members = Arc::new(Members(Mutex::new(vec![OWNER.to_string()])));
+    let members = Arc::new(Members(
+        Mutex::new(vec![OWNER.to_string()]),
+        AtomicBool::new(false),
+    ));
     let service = ScheduleService::new(store.clone(), Arc::new(NoEngine), starts.clone());
     service.set_teams(Arc::new(Teams(team.clone())), members.clone());
     Fixture {
@@ -318,6 +329,51 @@ async fn resume_is_refused_once_the_owner_left_the_schedules_workspace() {
             Ok(ScheduleState::Paused)
         ),
         "a resume by an owner who left the workspace was not refused"
+    );
+}
+
+/// A membership that cannot be read refuses: the run asked for now is
+/// recorded refused and starts nothing.
+#[tokio::test]
+async fn a_membership_that_cannot_be_read_refuses() {
+    let f = fixture();
+    let schedule = stored(&f, &f.team.tenant_id, ScheduleState::Paused).await;
+    f.members.1.store(true, Ordering::SeqCst);
+    let pressed = f
+        .service
+        .run_now(&owner(), schedule.id)
+        .await
+        .map(|run| run.fire.outcome);
+    assert_eq!(
+        (pressed, started(&f)),
+        (
+            Err(ScheduleError::Refused(MEMBERSHIP_UNREAD_REFUSAL.into())),
+            Vec::new()
+        ),
+        "a run started though its owner's membership could not be read"
+    );
+}
+
+/// A schedule whose team no longer exists is refused and starts nothing.
+#[tokio::test]
+async fn a_schedule_of_a_team_that_is_gone_is_refused() {
+    let f = fixture();
+    let gone = Team::provision("Day Shift".into(), "founder".into(), TenantTier::Business)
+        .expect("team")
+        .tenant_id;
+    let schedule = stored(&f, &gone, ScheduleState::Paused).await;
+    let pressed = f
+        .service
+        .run_now(&owner(), schedule.id)
+        .await
+        .map(|run| run.fire.outcome);
+    assert_eq!(
+        (pressed, started(&f)),
+        (
+            Err(ScheduleError::Refused(WORKSPACE_GONE_REFUSAL.into())),
+            Vec::new()
+        ),
+        "a run started in the workspace of a team that is gone"
     );
 }
 
