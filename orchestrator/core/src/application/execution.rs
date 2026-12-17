@@ -55,7 +55,6 @@ use crate::domain::repository::ExecutionRepository;
 use crate::domain::runtime::RuntimeError;
 use crate::domain::supervisor::{
     DeclaredOutputReader, OutputHead, OutputLocation, Supervisor, SupervisorObserver,
-    DEFAULT_EXECUTION_TIMEOUT_SECONDS,
 };
 use crate::domain::volume::{
     AccessMode, FilerEndpoint, TenantId, VolumeId, VolumeMount, VolumeOwnership,
@@ -551,19 +550,6 @@ pub async fn fail_execution_outlived_bound(
     Ok(true)
 }
 
-/// The supervisor's bound on an execution of this agent, in seconds: the
-/// manifest's `spec.security.resources.timeout`, or
-/// [`DEFAULT_EXECUTION_TIMEOUT_SECONDS`]; the value `Supervisor::run_loop`
-/// enforces, recorded on the execution when it starts.
-fn execution_timeout_seconds(manifest: &crate::domain::agent::AgentManifest) -> u64 {
-    manifest
-        .spec
-        .security
-        .as_ref()
-        .and_then(|security| security.resources.parse_timeout_seconds())
-        .unwrap_or(DEFAULT_EXECUTION_TIMEOUT_SECONDS)
-}
-
 /// The execution's record, for the supervisor's task to write its ending on,
 /// or `None` when there is none or it has already ended (the container
 /// reaper, the restart pass or a cancel ended it first): such an execution
@@ -681,6 +667,13 @@ pub struct StandardExecutionService {
     seal_gateway_client: Option<Arc<dyn crate::application::ports::SealGatewayClient>>,
     /// Token issuer for minting JWTs during session pre-creation (ADR-088 §A8).
     token_issuer: Option<Arc<dyn crate::application::ports::SecurityTokenIssuerPort>>,
+    /// Core's own session store and the contexts a session is built from:
+    /// the pre-created session is recorded here as well as on the gateway,
+    /// so the issued `AEGIS_SEAL_TOKEN` works at core's `/v1/seal/invoke`.
+    issued_session_store: Option<(
+        Arc<dyn crate::domain::seal_session_repository::SealSessionRepository>,
+        Arc<dyn crate::domain::security_context::repository::SecurityContextRepository>,
+    )>,
     /// Optional output handler service invoked after execution completes (ADR-103).
     output_handler_service:
         Option<Arc<dyn crate::application::output_handler_service::OutputHandlerService>>,
@@ -1227,6 +1220,7 @@ impl StandardExecutionService {
             swarm_cancellation: None,
             seal_gateway_client: None,
             token_issuer: None,
+            issued_session_store: None,
             output_handler_service: None,
             quota_service: None,
             judge_context: None,
@@ -1306,6 +1300,42 @@ impl StandardExecutionService {
             .await
             .context("reading the workflow execution an agent state runs in")?;
         Ok(workflow_execution.and_then(|w| w.initiating_user_sub))
+    }
+
+    /// The kind of identity an agent execution acts as (AEGIS
+    /// security-audits/015): the caller's when the caller is a person; when
+    /// it is a service account starting an agent state of the workflow
+    /// execution named by `workflow_execution_id` in the same tenant, the
+    /// kind that workflow's starter was recorded as; a service account
+    /// naming no workflow is its own kind; no caller is none.
+    async fn acting_identity_kind(
+        &self,
+        identity: Option<&UserIdentity>,
+        tenant_id: &TenantId,
+        workflow_execution_id: Option<uuid::Uuid>,
+    ) -> Result<Option<crate::domain::iam::IdentityKind>> {
+        let Some(identity) = identity else {
+            return Ok(None);
+        };
+        if !matches!(
+            identity.identity_kind,
+            crate::domain::iam::IdentityKind::ServiceAccount { .. }
+        ) {
+            return Ok(Some(identity.identity_kind.clone()));
+        }
+        let (Some(workflow_execution_id), Some(workflow_executions)) =
+            (workflow_execution_id, &self.workflow_executions)
+        else {
+            return Ok(Some(identity.identity_kind.clone()));
+        };
+        let workflow_execution = workflow_executions
+            .find_by_id_for_tenant(
+                tenant_id,
+                crate::domain::execution::ExecutionId(workflow_execution_id),
+            )
+            .await
+            .context("reading the workflow execution an agent state runs in")?;
+        Ok(workflow_execution.and_then(|w| w.initiating_identity_kind))
     }
 
     /// Read the workflow executions when a service account starts an agent
@@ -1446,17 +1476,80 @@ impl StandardExecutionService {
 
     /// Attach SEAL gateway client and token issuer for session pre-creation (ADR-088 §A8).
     ///
-    /// When both are provided, `do_start_execution()` generates an ephemeral Ed25519
-    /// keypair, mints a JWT, POSTs the session to the SEAL gateway, and injects
-    /// `AEGIS_SEAL_PRIVATE_KEY` + `AEGIS_SEAL_TOKEN` into the container environment.
+    /// `do_start_execution()` generates an ephemeral Ed25519 keypair, mints a
+    /// JWT, records the session in core's own `seal_sessions` (`sessions`),
+    /// POSTs it to the SEAL gateway, and injects `AEGIS_SEAL_PRIVATE_KEY` +
+    /// `AEGIS_SEAL_TOKEN` into the container environment. The issued token
+    /// is then accepted by core's `/v1/seal/invoke`, like an attested one.
     pub fn with_seal_session_precreation(
         mut self,
         gateway_client: Arc<dyn crate::application::ports::SealGatewayClient>,
         token_issuer: Arc<dyn crate::application::ports::SecurityTokenIssuerPort>,
+        sessions: Arc<dyn crate::domain::seal_session_repository::SealSessionRepository>,
+        contexts: Arc<dyn crate::domain::security_context::repository::SecurityContextRepository>,
     ) -> Self {
         self.seal_gateway_client = Some(gateway_client);
         self.token_issuer = Some(token_issuer);
+        self.issued_session_store = Some((sessions, contexts));
         self
+    }
+
+    /// Records the session a run is issued at start in core's own store
+    /// (ADR-088 §A8): the run's agent, execution and tenant, its security
+    /// context, the issued key and token, and the token's expiry. A failure
+    /// is logged; the run still starts, and its process may attest.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_issued_session(
+        &self,
+        agent_id: AgentId,
+        execution_id: ExecutionId,
+        tenant_id: &TenantId,
+        security_context: &str,
+        public_key: Vec<u8>,
+        token: &str,
+        exp: Option<i64>,
+    ) {
+        let Some((sessions, contexts)) = &self.issued_session_store else {
+            return;
+        };
+        let context = match contexts.find_by_name(security_context).await {
+            Ok(Some(context)) => context,
+            Ok(None) => {
+                tracing::warn!(
+                    execution_id = %execution_id,
+                    security_context,
+                    "The issued SEAL session's security context is not declared; the session is not recorded in core's store"
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    execution_id = %execution_id,
+                    error = %e,
+                    "Could not read the issued SEAL session's security context; the session is not recorded in core's store"
+                );
+                return;
+            }
+        };
+        let mut session = crate::domain::seal_session::SealSession::new(
+            agent_id,
+            execution_id,
+            public_key,
+            token.to_string(),
+            context,
+            tenant_id.clone(),
+        )
+        .with_attesting_credential(crate::domain::seal_session::AttestingCredential::Issued);
+        if let Some(expires_at) = exp.and_then(|exp| chrono::DateTime::from_timestamp(exp, 0)) {
+            session.expires_at = expires_at;
+        }
+        if let Err(e) = sessions.save(session).await {
+            tracing::warn!(
+                execution_id = %execution_id,
+                error = %e,
+                "Failed to record the issued SEAL session in core's store; its process can still attest"
+            );
+        }
     }
 
     /// Attach an output handler service for post-execution egress dispatch (ADR-103).
@@ -1538,6 +1631,10 @@ impl crate::application::cluster::OwnedExecutionCanceller for StandardExecutionS
 mod remote_tools_tests;
 
 #[cfg(test)]
+#[path = "execution_issued_session_tests.rs"]
+mod issued_session_tests;
+
+#[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
@@ -1567,7 +1664,7 @@ mod tests {
 
     #[derive(Default)]
     pub(super) struct TestRuntime {
-        spawned: Mutex<Vec<WorkerRuntimeConfig>>,
+        pub(super) spawned: Mutex<Vec<WorkerRuntimeConfig>>,
         executed_inputs: Mutex<Vec<TaskInput>>,
     }
 
@@ -2342,6 +2439,7 @@ mod tests {
             _execution_id: Option<&ExecutionId>,
             _tenant_id: &TenantId,
             _intent: Option<&str>,
+            _workflow_execution_id: Option<uuid::Uuid>,
         ) -> Result<Option<String>, crate::application::output_handler_service::OutputHandlerError>
         {
             let mut guard = self.result.lock().unwrap();
@@ -3097,6 +3195,19 @@ mod tests {
         Arc<crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository>,
         uuid::Uuid,
     ) {
+        workflow_started_by_a(tenant_id, starter, None).await
+    }
+
+    /// A workflow execution of `tenant_id` started by `starter`, an identity
+    /// of `kind`.
+    async fn workflow_started_by_a(
+        tenant_id: &CoreTenantId,
+        starter: Option<&str>,
+        kind: Option<crate::domain::iam::IdentityKind>,
+    ) -> (
+        Arc<crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository>,
+        uuid::Uuid,
+    ) {
         let id = uuid::Uuid::new_v4();
         let repository = Arc::new(
             crate::infrastructure::repositories::InMemoryWorkflowExecutionRepository::new(),
@@ -3118,6 +3229,7 @@ mod tests {
                 started_at: now,
                 last_transition_at: now,
                 initiating_user_sub: starter.map(str::to_string),
+                initiating_identity_kind: kind,
             },
         )
         .await
@@ -3186,22 +3298,62 @@ mod tests {
         );
     }
 
-    /// A known limitation, pinned on purpose (AEGIS security-audits/014 §5,
-    /// security-audits/015): an agent whose manifest names the tenant users'
-    /// context is refused when a service account starts it (the Temporal
-    /// worker starting a workflow step) or when nobody does, because the
-    /// start is not yet attributed to the tenant user it acts for. 015
-    /// attributes workflow steps to their person; when it does, this test
-    /// changes with it.
+    /// AEGIS security-audits/015 PR 1, which replaces 014's pin of the
+    /// limitation: a workflow a tenant user started runs an agent state
+    /// whose manifest names the tenant users' context; the Temporal worker's
+    /// service account starts that state through gRPC `ExecuteAgent` with
+    /// the workflow execution id, the path the worker uses. The state starts
+    /// in `aegis-tenant-user`, acting for that tenant user, in the workflow.
     #[tokio::test]
-    async fn a_service_account_start_of_an_aegis_tenant_manifest_is_refused_until_015_attributes_workflow_steps(
+    async fn a_tenant_users_workflow_step_the_worker_starts_runs_in_the_tenant_context_as_that_user(
     ) {
         let tenant_id = CoreTenantId::consumer();
         let mut agent = make_agent("executor", None, None);
         agent.manifest.spec.security_context = Some("aegis-tenant-user".to_string());
+        let (workflows, workflow_execution_id) = workflow_started_by_a(
+            &tenant_id,
+            Some("u-tenant"),
+            Some(crate::domain::iam::IdentityKind::TenantUser {
+                tenant_slug: "acme".to_string(),
+            }),
+        )
+        .await;
         let (service, _runtime, _gw) =
             workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+        let service = Arc::new(service.with_workflow_executions(workflows));
+
+        let started = start_step_over_grpc(
+            service.clone(),
+            &tenant_id,
+            &agent,
+            Some(workflow_execution_id),
+        )
+        .await;
+
+        let execution = started.expect("the tenant user's workflow step starts");
+        assert_eq!(execution.security_context_name, "aegis-tenant-user");
+        assert_eq!(execution.initiating_user_sub.as_deref(), Some("u-tenant"));
+        assert_eq!(
+            execution.input.workflow_execution_id,
+            Some(workflow_execution_id),
+            "the step is recorded in its workflow"
+        );
+    }
+
+    /// The starts with no tenant user behind them stay refused the tenant
+    /// users' context (AEGIS security-audits/015 PR 1, the replaced pin): the
+    /// worker naming no workflow execution, a start with no identity, and a
+    /// step of a workflow whose starter is not a tenant user, or whose
+    /// starter's kind was never recorded.
+    #[tokio::test]
+    async fn a_tenant_context_step_with_no_tenant_user_behind_it_stays_refused() {
+        let tenant_id = CoreTenantId::consumer();
+        let mut agent = make_agent("executor", None, None);
+        agent.manifest.spec.security_context = Some("aegis-tenant-user".to_string());
         let worker = temporal_worker();
+
+        let (service, _runtime, _gw) =
+            workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
         for identity in [Some(&worker), None] {
             let mut input = workflow_step_input(VolumeId::new(), uuid::Uuid::new_v4());
             input.workflow_execution_id = None;
@@ -3209,7 +3361,7 @@ mod tests {
                 .start_execution(
                     agent.id,
                     input,
-                    "aegis-system-operator".to_string(),
+                    "aegis-system-agent-runtime".to_string(),
                     identity,
                 )
                 .await
@@ -3219,6 +3371,161 @@ mod tests {
                 "refusal: {err}"
             );
         }
+
+        for kind in [
+            Some(crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::Enterprise,
+                tenant_id: tenant_id.clone(),
+            }),
+            Some(crate::domain::iam::IdentityKind::Operator {
+                aegis_role: crate::domain::iam::AegisRole::Admin,
+            }),
+            None,
+        ] {
+            let (workflows, workflow_execution_id) =
+                workflow_started_by_a(&tenant_id, Some("u-starter"), kind.clone()).await;
+            let (service, _runtime, _gw) =
+                workspace_mount_service(&tenant_id, &[&agent], HashMap::new(), &[]).await;
+            let service = Arc::new(service.with_workflow_executions(workflows));
+            let err =
+                start_step_over_grpc(service, &tenant_id, &agent, Some(workflow_execution_id))
+                    .await
+                    .expect_err("a workflow no tenant user started may not run the tenant context");
+            assert!(err.contains("aegis-tenant-user"), "{kind:?}: {err}");
+        }
+    }
+
+    /// Start `agent` as a workflow step the way the Temporal worker does:
+    /// through the gRPC `ExecuteAgent` handler, as the worker's service
+    /// account delegating to `tenant_id`, naming `workflow_execution_id`.
+    /// Answers the started execution, or the reason the start failed.
+    async fn start_step_over_grpc(
+        service: Arc<StandardExecutionService>,
+        tenant_id: &CoreTenantId,
+        agent: &Agent,
+        workflow_execution_id: Option<uuid::Uuid>,
+    ) -> std::result::Result<Execution, String> {
+        use crate::application::validation_service::ValidationService;
+        use crate::infrastructure::aegis_runtime_proto::aegis_runtime_server::AegisRuntime;
+        use crate::infrastructure::aegis_runtime_proto::{execution_event, ExecuteAgentRequest};
+        use crate::presentation::grpc::auth_interceptor::GrpcIamAuthInterceptor;
+        use crate::presentation::grpc::server::AegisRuntimeService;
+        use futures::StreamExt;
+
+        struct Worker;
+        #[async_trait]
+        impl crate::domain::iam::IdentityProvider for Worker {
+            async fn validate_token(
+                &self,
+                _raw_jwt: &str,
+            ) -> std::result::Result<
+                crate::domain::iam::ValidatedIdentityToken,
+                crate::domain::iam::IamError,
+            > {
+                Ok(crate::domain::iam::ValidatedIdentityToken {
+                    identity: temporal_worker(),
+                    issued_at: Utc::now(),
+                    expires_at: Utc::now() + chrono::Duration::minutes(10),
+                    raw_claims: serde_json::json!({"scope": "agent:execute"}),
+                })
+            }
+            fn resolve_tier(
+                &self,
+                _token: &crate::domain::iam::ValidatedIdentityToken,
+            ) -> std::result::Result<crate::domain::iam::ZaruTier, crate::domain::iam::IamError>
+            {
+                Ok(crate::domain::iam::ZaruTier::Free)
+            }
+            fn resolve_role(
+                &self,
+                _token: &crate::domain::iam::ValidatedIdentityToken,
+            ) -> std::result::Result<crate::domain::iam::AegisRole, crate::domain::iam::IamError>
+            {
+                Err(crate::domain::iam::IamError::MissingClaim {
+                    claim: "aegis_role".to_string(),
+                })
+            }
+            fn known_realms(&self) -> Vec<crate::domain::iam::IdentityRealm> {
+                Vec::new()
+            }
+        }
+
+        let execution_service: Arc<dyn ExecutionService> = service.clone();
+        let validation = Arc::new(ValidationService::new(
+            Arc::new(EventBus::with_default_capacity()),
+            execution_service.clone(),
+            Arc::new(InMemoryAgentRepository::new()),
+        ));
+        let grpc = AegisRuntimeService::new(execution_service, validation).with_grpc_auth(
+            GrpcIamAuthInterceptor::new(
+                Arc::new(Worker),
+                &crate::domain::node_config::GrpcAuthConfig {
+                    enabled: true,
+                    exempt_methods: vec![],
+                },
+            ),
+        );
+        let mut request = tonic::Request::new(ExecuteAgentRequest {
+            agent_id: agent.id.0.to_string(),
+            input: "Compute it".to_string(),
+            context_json: String::new(),
+            parent_execution_id: None,
+            workflow_execution_id: workflow_execution_id.map(|id| id.to_string()),
+            security_policy: None,
+            tenant_id: String::new(),
+            security_context_name: None,
+            intent: None,
+            workspace_volume_id: None,
+            workspace_volume_mount_path: None,
+            workspace_remote_path: None,
+            attachments: Vec::new(),
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", "Bearer worker-token".parse().unwrap());
+        request
+            .metadata_mut()
+            .insert("x-tenant-id", tenant_id.as_str().parse().unwrap());
+        let mut events = grpc
+            .execute_agent(request)
+            .await
+            .map_err(|status| status.message().to_string())?
+            .into_inner();
+        while let Some(event) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), events.next())
+                .await
+                .map_err(|_| "no event within 5 s".to_string())?
+        {
+            match event.map_err(|status| status.message().to_string())?.event {
+                Some(execution_event::Event::ExecutionFailed(failed)) => {
+                    let started = service
+                        .list_executions_for_tenant(tenant_id, Some(agent.id), None, 10, 0)
+                        .await
+                        .unwrap();
+                    if started.is_empty() {
+                        return Err(failed.reason);
+                    }
+                    break;
+                }
+                Some(execution_event::Event::ExecutionStarted(_)) => {
+                    let started = service
+                        .list_executions_for_tenant(tenant_id, Some(agent.id), None, 10, 0)
+                        .await
+                        .unwrap();
+                    if let Some(execution) = started.into_iter().next() {
+                        return Ok(execution);
+                    }
+                }
+                _ => {}
+            }
+        }
+        service
+            .list_executions_for_tenant(tenant_id, Some(agent.id), None, 10, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .ok_or_else(|| "the stream ended with no execution started".to_string())
     }
 
     /// The same agent started for a tenant user runs in the tenant context.
@@ -5973,6 +6280,7 @@ mod tests {
                 started_at: now,
                 last_transition_at: now,
                 initiating_user_sub: Some("u-starter".to_string()),
+                initiating_identity_kind: None,
             },
         )
         .await
@@ -6130,6 +6438,7 @@ mod tests {
                 started_at: now,
                 last_transition_at: now,
                 initiating_user_sub: Some("u-starter".to_string()),
+                initiating_identity_kind: None,
             },
         )
         .await
@@ -7075,6 +7384,7 @@ mod tests {
                 started_at: now,
                 last_transition_at: now,
                 initiating_user_sub: Some("u-starter".to_string()),
+                initiating_identity_kind: None,
             },
         )
         .await
@@ -7241,6 +7551,7 @@ mod tests {
                 started_at: now,
                 last_transition_at: now,
                 initiating_user_sub: Some("u-starter".to_string()),
+                initiating_identity_kind: None,
             },
         )
         .await
@@ -9312,11 +9623,16 @@ impl StandardExecutionService {
         Self::refuse_unfilled_context(&agent, &input)?;
 
         // AEGIS security-audits/014: a manifest's aegis-tenant-* context runs
-        // only for a tenant user, whoever registered the agent.
+        // only for a tenant user, whoever registered the agent; a workflow's
+        // agent state, which the worker's service account starts, is judged
+        // by the workflow's starter (security-audits/015).
         if let Some(manifest_context) = agent.manifest.spec.security_context.as_deref() {
+            let acting_kind = self
+                .acting_identity_kind(identity, &tenant_id, input.workflow_execution_id)
+                .await?;
             crate::domain::security_context::refuse_tenant_context_unless_tenant_user(
                 manifest_context,
-                identity.map(|id| &id.identity_kind),
+                acting_kind.as_ref(),
             )
             .map_err(|refusal| anyhow!("Forbidden: {refusal}"))?;
         }
@@ -9419,7 +9735,7 @@ impl StandardExecutionService {
         );
         // The supervisor's bound on this execution, recorded from its first
         // save, so every record of it carries its deadline (ADR-040).
-        execution.timeout_seconds = Some(execution_timeout_seconds(&agent.manifest));
+        execution.timeout_seconds = Some(agent.manifest.execution_bound_seconds());
 
         // Persist the acting person's sub for later recovery by the dispatch
         // gateway: never a service account's (AEGIS ADR-132's Update, G2).
@@ -9718,6 +10034,20 @@ impl StandardExecutionService {
                         allowed_tool_patterns: pre_create_tool_patterns,
                     };
 
+                    // Core's own store too, with the same token, key and
+                    // expiry: a container reaches only the orchestrator, and
+                    // core's /v1/seal/invoke finds a session there.
+                    self.record_issued_session(
+                        agent_id,
+                        execution_id,
+                        &tenant_id,
+                        &seal_security_context,
+                        public_key_bytes.to_vec(),
+                        &token,
+                        claims.exp,
+                    )
+                    .await;
+
                     if let Err(e) = gateway_client.create_session(session_request).await {
                         tracing::warn!(
                             execution_id = %execution_id,
@@ -9818,7 +10148,7 @@ impl StandardExecutionService {
         }
 
         // Convert resource limits from domain format to runtime format
-        let execution_timeout_seconds = execution_timeout_seconds(&agent.manifest);
+        let execution_timeout_seconds = agent.manifest.execution_bound_seconds();
         let resources = if let Some(security) = &agent.manifest.spec.security {
             crate::domain::runtime::ResourceLimits {
                 cpu_millis: Some(security.resources.cpu),
@@ -10321,6 +10651,7 @@ impl StandardExecutionService {
                                     Some(&execution_id),
                                     &tenant_id_for_output_handler,
                                     intent_for_handler.as_deref(),
+                                    None,
                                 )
                                 .await
                             {
@@ -10780,7 +11111,7 @@ impl ExecutionService for StandardExecutionService {
             agent.manifest.spec.runtime.model.clone(),
         );
 
-        let execution_timeout_seconds = execution_timeout_seconds(&agent.manifest);
+        let execution_timeout_seconds = agent.manifest.execution_bound_seconds();
         let resources = if let Some(security) = &agent.manifest.spec.security {
             crate::domain::runtime::ResourceLimits {
                 cpu_millis: Some(security.resources.cpu),

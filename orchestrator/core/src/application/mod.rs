@@ -93,6 +93,7 @@ pub mod run_container_step;
 pub mod script_service;
 pub mod start_workflow_execution;
 pub mod stimulus;
+pub mod stimulus_router;
 pub mod storage_event_persister;
 pub mod storage_router;
 pub mod team_service;
@@ -104,6 +105,7 @@ pub mod user_volume_service;
 pub mod volume_leases;
 pub mod volume_manager;
 pub mod workflow_scope;
+pub mod workload_identity_service;
 
 // Re-export use cases for convenience
 pub use complete_workflow_execution::{

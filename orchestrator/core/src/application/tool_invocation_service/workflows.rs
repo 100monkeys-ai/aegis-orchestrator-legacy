@@ -59,89 +59,41 @@ fn fill_attachment_names(
 }
 
 impl ToolInvocationService {
-    /// Build a [`crate::application::workflow_scope::ScopeChangeRequester`] from tool args and the active security context.
-    ///
-    /// Callers MUST supply `user_id` and `roles` in the tool args so that the
-    /// authorization check in [`crate::application::workflow_scope::WorkflowScopeService::change_scope`] evaluates
-    /// against the *actual* caller identity.  When `roles` is omitted the
-    /// requester is constructed with an empty role set — fail-closed — so the
-    /// downstream authorization check will reject any privileged transition.
-    fn resolve_scope_change_requester(
-        args: &Value,
+    /// The requester of `aegis.workflow.promote` and `demote`, from the
+    /// identity the dispatch was authenticated as and nothing the call
+    /// supplies (AEGIS security-audits/020): whether it is an operator comes
+    /// from `scope` ([`crate::domain::iam::TenantScope::is_operator`]), and
+    /// its user from the caller's `sub`, else the security context's name.
+    /// The tools once read `roles` and `user_id` from their arguments, so a
+    /// caller that passed `"roles": ["aegis:operator"]` promoted to global.
+    pub(super) fn resolve_scope_change_requester(
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
         security_context: &crate::domain::security_context::SecurityContext,
         tenant_id: &TenantId,
-    ) -> Result<crate::application::workflow_scope::ScopeChangeRequester, SealSessionError> {
-        let user_id = args
-            .get("user_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&security_context.name)
-            .to_string();
-
-        let roles: Vec<String> = args
-            .get("roles")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Ok(crate::application::workflow_scope::ScopeChangeRequester {
-            user_id,
-            roles,
+        scope: &crate::domain::iam::TenantScope,
+    ) -> crate::application::workflow_scope::ScopeChangeRequester {
+        crate::application::workflow_scope::ScopeChangeRequester {
+            user_id: caller_identity
+                .map(|identity| identity.sub.clone())
+                .unwrap_or_else(|| security_context.name.clone()),
             tenant_id: tenant_id.clone(),
-        })
+            operator: scope.is_operator(),
+        }
     }
 
-    pub(super) async fn invoke_aegis_workflow_delete_tool(
+    /// The scope service the MCP tools change a scope through, recording
+    /// each change in the global-scope audit sink when one is configured.
+    fn workflow_scope_service(
         &self,
-        args: &mut Value,
-        _scope: &crate::domain::iam::TenantScope,
-    ) -> Result<ToolInvocationResult, SealSessionError> {
-        let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
-        let name = args.get("name").and_then(|v| v.as_str()).ok_or_else(|| {
-            SealSessionError::InvalidArguments(
-                "aegis.workflow.delete requires 'name' string".to_string(),
-            )
-        })?;
-
-        let repo = match &self.workflow_repository {
-            Some(repo) => repo,
-            None => {
-                return Ok(ToolInvocationResult::Direct(serde_json::json!({
-                    "tool": "aegis.workflow.delete",
-                    "error": "Workflow repository not configured"
-                })));
-            }
-        };
-
-        // Find by name or ID
-        let workflow_id = match repo.find_by_name_for_tenant(&tenant_id, name).await {
-            Ok(Some(w)) => w.id,
-            _ => {
-                if let Ok(uuid) = uuid::Uuid::parse_str(name) {
-                    crate::domain::workflow::WorkflowId(uuid)
-                } else {
-                    return Ok(ToolInvocationResult::Direct(serde_json::json!({
-                        "tool": "aegis.workflow.delete",
-                        "error": "Workflow not found"
-                    })));
-                }
-            }
-        };
-
-        match repo.delete_for_tenant(&tenant_id, workflow_id).await {
-            Ok(_) => Ok(ToolInvocationResult::Direct(serde_json::json!({
-                "tool": "aegis.workflow.delete",
-                "deleted": true,
-                "workflow_id": workflow_id.0.to_string()
-            }))),
-            Err(e) => Ok(ToolInvocationResult::Direct(serde_json::json!({
-                "tool": "aegis.workflow.delete",
-                "deleted": false,
-                "error": format!("Failed to delete workflow: {e}")
-            }))),
+        repo: &Arc<dyn crate::domain::repository::WorkflowRepository>,
+    ) -> crate::application::workflow_scope::WorkflowScopeService {
+        let service = crate::application::workflow_scope::WorkflowScopeService::new(
+            repo.clone(),
+            self.event_bus.clone(),
+        );
+        match &self.global_scope_audit {
+            Some(sink) => service.with_audit(sink.clone()),
+            None => service,
         }
     }
 
@@ -1212,6 +1164,7 @@ impl ToolInvocationService {
     pub(super) async fn invoke_aegis_workflow_promote_tool(
         &self,
         args: &mut Value,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
         security_context: &crate::domain::security_context::SecurityContext,
         _scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
@@ -1273,12 +1226,14 @@ impl ToolInvocationService {
             }
         };
 
-        let requester = Self::resolve_scope_change_requester(args, security_context, &tenant_id)?;
-
-        let scope_service = crate::application::workflow_scope::WorkflowScopeService::new(
-            repo.clone(),
-            self.event_bus.clone(),
+        let requester = Self::resolve_scope_change_requester(
+            caller_identity,
+            security_context,
+            &tenant_id,
+            _scope,
         );
+
+        let scope_service = self.workflow_scope_service(repo);
 
         match scope_service
             .change_scope(workflow.id, target_scope.clone(), &requester)
@@ -1303,6 +1258,7 @@ impl ToolInvocationService {
     pub(super) async fn invoke_aegis_workflow_demote_tool(
         &self,
         args: &mut Value,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
         security_context: &crate::domain::security_context::SecurityContext,
         _scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
@@ -1364,12 +1320,14 @@ impl ToolInvocationService {
             }
         };
 
-        let requester = Self::resolve_scope_change_requester(args, security_context, &tenant_id)?;
-
-        let scope_service = crate::application::workflow_scope::WorkflowScopeService::new(
-            repo.clone(),
-            self.event_bus.clone(),
+        let requester = Self::resolve_scope_change_requester(
+            caller_identity,
+            security_context,
+            &tenant_id,
+            _scope,
         );
+
+        let scope_service = self.workflow_scope_service(repo);
 
         match scope_service
             .change_scope(workflow.id, target_scope.clone(), &requester)
@@ -1418,10 +1376,7 @@ impl ToolInvocationService {
             _ => {
                 if let Ok(uuid) = uuid::Uuid::parse_str(name) {
                     match repo
-                        .find_by_id_for_tenant(
-                            &tenant_id,
-                            crate::domain::workflow::WorkflowId(uuid),
-                        )
+                        .find_by_id_visible(&tenant_id, crate::domain::workflow::WorkflowId(uuid))
                         .await
                     {
                         Ok(Some(w)) => w,
@@ -1573,10 +1528,16 @@ impl ToolInvocationService {
         }
     }
 
-    /// Validate a workflow manifest deterministically and by its judges, then
-    /// register it in the caller's tenant, resolved from the scope as
-    /// `aegis.workflow.update` resolves it; a tenant the caller may not name
-    /// is refused before anything is validated or registered.
+    /// Check a workflow manifest at once and start its creation: the
+    /// manifest is parsed and checked for cycles and for its thresholded
+    /// routing, and each judge is found among the agents the caller's tenant
+    /// sees, then the built-in run [`WORKFLOW_CREATE_WORKFLOW_NAME`] is
+    /// started as the caller, in the tenant resolved from the scope as
+    /// `aegis.workflow.update` resolves it. Its one step judges the manifest
+    /// and registers it on pass, so the call answers at once, with that
+    /// run's id, and never waits on a judge. A tenant the caller may not name
+    /// is refused before anything is checked or started.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn invoke_aegis_workflow_create_tool(
         &self,
         args: &mut Value,
@@ -1584,41 +1545,75 @@ impl ToolInvocationService {
         agent_id: AgentId,
         iteration_number: u8,
         tool_audit_history: &[TrajectoryStep],
-        _scope: &crate::domain::iam::TenantScope,
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
+        scope: &crate::domain::iam::TenantScope,
     ) -> Result<ToolInvocationResult, SealSessionError> {
-        let manifest_yaml = args
-            .get("manifest_yaml")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| {
-                SealSessionError::InvalidArguments(
-                    "aegis.workflow.create requires 'manifest_yaml' string".to_string(),
-                )
-            })?;
+        let mut request = WorkflowCreateRequest::from_args(args)?;
+        request.iteration_number = iteration_number;
+        request.agent_id = Some(agent_id.0.to_string());
+        request.tool_audit_history =
+            Self::build_tool_audit_history(execution_id, iteration_number, tool_audit_history);
 
-        let task_context = args
-            .get("task_context")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let tenant_id = Self::enforce_tenant_arg(args, scope)?;
 
-        let min_score = args
-            .get("min_score")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.8);
-        let min_confidence = args
-            .get("min_confidence")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.7);
+        if let Err(refused) = self.workflow_create_checks(&request, &tenant_id).await? {
+            return Ok(ToolInvocationResult::Direct(refused));
+        }
 
-        let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+        let Some(start_use_case) = &self.start_workflow_execution_use_case else {
+            return Ok(ToolInvocationResult::Direct(serde_json::json!({
+                "tool": "aegis.workflow.create",
+                "error": "Workflow execution service not configured"
+            })));
+        };
 
-        let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
+        // Started as the person who called the tool, so the run's judges act
+        // for that person (AEGIS security-audits/015, C).
+        match start_use_case
+            .start_execution_for_tenant(
+                &tenant_id,
+                crate::application::start_workflow_execution::StartWorkflowExecutionRequest {
+                    workflow_id: WORKFLOW_CREATE_WORKFLOW_NAME.to_string(),
+                    input: serde_json::json!({ "request": request.to_json().to_string() }),
+                    blackboard: None,
+                    version: None,
+                    tenant_id: Some(tenant_id.clone()),
+                    security_context_name: Some("aegis-system-agent-runtime".to_string()),
+                    intent: None,
+                },
+                caller_identity,
+            )
+            .await
+        {
+            Ok(started) => Ok(ToolInvocationResult::Direct(serde_json::json!({
+                "tool": "aegis.workflow.create",
+                "status": "started",
+                "execution_id": started.execution_id,
+                "deterministic_validation": {"passed": true},
+                "deployed": false,
+                "next": workflow_create_next_step(&started.execution_id),
+            }))),
+            Err(e) => Ok(ToolInvocationResult::Direct(serde_json::json!({
+                "tool": "aegis.workflow.create",
+                "error": format!("Failed to start the workflow's creation: {e}")
+            }))),
+        }
+    }
 
-        let workflow = match WorkflowParser::parse_yaml(&manifest_yaml) {
+    /// The checks `aegis.workflow.create` makes before anything is judged,
+    /// made again by the run's step: the manifest parses, has no cycle and
+    /// routes its thresholded states by score, and each judge is found among
+    /// the agents `tenant_id` sees, by its name or its agent id. `Ok(Err)` is
+    /// the answer refusing the manifest.
+    async fn workflow_create_checks(
+        &self,
+        request: &WorkflowCreateRequest,
+        tenant_id: &TenantId,
+    ) -> Result<Result<(Workflow, Vec<(AgentId, f64)>), Value>, SealSessionError> {
+        let workflow = match WorkflowParser::parse_yaml(&request.manifest_yaml) {
             Ok(w) => w,
             Err(e) => {
-                return Ok(ToolInvocationResult::Direct(serde_json::json!({
+                return Ok(Err(serde_json::json!({
                     "tool": "aegis.workflow.create",
                     "deterministic_validation": {
                         "passed": false,
@@ -1631,7 +1626,7 @@ impl ToolInvocationService {
         };
 
         if let Err(e) = WorkflowValidator::check_for_cycles(&workflow) {
-            return Ok(ToolInvocationResult::Direct(serde_json::json!({
+            return Ok(Err(serde_json::json!({
                 "tool": "aegis.workflow.create",
                 "deterministic_validation": {
                     "passed": false,
@@ -1645,7 +1640,7 @@ impl ToolInvocationService {
         let semantic_guard_violations =
             collect_thresholded_transition_semantic_violations(&workflow);
         if !semantic_guard_violations.is_empty() {
-            return Ok(ToolInvocationResult::Direct(serde_json::json!({
+            return Ok(Err(serde_json::json!({
                 "tool": "aegis.workflow.create",
                 "deterministic_validation": {"passed": true},
                 "semantic_validation": {
@@ -1656,6 +1651,75 @@ impl ToolInvocationService {
                 "deployed": false
             })));
         }
+
+        if request.judge_agents.is_empty() {
+            return Ok(Err(serde_json::json!({
+                "tool": "aegis.workflow.create",
+                "deterministic_validation": {"passed": true},
+                "semantic_validation": {
+                    "passed": false,
+                    "error": "No judge agents provided",
+                },
+                "deployed": false
+            })));
+        }
+
+        let mut judges: Vec<(AgentId, f64)> = Vec::with_capacity(request.judge_agents.len());
+        // A judge is named by its name or by its agent id, among the agents
+        // the tenant sees.
+        for judge_name in &request.judge_agents {
+            let judge_id = match uuid::Uuid::parse_str(judge_name) {
+                Ok(id) => {
+                    let id = AgentId(id);
+                    self.agent_lifecycle
+                        .get_agent_visible(tenant_id, id)
+                        .await
+                        .map_err(|e| {
+                            SealSessionError::NotFound(format!(
+                                "Judge agent '{judge_name}' not found: {e}"
+                            ))
+                        })?;
+                    id
+                }
+                Err(_) => self
+                    .agent_lifecycle
+                    .lookup_agent_visible_for_tenant(tenant_id, judge_name)
+                    .await
+                    .map_err(|e| {
+                        SealSessionError::InternalError(format!(
+                            "Failed to lookup judge agent '{judge_name}': {e}"
+                        ))
+                    })?
+                    .ok_or_else(|| {
+                        SealSessionError::NotFound(format!("Judge agent '{judge_name}' not found"))
+                    })?,
+            };
+            judges.push((judge_id, 1.0));
+        }
+
+        Ok(Ok((workflow, judges)))
+    }
+
+    /// The step of a run of [`WORKFLOW_CREATE_WORKFLOW_NAME`]: `request`'s
+    /// manifest checked again, judged by its judges as part of the run, so
+    /// each acts for the person who started it (AEGIS security-audits/015),
+    /// and registered in `tenant_id` when they pass it. Answers what
+    /// `aegis.workflow.create` answered when it judged in its own call.
+    pub(super) async fn judge_and_register_workflow(
+        &self,
+        tenant_id: &TenantId,
+        run: uuid::Uuid,
+        request: &WorkflowCreateRequest,
+    ) -> Result<Value, SealSessionError> {
+        let (workflow, judges) = match self.workflow_create_checks(request, tenant_id).await? {
+            Ok(checked) => checked,
+            Err(refused) => return Ok(refused),
+        };
+        let manifest_yaml = request.manifest_yaml.as_str();
+        let task_context = request.task_context.as_str();
+        let min_score = request.min_score;
+        let min_confidence = request.min_confidence;
+        let force = request.force;
 
         let validation_service = self.validation_service.as_ref().ok_or_else(|| {
             SealSessionError::ConfigurationError(
@@ -1668,45 +1732,6 @@ impl ToolInvocationService {
                     "Workflow registration use case not configured".to_string(),
                 )
             })?;
-
-        let judge_names: Vec<String> = args
-            .get("judge_agents")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect::<Vec<String>>()
-            })
-            .unwrap_or_else(|| vec!["code-quality-judge".to_string()]);
-
-        if judge_names.is_empty() {
-            return Ok(ToolInvocationResult::Direct(serde_json::json!({
-                "tool": "aegis.workflow.create",
-                "deterministic_validation": {"passed": true},
-                "semantic_validation": {
-                    "passed": false,
-                    "error": "No judge agents provided",
-                },
-                "deployed": false
-            })));
-        }
-
-        let mut judges: Vec<(AgentId, f64)> = Vec::with_capacity(judge_names.len());
-        for judge_name in &judge_names {
-            let judge_id = self
-                .agent_lifecycle
-                .lookup_agent_visible_for_tenant(&tenant_id, judge_name)
-                .await
-                .map_err(|e| {
-                    SealSessionError::InternalError(format!(
-                        "Failed to lookup judge agent '{judge_name}': {e}"
-                    ))
-                })?
-                .ok_or_else(|| {
-                    SealSessionError::NotFound(format!("Judge agent '{judge_name}' not found"))
-                })?;
-            judges.push((judge_id, 1.0));
-        }
 
         let criteria = if task_context.is_empty() {
             "Evaluate this workflow manifest for correctness, transition safety, DDD alignment, and production readiness. Thresholded validator states must use explicit score-based routing: require `score_below` for low-score outcomes, and reject any state that mixes `on_success` with `score_*` transitions."
@@ -1726,20 +1751,39 @@ impl ToolInvocationService {
                 "state_count": workflow.spec.states.len(),
                 "force": force,
                 "task_context": task_context,
-                "iteration_number": iteration_number,
-                "tool_audit_history": Self::build_tool_audit_history(
-                    execution_id,
-                    iteration_number,
-                    tool_audit_history,
-                ),
+                "iteration_number": request.iteration_number,
+                "tool_audit_history": request.tool_audit_history,
             })),
         };
 
+        let agent_id = request
+            .agent_id
+            .as_deref()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .map(AgentId)
+            .unwrap_or_default();
+
+        // Each judge is waited for as long as its own manifest bounds its
+        // execution (`spec.security.resources.timeout`, the supervisor's
+        // default when it gives none): the supervisor ends a judge there, so
+        // no judge is called timed out while it may still answer.
+        let mut judge_bound_seconds = 0;
+        for (judge_id, _) in &judges {
+            let judge = self
+                .agent_lifecycle
+                .get_agent_visible(tenant_id, *judge_id)
+                .await
+                .map_err(|e| {
+                    SealSessionError::NotFound(format!("Judge agent '{judge_id}' not found: {e}"))
+                })?;
+            judge_bound_seconds = judge_bound_seconds.max(judge.manifest.execution_bound_seconds());
+        }
+
         // A judge that fails is the manifest's semantic validation failing,
-        // answered to the caller in the words the judges' failure gives.
+        // answered in the words the judges' failure gives.
         let semantic_consensus = match validation_service
             .validate_with_judges(
-                execution_id,
+                crate::domain::execution::ExecutionId(run),
                 agent_id,
                 0,
                 semantic_request,
@@ -1752,15 +1796,16 @@ impl ToolInvocationService {
                     min_judges_required: 1,
                     confidence_weighting: Some(ConfidenceWeighting::default()),
                 }),
-                90,
+                judge_bound_seconds,
                 500,
-                &tenant_id,
+                tenant_id,
+                &crate::application::validation_service::JudgeAttribution::workflow_step(Some(run)),
             )
             .await
         {
             Ok(consensus) => consensus,
             Err(e) => {
-                return Ok(ToolInvocationResult::Direct(serde_json::json!({
+                return Ok(serde_json::json!({
                     "tool": "aegis.workflow.create",
                     "deterministic_validation": {"passed": true},
                     "semantic_validation": {
@@ -1768,7 +1813,7 @@ impl ToolInvocationService {
                         "error": format!("Workflow semantic validation failed: {e:#}"),
                     },
                     "deployed": false
-                })));
+                }));
             }
         };
 
@@ -1776,7 +1821,7 @@ impl ToolInvocationService {
             && semantic_consensus.consensus_confidence >= min_confidence;
 
         if !semantic_passed {
-            return Ok(ToolInvocationResult::Direct(serde_json::json!({
+            return Ok(serde_json::json!({
                 "tool": "aegis.workflow.create",
                 "deterministic_validation": {"passed": true},
                 "semantic_validation": {
@@ -1790,13 +1835,13 @@ impl ToolInvocationService {
                     "strategy": semantic_consensus.strategy,
                 },
                 "deployed": false
-            })));
+            }));
         }
 
         match register_workflow_use_case
             .register_workflow_for_tenant(
-                &tenant_id,
-                &manifest_yaml,
+                tenant_id,
+                manifest_yaml,
                 force,
                 crate::domain::workflow::WorkflowScope::Tenant,
             )
@@ -1808,14 +1853,14 @@ impl ToolInvocationService {
                         "workflows",
                         &registered.name,
                         &registered.version,
-                        &manifest_yaml,
+                        manifest_yaml,
                     )
                     .map_err(|e| {
                         SealSessionError::InternalError(format!(
                             "Workflow deployed but failed to persist manifest: {e}"
                         ))
                     })?;
-                Ok(ToolInvocationResult::Direct(serde_json::json!({
+                Ok(serde_json::json!({
                     "tool": "aegis.workflow.create",
                     "deterministic_validation": {"passed": true},
                     "semantic_validation": {
@@ -1833,13 +1878,13 @@ impl ToolInvocationService {
                     },
                     "manifest_yaml": manifest_yaml,
                     "manifest_path": persisted_path
-                })))
+                }))
             }
             Err(e) => {
                 let err_str = e.to_string();
                 if err_str.contains("already exists") {
                     let wf_version = workflow.metadata.version.clone().unwrap_or_default();
-                    Ok(ToolInvocationResult::Direct(serde_json::json!({
+                    Ok(serde_json::json!({
                         "tool": "aegis.workflow.create",
                         "status": "conflict",
                         "error": format!(
@@ -1849,9 +1894,9 @@ impl ToolInvocationService {
                             wf_version,
                         ),
                         "hint": "increment_version"
-                    })))
+                    }))
                 } else {
-                    Ok(ToolInvocationResult::Direct(serde_json::json!({
+                    Ok(serde_json::json!({
                         "tool": "aegis.workflow.create",
                         "deterministic_validation": {"passed": true},
                         "semantic_validation": {
@@ -1862,7 +1907,7 @@ impl ToolInvocationService {
                         },
                         "deployed": false,
                         "errors": [format!("Workflow registration failed: {}", e)]
-                    })))
+                    }))
                 }
             }
         }
@@ -1887,6 +1932,111 @@ impl ToolInvocationService {
         let file_path = target_dir.join(format!("{safe_version}.yaml"));
         std::fs::write(&file_path, manifest_yaml)?;
         Ok(Some(path_to_string(&file_path)))
+    }
+}
+
+/// The built-in workflow `aegis.workflow.create` starts: its one step,
+/// `workflow_create`, judges the manifest and registers it on pass.
+pub(super) const WORKFLOW_CREATE_WORKFLOW_NAME: &str = "builtin-workflow-create";
+
+/// How long, in seconds, the answer of `aegis.workflow.create` tells its
+/// caller to wait on the run at a time, under an MCP caller's own limit.
+const WORKFLOW_CREATE_WAIT_SECONDS: u64 = 45;
+
+/// What `aegis.workflow.create`'s answer tells its caller to do next.
+fn workflow_create_next_step(execution_id: &str) -> String {
+    format!(
+        "The workflow is not registered yet: its judges are judging it. Call aegis.workflow.wait with execution_id {execution_id} and timeout_seconds {WORKFLOW_CREATE_WAIT_SECONDS}, and again while it answers timed_out: true. When the run ends, its blackboard's outcome is created, with the workflow's name and version, or not_created, with the reason."
+    )
+}
+
+/// What `aegis.workflow.create` judges and registers: the tool's arguments,
+/// carried to its run's step as one JSON object.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct WorkflowCreateRequest {
+    pub(super) manifest_yaml: String,
+    pub(super) task_context: String,
+    pub(super) min_score: f64,
+    pub(super) min_confidence: f64,
+    pub(super) force: bool,
+    /// Each judge by its name or its agent id.
+    pub(super) judge_agents: Vec<String>,
+    /// The try of the calling agent's execution, given to the judges.
+    pub(super) iteration_number: u8,
+    /// The calling agent's tool calls, given to the judges.
+    pub(super) tool_audit_history: Value,
+    /// The calling agent, when an agent called.
+    pub(super) agent_id: Option<String>,
+}
+
+impl WorkflowCreateRequest {
+    /// Read from the tool's arguments, or from the request a run carries:
+    /// `manifest_yaml` is required; `judge_agents` absent names the default
+    /// judge `code-quality-judge`.
+    pub(super) fn from_args(args: &Value) -> Result<Self, SealSessionError> {
+        let manifest_yaml = args
+            .get("manifest_yaml")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                SealSessionError::InvalidArguments(
+                    "aegis.workflow.create requires 'manifest_yaml' string".to_string(),
+                )
+            })?;
+        Ok(Self {
+            manifest_yaml,
+            task_context: args
+                .get("task_context")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            min_score: args
+                .get("min_score")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.8),
+            min_confidence: args
+                .get("min_confidence")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.7),
+            force: args.get("force").and_then(|v| v.as_bool()).unwrap_or(false),
+            judge_agents: args
+                .get("judge_agents")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["code-quality-judge".to_string()]),
+            iteration_number: args
+                .get("iteration_number")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u8::try_from(n).ok())
+                .unwrap_or(0),
+            tool_audit_history: args
+                .get("tool_audit_history")
+                .cloned()
+                .unwrap_or(Value::Null),
+            agent_id: args
+                .get("agent_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        })
+    }
+
+    /// The request as its run carries it, read back by [`Self::from_args`].
+    pub(super) fn to_json(&self) -> Value {
+        serde_json::json!({
+            "manifest_yaml": self.manifest_yaml,
+            "task_context": self.task_context,
+            "min_score": self.min_score,
+            "min_confidence": self.min_confidence,
+            "force": self.force,
+            "judge_agents": self.judge_agents,
+            "iteration_number": self.iteration_number,
+            "tool_audit_history": self.tool_audit_history,
+            "agent_id": self.agent_id,
+        })
     }
 }
 
@@ -2610,6 +2760,47 @@ mod workflow_run_tests {
         }
     }
 
+    /// A global built-in workflow, `transcribe-audio` as its template
+    /// reads, saved under the system tenant as the daemon's boot saves it.
+    async fn with_the_transcribe_audio_built_in(h: &Harness) -> Workflow {
+        let mut workflow =
+            WorkflowParser::parse_yaml(TRANSCRIBE_AUDIO).expect("the template parses");
+        workflow.scope = crate::domain::workflow::WorkflowScope::Global;
+        crate::domain::repository::WorkflowRepository::save_for_tenant(
+            h.workflow_repository.as_ref(),
+            &TenantId::system(),
+            &workflow,
+        )
+        .await
+        .unwrap();
+        workflow
+    }
+
+    async fn export(h: &Harness, name: &str) -> Value {
+        direct(
+            h.service
+                .invoke_aegis_workflow_export_tool(&mut json!({ "name": name }), &scope(OWNER))
+                .await
+                .expect("aegis.workflow.export answers"),
+        )
+    }
+
+    /// A built-in workflow aegis.workflow.list lists is exported by name
+    /// and by id: the export resolves over the set the caller sees.
+    #[tokio::test]
+    async fn a_built_in_workflow_is_exported_by_name_and_by_id() {
+        let h = harness();
+        let workflow = with_the_transcribe_audio_built_in(&h).await;
+        let mut complaints = Vec::new();
+        for name in [workflow.metadata.name.clone(), workflow.id.0.to_string()] {
+            let answer = export(&h, &name).await;
+            if answer.get("name").and_then(Value::as_str) != Some(workflow.metadata.name.as_str()) {
+                complaints.push(format!("export of {name} answered {answer}"));
+            }
+        }
+        assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+
     /// W49b (3): a run `aegis.workflow.run` starts with a `goal_id` is bound
     /// to that goal, as `aegis.workflow.generate` binds its run, so the
     /// goal's cancel reaches it.
@@ -2741,5 +2932,277 @@ mod workflow_run_tests {
         );
         assert!(answer.get("execution_id").is_none(), "{answer}");
         assert_eq!(h.created(), 0, "an execution was created for a refused run");
+    }
+}
+
+/// AEGIS security-audits/020: `aegis.workflow.promote` and `.demote` take
+/// whether their caller is an operator from the identity the dispatch was
+/// authenticated as, never from the `roles` the caller passes.
+#[cfg(test)]
+mod scope_requester_tests {
+    use super::*;
+    use crate::domain::iam::tenant_scope::EscalationScope;
+    use crate::domain::iam::{AegisRole, IdentityKind, TenantScope, ZaruTier};
+    use crate::domain::security_context::SecurityContext;
+
+    fn security_context() -> SecurityContext {
+        SecurityContext {
+            name: "zaru-free".to_string(),
+            description: String::new(),
+            capabilities: vec![],
+            deny_list: vec![],
+            metadata: crate::domain::security_context::SecurityContextMetadata {
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+                version: 1,
+            },
+        }
+    }
+
+    fn consumer() -> (TenantId, TenantScope) {
+        let tenant = TenantId::from_realm_slug("u-1").unwrap();
+        let scope = TenantScope::new(
+            tenant.clone(),
+            IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Free,
+                tenant_id: tenant.clone(),
+            },
+        );
+        (tenant, scope)
+    }
+
+    fn identity(sub: &str, identity_kind: IdentityKind) -> crate::domain::iam::UserIdentity {
+        crate::domain::iam::UserIdentity {
+            sub: sub.to_string(),
+            realm_slug: "zaru-consumer".to_string(),
+            email: None,
+            email_verified: false,
+            name: None,
+            identity_kind,
+        }
+    }
+
+    /// A consumer is no operator whatever its call says: the requester is
+    /// built from the caller's identity alone, and the tools' `roles` and
+    /// `user_id` arguments are read by nothing.
+    #[test]
+    fn a_consumer_is_no_operator_and_is_named_by_its_sub() {
+        let (tenant, scope) = consumer();
+        let caller = identity("consumer-sub", scope.identity_kind.clone());
+        let requester = ToolInvocationService::resolve_scope_change_requester(
+            Some(&caller),
+            &security_context(),
+            &tenant,
+            &scope,
+        );
+        assert!(!requester.operator);
+        assert_eq!(requester.user_id, "consumer-sub");
+    }
+
+    #[test]
+    fn an_operator_identity_is_an_operator() {
+        let tenant = TenantId::system();
+        let kind = IdentityKind::Operator {
+            aegis_role: AegisRole::Operator,
+        };
+        let scope = TenantScope::new(tenant.clone(), kind.clone());
+        let requester = ToolInvocationService::resolve_scope_change_requester(
+            Some(&identity("operator-sub", kind)),
+            &security_context(),
+            &tenant,
+            &scope,
+        );
+        assert!(requester.operator);
+        assert_eq!(requester.user_id, "operator-sub");
+    }
+
+    /// With no caller identity the requester is the security context, and
+    /// no operator unless the scope is.
+    #[test]
+    fn with_no_identity_the_requester_is_the_security_context() {
+        let (tenant, scope) = consumer();
+        let requester = ToolInvocationService::resolve_scope_change_requester(
+            None,
+            &security_context(),
+            &tenant,
+            &scope,
+        );
+        assert!(!requester.operator);
+        assert_eq!(requester.user_id, "zaru-free");
+    }
+
+    #[test]
+    fn only_an_operator_or_an_escalated_key_is_an_operator_scope() {
+        let (tenant, consumer) = consumer();
+        assert!(!consumer.is_operator());
+        assert!(!TenantScope::new(
+            tenant.clone(),
+            IdentityKind::ServiceAccount {
+                client_id: "zaru-backend".to_string()
+            }
+        )
+        .is_operator());
+        assert!(!TenantScope::new(
+            tenant.clone(),
+            IdentityKind::TenantUser {
+                tenant_slug: "acme".to_string()
+            }
+        )
+        .is_operator());
+        let mut escalated = TenantScope::new(
+            tenant,
+            IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Pro,
+                tenant_id: TenantId::from_realm_slug("u-2").unwrap(),
+            },
+        );
+        escalated.operator_escalation = Some(EscalationScope {
+            aegis_role: AegisRole::Admin,
+        });
+        assert!(escalated.is_operator());
+    }
+}
+
+impl ToolInvocationService {
+    /// `aegis.workflow.archive` and `aegis.workflow.unarchive` (AEGIS
+    /// ADR-148 A2): one of the tenant's workflow versions leaves its lists,
+    /// or comes back. Nothing is deleted; a built-in's status is set by its
+    /// deploy.
+    pub(super) async fn invoke_aegis_workflow_archive_tool(
+        &self,
+        tool_name: &str,
+        args: &mut Value,
+        scope: &crate::domain::iam::TenantScope,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        use crate::domain::repository::{StatusChange, BUILTIN_STATUS_REFUSAL};
+        use crate::domain::workflow::WorkflowStatus;
+
+        let tenant_id = Self::enforce_tenant_arg(args, scope)?;
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                SealSessionError::InvalidArguments(format!("{tool_name} requires 'name' string"))
+            })?;
+        let version = args
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let Some(repo) = &self.workflow_repository else {
+            return Ok(ToolInvocationResult::Direct(serde_json::json!({
+                "tool": tool_name,
+                "changed": false,
+                "error": "Workflow repository not configured"
+            })));
+        };
+        let status = if tool_name == "aegis.workflow.archive" {
+            WorkflowStatus::Archived
+        } else {
+            WorkflowStatus::Active
+        };
+        let answer = match repo
+            .change_status(&tenant_id, &name, version.as_deref(), status)
+            .await
+        {
+            Ok(StatusChange::Changed(workflow)) => serde_json::json!({
+                "tool": tool_name,
+                "changed": true,
+                "id": workflow.id.0.to_string(),
+                "name": workflow.metadata.name,
+                "version": workflow.metadata.version,
+                "status": workflow.status.as_db_str(),
+            }),
+            Ok(StatusChange::NotFound) => serde_json::json!({
+                "tool": tool_name,
+                "changed": false,
+                "error": format!("workflow '{name}' not found"),
+            }),
+            Ok(StatusChange::Global) => serde_json::json!({
+                "tool": tool_name,
+                "changed": false,
+                "error": BUILTIN_STATUS_REFUSAL,
+            }),
+            Ok(StatusChange::Ambiguous { name, versions }) => serde_json::json!({
+                "tool": tool_name,
+                "changed": false,
+                "error": StatusChange::<()>::ambiguous_sentence(&name, versions),
+            }),
+            Err(e) => serde_json::json!({
+                "tool": tool_name,
+                "changed": false,
+                "error": e.to_string(),
+            }),
+        };
+        Ok(ToolInvocationResult::Direct(answer))
+    }
+
+    /// `aegis.workflow.versions`: every version of the tenant's workflow
+    /// of that name, newest first, each with its status and scope (AEGIS
+    /// ADR-148).
+    pub(super) async fn invoke_aegis_workflow_versions_tool(
+        &self,
+        args: &mut Value,
+        scope: &crate::domain::iam::TenantScope,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        let tenant_id = Self::enforce_tenant_arg(args, scope)?;
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                SealSessionError::InvalidArguments(
+                    "aegis.workflow.versions requires 'name' string".to_string(),
+                )
+            })?;
+        let Some(repo) = &self.workflow_repository else {
+            return Ok(ToolInvocationResult::Direct(serde_json::json!({
+                "tool": "aegis.workflow.versions",
+                "error": "Workflow repository not configured"
+            })));
+        };
+        // The tenant's rows of the name and, for a tenant other than the
+        // system's, the built-in's global rows, any status.
+        let rows = async {
+            let mut rows = repo.list_by_name_for_tenant(&tenant_id, &name).await?;
+            if !tenant_id.is_system() {
+                rows.extend(
+                    repo.list_by_name_for_tenant(&TenantId::system(), &name)
+                        .await?
+                        .into_iter()
+                        .filter(|w| w.scope == crate::domain::workflow::WorkflowScope::Global),
+                );
+            }
+            Ok::<_, crate::domain::repository::RepositoryError>(rows)
+        }
+        .await;
+        let answer = match rows {
+            Ok(mut rows) => {
+                rows.sort_by_key(|w| std::cmp::Reverse(w.created_at));
+                let versions: Vec<Value> = rows
+                    .iter()
+                    .map(|workflow| {
+                        serde_json::json!({
+                            "id": workflow.id.0.to_string(),
+                            "version": workflow.metadata.version,
+                            "status": workflow.status.as_db_str(),
+                            "scope": workflow.scope.to_string(),
+                            "created_at": workflow.created_at.to_rfc3339(),
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "tool": "aegis.workflow.versions",
+                    "name": name,
+                    "count": versions.len(),
+                    "versions": versions,
+                })
+            }
+            Err(e) => serde_json::json!({
+                "tool": "aegis.workflow.versions",
+                "error": e.to_string(),
+            }),
+        };
+        Ok(ToolInvocationResult::Direct(answer))
     }
 }

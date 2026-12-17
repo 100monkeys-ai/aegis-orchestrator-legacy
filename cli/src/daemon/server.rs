@@ -364,7 +364,11 @@ pub(crate) async fn end_executions_cut_by_restart(
 pub(crate) fn pg_connect_options(
     url: &SensitiveUrl,
 ) -> std::result::Result<sqlx::postgres::PgConnectOptions, sqlx::Error> {
-    url.expose().parse()
+    use sqlx::ConnectOptions;
+    // Every statement's time, at TRACE, for `aegis_db_statement_duration_seconds`
+    // (`db_timing`); the log output's own filter keeps it out of the log.
+    let options: sqlx::postgres::PgConnectOptions = url.expose().parse()?;
+    Ok(options.log_statements(log::LevelFilter::Trace))
 }
 
 /// How long a pooled connection may sit unused before the pool checks it
@@ -400,6 +404,9 @@ pub(crate) fn core_pool_options_checking_after(
         .idle_timeout(POOL_IDLE_TIMEOUT)
         .max_lifetime(POOL_MAX_LIFETIME)
         .test_before_acquire(false)
+        // Every acquire's wait, at TRACE, for
+        // `aegis_db_pool_acquire_duration_seconds` (`db_timing`).
+        .acquire_time_level(log::LevelFilter::Trace)
         .before_acquire(move |conn, meta| {
             Box::pin(async move {
                 if meta.idle_for >= check_after {
@@ -959,7 +966,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             )
         };
 
-    let cluster_repo: Option<Arc<dyn NodeClusterRepository>> = None;
+    let cluster_repo: Option<Arc<dyn NodeClusterRepository>> =
+        crate::daemon::cluster_helpers::cluster_repository(&config, db_pool.as_ref());
 
     // ── ADR-060: Load effective config by merging database layers over bootstrap YAML ──
     if let Some(ref pool) = db_pool {
@@ -1060,6 +1068,27 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             // YAML-load path.
             let svc = StandardIamService::new(&resolved_iam, event_bus.clone())
                 .map_err(|e| anyhow::anyhow!("IAM service initialization failed: {e}"))?;
+            // A tenant-* or team-* realm's slug is checked against the
+            // tenants and teams held here before its keys are fetched (Zaru
+            // ADR-0088 Q4). With no database, every family realm's token is
+            // refused.
+            let svc = match db_pool.as_ref() {
+                Some(pool) => svc.with_family_directory(Arc::new(
+                    aegis_orchestrator_core::infrastructure::iam::RepositoryRealmFamilyDirectory::new(
+                        Arc::new(
+                            aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::PostgresTenantRepository::new(
+                                pool.clone(),
+                            ),
+                        ),
+                        Arc::new(
+                            aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
+                                pool.clone(),
+                            ),
+                        ),
+                    ),
+                )),
+                None => svc,
+            };
             Some(Arc::new(svc) as Arc<dyn IdentityProvider>)
         }
         None => None,
@@ -2199,11 +2228,31 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         .with_swarm_cancellation(swarm_service.clone()
             as Arc<dyn aegis_orchestrator_core::application::ports::SwarmCancellationPort>);
 
+    // ADR-152 D4.1: with a database, every member shares the sessions (a
+    // client the load balancer sends to another member keeps its session);
+    // a node without one keeps them itself.
+    let seal_session_repo: Arc<
+        dyn aegis_orchestrator_core::domain::seal_session_repository::SealSessionRepository,
+    > = match db_pool.as_ref() {
+        Some(pool) => Arc::new(
+            aegis_orchestrator_core::infrastructure::seal::session_repository::PostgresSealSessionRepository::new(pool.clone()),
+        ),
+        None => Arc::new(
+            aegis_orchestrator_core::infrastructure::seal::session_repository::InMemorySealSessionRepository::new(),
+        ),
+    };
+
     // Wire SEAL session pre-creation so containers get credentials at birth (ADR-088 §A8).
-    // Clone before consuming — attestation_service also needs a reference.
+    // Clone before consuming — attestation_service also needs a reference. The
+    // issued session is recorded in core's own store too, so the container's
+    // token works at core's /v1/seal/invoke.
     let attestation_gateway_client = seal_gateway_client.clone();
-    execution_service_builder = execution_service_builder
-        .with_seal_session_precreation(seal_gateway_client, token_issuer.clone());
+    execution_service_builder = execution_service_builder.with_seal_session_precreation(
+        seal_gateway_client,
+        token_issuer.clone(),
+        seal_session_repo.clone(),
+        security_context_repo.clone(),
+    );
 
     let execution_service = execution_service_builder.shared();
     execution_ownership.on_fenced(execution_service.fence_handler())?;
@@ -2256,20 +2305,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     info!("Configuring SEAL & Tool Routing repositories and services...");
 
     // Note: security_context_repo was initialized earlier (before agent_service) — see above.
-
-    // ADR-152 D4.1: with a database, every member shares the sessions (a
-    // client the load balancer sends to another member keeps its session);
-    // a node without one keeps them itself.
-    let seal_session_repo: Arc<
-        dyn aegis_orchestrator_core::domain::seal_session_repository::SealSessionRepository,
-    > = match db_pool.as_ref() {
-        Some(pool) => Arc::new(
-            aegis_orchestrator_core::infrastructure::seal::session_repository::PostgresSealSessionRepository::new(pool.clone()),
-        ),
-        None => Arc::new(
-            aegis_orchestrator_core::infrastructure::seal::session_repository::InMemorySealSessionRepository::new(),
-        ),
-    };
 
     // Application Services — token_issuer was created earlier (ADR-088 §A8) and shared with ExecutionService.
     let mut attestation_service_builder =
@@ -2637,6 +2672,19 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         ),
     );
 
+    // Every global workflow or agent write is recorded in admin_audit_log
+    // (AEGIS security-audits/020); the boot seeding of the built-ins writes
+    // in process and records nothing.
+    let global_scope_audit: Arc<dyn aegis_orchestrator_core::domain::global_scope::GlobalScopeAuditSink> =
+        match db_pool.as_ref() {
+            Some(pool) => Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::postgres_global_scope_audit::PostgresGlobalScopeAuditSink::new(pool.clone()),
+            ),
+            None => Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::postgres_global_scope_audit::InMemoryGlobalScopeAuditSink::new(),
+            ),
+        };
+
     let mut tool_invocation_service_builder =
         aegis_orchestrator_core::application::tool_invocation_service::ToolInvocationService::new(
             seal_session_repo.clone(),
@@ -2660,6 +2708,8 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             validation_service.clone(),
         )
         .with_workflow_repository(workflow_repo.clone())
+        .with_agent_repository(agent_repo.clone())
+        .with_global_scope_audit(global_scope_audit.clone())
         .with_workflow_execution_repo(workflow_execution_repo.clone())
         .with_workflow_execution(start_workflow_execution_use_case.clone())
         .with_generated_manifests_root(generated_artifacts_root.clone())
@@ -3067,6 +3117,49 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     tool_invocation_service_builder = tool_invocation_service_builder
         .with_tool_approvals(tool_approval_service)
         .with_secret_writes(secret_writes);
+    // AEGIS ADR-164 W1, W2: the workspace's workload identity registry, in
+    // PostgreSQL; a node without a database has none. A trusted issuer's
+    // audience names the deployment's API origin, `spec.workload_identity`.
+    if let Some(pool) = db_pool.as_ref() {
+        let api_origin = match config.spec.workload_identity.api_origin.as_deref() {
+            Some(raw) => {
+                let origin = resolve_env_value(raw)
+                    .context("spec.workload_identity.api_origin could not be resolved")?;
+                aegis_orchestrator_core::domain::workload_identity::validate_api_origin(&origin)
+                    .map_err(|e| anyhow::anyhow!("spec.workload_identity.api_origin: {e}"))?;
+                Some(origin)
+            }
+            None => {
+                tracing::warn!(
+                    "spec.workload_identity.api_origin is not set: no workspace can trust an OIDC issuer"
+                );
+                None
+            }
+        };
+        tool_invocation_service_builder = tool_invocation_service_builder.with_workload_identity(
+            Arc::new(
+                aegis_orchestrator_core::application::workload_identity_service::WorkloadIdentityService::new(
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::repositories::postgres_workload_identity::PostgresWorkloadIdentityRepository::new(pool.clone()),
+                    ),
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::repositories::postgres_profile::PostgresProfileRepository::new(pool.clone()),
+                    ),
+                    Arc::new(
+                        aegis_orchestrator_core::application::workload_identity_service::MembershipTeamManagers {
+                            teams: Arc::new(
+                                aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(pool.clone()),
+                            ),
+                            memberships: Arc::new(
+                                aegis_orchestrator_core::infrastructure::repositories::PgMembershipRepository::new(pool.clone()),
+                            ),
+                        },
+                    ),
+                    api_origin,
+                ),
+            ),
+        );
+    }
 
     // Keycloak Admin client — shared between TenantProvisioningService, the
     // colony handlers and the operator escalation's role lookup. Built before
@@ -3253,7 +3346,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         ) as Arc<dyn aegis_orchestrator_core::domain::git_repo::GitRepoBindingRepository>;
 
         // Phase 3: EphemeralCliEngine for non-HostPath volume backends
-        // (SeaweedFS / OpenDAL / SEAL). Spawns alpine/git through the
+        // (SeaweedFS / OpenDAL / SEAL). Spawns the git step image (docker/Dockerfile.git) through the
         // shared ADR-050 ContainerStepRunner with FUSE-mounted target.
         let cli_engine = Arc::new(
             aegis_orchestrator_core::application::git_clone_executor::EphemeralCliEngine::new(
@@ -3436,14 +3529,16 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         aegis_orchestrator_core::application::workflow_scope::WorkflowScopeService::new(
             workflow_repo.clone(),
             event_bus.clone(),
-        ),
+        )
+        .with_audit(global_scope_audit.clone()),
     );
 
     let agent_scope_service = Arc::new(
         aegis_orchestrator_core::application::agent_scope::AgentScopeService::new(
             agent_repo.clone(),
             event_bus.clone(),
-        ),
+        )
+        .with_audit(global_scope_audit.clone()),
     );
 
     // Tenant repository — shared between TenantProvisioningService and colony handlers.
@@ -3570,6 +3665,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             ),
         ) as Arc<dyn aegis_orchestrator_core::domain::team::MembershipRepository>
     });
+    // A schedule in a team's workspace acts only while its owner is an
+    // active member of the team (AEGIS ADR-139).
+    if let (Some(teams), Some(memberships)) = (team_repo_opt.clone(), membership_repo_opt.clone()) {
+        schedule_service.set_teams(teams, memberships);
+    }
 
     // Effective tier service (ADR-111 Phase 3). Constructed BEFORE TeamService
     // so membership transitions (accept_invitation / revoke_membership) can
@@ -3786,7 +3886,35 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     let request_tiers = tier_cache.map(|tiers| {
         tiers as Arc<dyn aegis_orchestrator_core::application::person_tier::PersonTiers>
     });
+    // ADR-021: POST /v1/stimuli. A key is held per (tenant, source, key) for
+    // 24 hours, in Postgres where there is one.
+    let stimulus_router = {
+        use aegis_orchestrator_core::application::stimulus_router::{
+            InMemoryStimulusReceipts, StimulusReceipts, StimulusRouter,
+        };
+        let receipts: Arc<dyn StimulusReceipts> = match db_pool.as_ref() {
+            Some(pool) => Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::postgres_stimulus_receipts::PostgresStimulusReceipts::new(pool.clone()),
+            ),
+            None => Arc::new(InMemoryStimulusReceipts::default()),
+        };
+        Arc::new(StimulusRouter::new(
+            receipts,
+            start_workflow_execution_use_case.clone(),
+            config
+                .spec
+                .zaru
+                .as_ref()
+                .and_then(|cfg| resolve_env_value(cfg.public_url.expose()).ok()),
+        ))
+    };
+    let database_readiness = Arc::new(crate::daemon::handlers::health::DatabaseReadiness::new(
+        config.spec.database.is_some(),
+        db_pool.clone(),
+        crate::daemon::handlers::health::DATABASE_PROBE_TTL,
+    ));
     let app_state = AppState {
+        stimulus_router,
         seal_jwks,
         request_tiers,
         team_access,
@@ -3814,6 +3942,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         start_workflow_execution_use_case,
         workflow_repo: workflow_repo.clone(),
         workflow_execution_repo: workflow_execution_repo.clone(),
+        global_scope_audit: global_scope_audit.clone(),
         workflow_scope_service,
         agent_scope_service,
         temporal_client_container: temporal_client_container.clone(),
@@ -3883,6 +4012,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         person_tiers: person_tiers.clone(),
         config: config.clone(),
         start_time: std::time::Instant::now(),
+        database_readiness,
         daemon_release: Arc::new(
             crate::daemon::handlers::daemon_release::SelfRelease::running(),
         ),
@@ -4136,16 +4266,16 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         // The cluster repositories require a PostgreSQL pool. When a pool is
         // available we construct production Pg-backed repos; otherwise we log a
         // warning and skip – clustering without persistence is unsupported.
-        if let Some(ref pool) = db_pool {
+        // The cluster repository is the one AppState holds, which
+        // `/health/ready` reports.
+        if let (Some(pool), Some(cluster_repo)) = (db_pool.as_ref(), cluster_repo.clone()) {
             use aegis_orchestrator_core::infrastructure::cluster::{
                 NodeClusterServiceHandler, PgClusterEnrolmentTokenRepository,
-                PgConfigLayerRepository, PgNodeChallengeRepository, PgNodeClusterRepository,
-                PgNodeRegistryRepository, RoundRobinNodeRouter,
+                PgConfigLayerRepository, PgNodeChallengeRepository, PgNodeRegistryRepository,
+                RoundRobinNodeRouter,
             };
             use aegis_orchestrator_core::infrastructure::aegis_cluster_proto::node_cluster_service_server::NodeClusterServiceServer;
 
-            let cluster_repo: Arc<dyn NodeClusterRepository> =
-                Arc::new(PgNodeClusterRepository::new(pool.clone()));
             let challenge_repo: Arc<
                 dyn aegis_orchestrator_core::domain::cluster::NodeChallengeRepository,
             > = Arc::new(PgNodeChallengeRepository::new(pool.clone()));
@@ -5416,7 +5546,7 @@ fn share_llm_registry<L>(
 // list_stimuli_handler, get_stimulus_handler, list_security_incidents_handler,
 // list_storage_violations_handler, dashboard_summary_handler moved to handlers/observability.rs
 // deploy_agent_handler, execute_agent_handler, stream_agent_events_handler,
-// list_agents_handler, delete_agent_handler, get_agent_handler, lookup_agent_handler moved to handlers/agents.rs
+// list_agents_handler, get_agent_handler, lookup_agent_handler moved to handlers/agents.rs
 
 // dispatch_gateway_handler moved to handlers/dispatch.rs
 

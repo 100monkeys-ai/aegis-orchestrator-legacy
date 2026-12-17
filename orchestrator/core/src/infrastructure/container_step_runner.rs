@@ -33,7 +33,7 @@ use crate::infrastructure::image_manager::DockerImageManager;
 use crate::infrastructure::secrets_manager::SecretsManager;
 use async_trait::async_trait;
 use bollard::container::LogOutput;
-use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountTypeEnum};
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
 use bollard::query_parameters::{
     AttachContainerOptions, CreateContainerOptions, LogsOptions, RemoveContainerOptions,
     StartContainerOptions, UploadToContainerOptions, WaitContainerOptions,
@@ -686,7 +686,14 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
             {
                 Some(None)
             } else {
-                match self.docker.inspect_image(&config.image).await {
+                match self
+                    .docker
+                    .inspect_image(
+                        &config.image,
+                        None::<bollard::query_parameters::InspectImageOptions>,
+                    )
+                    .await
+                {
                     Ok(image) => Some(image.config.and_then(|c| c.user)),
                     Err(e) => {
                         warn!(
@@ -788,7 +795,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                                     grpc_mounts.push(Mount {
                                         target: Some(vm.mount_path.clone()),
                                         source: Some(mountpoint),
-                                        typ: Some(MountTypeEnum::BIND),
+                                        typ: Some(MountType::BIND),
                                         read_only: Some(vm.read_only),
                                         ..Default::default()
                                     });
@@ -883,7 +890,7 @@ impl ContainerStepRunner for ContainerStepRunnerImpl {
                                         Mount {
                                             target: Some(vm.mount_path.clone()),
                                             source: Some(mountpoint_path),
-                                            typ: Some(MountTypeEnum::BIND),
+                                            typ: Some(MountType::BIND),
                                             read_only: Some(vm.read_only),
                                             ..Default::default()
                                         },
@@ -1605,16 +1612,25 @@ mod tests {
                         tokio::time::sleep(quiet).await;
                         let mut frame = vec![1u8, 0, 0, 0, 0, 0, 0, 5];
                         frame.extend_from_slice(b"done\n");
-                        ("application/vnd.docker.raw-stream", frame)
+                        // Podman 4.9 sets no Content-Type on a log stream,
+                        // so Go sniffs the multiplexed frame as binary.
+                        ("application/octet-stream", frame)
                     } else if request.contains("/wait") {
                         ("application/json", br#"{"StatusCode":0}"#.to_vec())
+                    } else if request.contains("/json") {
+                        // The client reads the container's TTY setting to
+                        // frame a log stream whose type does not say.
+                        ("application/json", br#"{"Config":{"Tty":false}}"#.to_vec())
                     } else {
                         (
                             "application/json",
                             br#"{"message":"no such route"}"#.to_vec(),
                         )
                     };
-                    let status = if request.contains("/logs") || request.contains("/wait") {
+                    let status = if request.contains("/logs")
+                        || request.contains("/wait")
+                        || request.contains("/json")
+                    {
                         "200 OK"
                     } else {
                         "404 Not Found"
@@ -1728,7 +1744,7 @@ mod tests {
         };
         let runner = container_runner(docker.clone(), Arc::new(EventBus::new(16)));
         let prefix = format!("{STEP_CONTAINER_PREFIX}{}-", uuid::Uuid::new_v4());
-        let image = "alpine/git:latest";
+        let image = crate::application::git_test_server::STEP_TEST_IMAGE;
         runner
             .image_manager
             .ensure_image(
@@ -2129,7 +2145,7 @@ mod tests {
         let execution_id = ExecutionId::new();
         let config = ContainerStepConfig {
             name: "stdin".to_string(),
-            image: "alpine/git:latest".to_string(),
+            image: crate::application::git_test_server::STEP_TEST_IMAGE.to_string(),
             image_pull_policy: ImagePullPolicy::IfNotPresent,
             entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
             command: vec!["cat >/tmp/in; sleep 4; cat /tmp/in".to_string()],
@@ -2240,7 +2256,7 @@ mod tests {
         let timeout = std::time::Duration::from_secs(5);
         let config = ContainerStepConfig {
             name: "silent".to_string(),
-            image: "alpine/git:latest".to_string(),
+            image: crate::application::git_test_server::STEP_TEST_IMAGE.to_string(),
             image_pull_policy: ImagePullPolicy::IfNotPresent,
             entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
             // As the git step does: the credential read to its end, then a
@@ -2345,7 +2361,7 @@ mod tests {
         let execution_id = ExecutionId::new();
         let config = ContainerStepConfig {
             name: "abandoned".to_string(),
-            image: "alpine/git:latest".to_string(),
+            image: crate::application::git_test_server::STEP_TEST_IMAGE.to_string(),
             image_pull_policy: ImagePullPolicy::IfNotPresent,
             entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
             command: vec!["cat >/tmp/in; sleep 300".to_string()],
@@ -2433,7 +2449,7 @@ mod tests {
         assert!(
             left.is_empty(),
             "the container of a step whose caller went away was left: {:?}",
-            left.iter().map(|c| c.state.clone()).collect::<Vec<_>>()
+            left.iter().map(|c| c.state).collect::<Vec<_>>()
         );
     }
 

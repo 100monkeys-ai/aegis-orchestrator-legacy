@@ -67,6 +67,10 @@ pub enum ToolApprovalError {
     /// nothing was decided.
     #[error("{0}")]
     StandingAllowWarning(String),
+    /// "Always allow" on a tool answered on every call (AEGIS ADR-164 W2's
+    /// identity tools, [`crate::domain::tool_approval::EACH_CALL_TOOLS`]).
+    #[error("{0} is answered on every call; it takes no standing allow")]
+    NoStandingAllow(String),
     #[error("approval store: {0}")]
     Repository(#[from] RepositoryError),
 }
@@ -294,7 +298,9 @@ impl ToolApprovalService {
                 }),
             });
         }
-        if let Some(policy) = policy {
+        // A tool answered on every call proceeds on no standing allow.
+        let standing_allow = crate::domain::tool_approval::admits_standing_allow(call.tool_name);
+        if let Some(policy) = policy.filter(|_| standing_allow) {
             request.status = ToolApprovalStatus::AutoAllowed;
             request.policy_id = Some(policy.id);
             request.decided_at = Some(now);
@@ -449,6 +455,11 @@ impl ToolApprovalService {
         runner: &dyn ApprovedCallRunner,
     ) -> Result<ToolApprovalRequest, ToolApprovalError> {
         let request = self.get_for_user(id, tenant_id, user_sub).await?;
+        if decision.policy_effect() == Some(ToolApprovalPolicyEffect::Allow)
+            && !crate::domain::tool_approval::admits_standing_allow(&request.tool_name)
+        {
+            return Err(ToolApprovalError::NoStandingAllow(request.tool_name));
+        }
         if decision.policy_effect() == Some(ToolApprovalPolicyEffect::Allow)
             && !acknowledged_warning
         {

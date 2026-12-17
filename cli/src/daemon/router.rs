@@ -19,10 +19,9 @@ use crate::daemon::handlers::admin::{
     RateLimitOverrideStore,
 };
 use crate::daemon::handlers::agents::{
-    delete_agent_handler, deploy_agent_handler, execute_agent_handler, get_agent_handler,
-    list_agent_versions_handler, list_agents_handler, lookup_agent_handler,
-    set_agent_status_handler, stream_agent_events_handler, update_agent_handler,
-    update_agent_scope_handler,
+    deploy_agent_handler, execute_agent_handler, get_agent_handler, list_agent_versions_handler,
+    list_agents_handler, lookup_agent_handler, set_agent_status_handler,
+    stream_agent_events_handler, update_agent_handler, update_agent_scope_handler,
 };
 use crate::daemon::handlers::api_keys::{
     create_api_key_handler, list_api_keys_handler, revoke_api_key_handler, update_api_key_handler,
@@ -72,6 +71,7 @@ use crate::daemon::handlers::git_repo::{
     push_git_repo, refresh_git_repo, webhook_git_repo,
 };
 use crate::daemon::handlers::health::{health_handler, readiness_handler};
+use crate::daemon::handlers::identity::{identity_router, IdentityState};
 use crate::daemon::handlers::llm::{llm_aliases_router, with_api_key_lookup, LlmAliasesState};
 use crate::daemon::handlers::observability::{
     dashboard_summary_handler, get_stimulus_handler, list_security_incidents_handler,
@@ -88,7 +88,7 @@ use crate::daemon::handlers::script::{
 use crate::daemon::handlers::seal::{
     attest_seal_handler, context_tools_seal_handler, invoke_seal_handler, list_seal_tools_handler,
 };
-use crate::daemon::handlers::stimulus::webhook_handler;
+use crate::daemon::handlers::stimulus::{ingest_stimulus_handler, webhook_handler};
 use crate::daemon::handlers::swarms::{get_swarm_handler, list_swarms_handler};
 use crate::daemon::handlers::tool_approvals::{tool_approvals_router, ToolApprovalsState};
 use crate::daemon::handlers::vault_client_secrets::{
@@ -102,9 +102,9 @@ use crate::daemon::handlers::workflow_executions::{
 };
 use crate::daemon::handlers::workflow_gates::{workflow_gates_router, WorkflowGatesState};
 use crate::daemon::handlers::workflows::{
-    delete_workflow_handler, execute_temporal_workflow_handler, get_workflow_handler,
-    list_workflow_versions_handler, list_workflows_handler, register_temporal_workflow_handler,
-    run_workflow_legacy_handler, set_workflow_status_handler, update_workflow_scope_handler,
+    execute_temporal_workflow_handler, get_workflow_handler, list_workflow_versions_handler,
+    list_workflows_handler, register_temporal_workflow_handler, run_workflow_legacy_handler,
+    set_workflow_status_handler, update_workflow_scope_handler,
 };
 use crate::daemon::state::AppState;
 use aegis_orchestrator_core::domain::vault_audit::VaultAuditSink;
@@ -154,9 +154,7 @@ pub(crate) fn create_router(
         .route("/v1/agents/{id}/versions", get(list_agent_versions_handler))
         .route(
             "/v1/agents/{id}",
-            get(get_agent_handler)
-                .delete(delete_agent_handler)
-                .patch(update_agent_handler),
+            get(get_agent_handler).patch(update_agent_handler),
         )
         .route("/v1/agents/{id}/scope", post(update_agent_scope_handler))
         // AEGIS ADR-148: archive or unarchive a tenant's agent version.
@@ -171,10 +169,7 @@ pub(crate) fn create_router(
             "/v1/workflows/{name}/versions",
             get(list_workflow_versions_handler),
         )
-        .route(
-            "/v1/workflows/{name}",
-            get(get_workflow_handler).delete(delete_workflow_handler),
-        )
+        .route("/v1/workflows/{name}", get(get_workflow_handler))
         .route(
             "/v1/workflows/{name}/scope",
             post(update_workflow_scope_handler),
@@ -233,7 +228,10 @@ pub(crate) fn create_router(
         .route("/v1/cluster/metrics", get(cluster_metrics_handler))
         .route("/v1/swarms", get(list_swarms_handler))
         .route("/v1/swarms/{swarm_id}", get(get_swarm_handler))
-        .route("/v1/stimuli", get(list_stimuli_handler))
+        .route(
+            "/v1/stimuli",
+            get(list_stimuli_handler).post(ingest_stimulus_handler),
+        )
         .route("/v1/stimuli/{stimulus_id}", get(get_stimulus_handler))
         .route(
             "/v1/workspace-secrets/{*path}",
@@ -474,6 +472,13 @@ pub(crate) fn create_router(
         service: app_state.profile_service.clone(),
     }));
 
+    // Workload identities (AEGIS ADR-164 W2): a workspace's members list
+    // its trusted issuers and their bindings. Read only: every change is an
+    // approval-gated `aegis.identity.*` tool.
+    let router = router.merge(identity_router(IdentityState {
+        service: app_state.tool_invocation_service.workload_identity(),
+    }));
+
     // Credential bindings by id (ADR-078; security audit 003 F-1), over
     // their own narrow state so the service-side reach rule is driven
     // through the real middleware stack by the handler tests.
@@ -495,6 +500,18 @@ pub(crate) fn create_router(
         secrets_manager: app_state.secrets_manager.clone(),
         audit: vault_audit.clone(),
     }));
+
+    // A team workspace's read-only database query: the connection URL is a
+    // workspace secret read inside the orchestrator and never answered, and
+    // each query writes a vault audit row.
+    let router = router.merge(crate::daemon::handlers::db_query::db_query_router(
+        crate::daemon::handlers::db_query::DbQueryState {
+            secrets_manager: app_state.secrets_manager.clone(),
+            audit: vault_audit.clone(),
+            teams: app_state.team_repo.clone(),
+            memberships: app_state.membership_repo.clone(),
+        },
+    ));
 
     // Listing the platform's secret paths (AEGIS ADR-150 V8), over its own
     // narrow state beside `GET /v1/secrets/{path}`.
@@ -682,21 +699,37 @@ pub(crate) async fn hold_identity_to_person_tier(
 
 #[cfg(test)]
 mod tests {
-    /// POST /v1/stimuli is not served: it read a stimulus service no build
-    /// configures and answered every request 503. Listing and reading
-    /// stimuli stay.
+    /// Nothing is deleted (AEGIS ADR-148 A2, its Update of 2026-12-16):
+    /// an agent or a workflow leaves its tenant by archive, through
+    /// `/status`, and no route deletes one.
     #[test]
-    fn stimuli_are_listed_and_read_but_not_posted() {
+    fn no_route_deletes_an_agent_or_a_workflow() {
         let src = include_str!("router.rs");
         let src = &src[..src.find("#[cfg(test)]").unwrap()];
-        let at = src.find("\"/v1/stimuli\"").expect("GET /v1/stimuli stays");
+        for handler in ["delete_agent_handler", "delete_workflow_handler"] {
+            assert!(!src.contains(handler), "{handler} is still routed");
+        }
+        for path in [
+            "\"/v1/agents/{id}/status\"",
+            "\"/v1/workflows/{name}/status\"",
+        ] {
+            assert!(src.contains(path), "{path} is not routed");
+        }
+    }
+
+    /// POST /v1/stimuli is the stimulus router (ADR-021): it is routed to
+    /// the handler that runs it, beside listing and reading stimuli.
+    #[test]
+    fn stimuli_are_posted_listed_and_read() {
+        let src = include_str!("router.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        let at = src.find("\"/v1/stimuli\"").expect("/v1/stimuli is routed");
         let call = &src[at..at + src[at..].find(".route(").unwrap_or(src.len() - at)];
         assert!(call.contains("get(list_stimuli_handler)"), "{call}");
         assert!(
-            !call.contains(".post("),
-            "POST /v1/stimuli is routed: {call}"
+            call.contains(".post(ingest_stimulus_handler)"),
+            "POST /v1/stimuli is not routed to the stimulus router: {call}"
         );
-        assert!(!src.contains("ingest_stimulus_handler"));
     }
 
     /// The routes under `/v1/webhooks` are exempt from the bearer check

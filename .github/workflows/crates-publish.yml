@@ -31,7 +31,7 @@ jobs:
     # without it, as pipeline.yml's Test job provides it.
     services:
       postgres:
-        image: postgres:15-alpine@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81
+        image: ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/postgres:15-alpine@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
@@ -49,7 +49,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
           path: aegis-proto
 
       - name: Install dependencies
@@ -90,7 +90,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
           path: aegis-proto
 
       - name: Install dependencies
@@ -153,7 +153,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
           path: aegis-proto
 
       - name: Install dependencies
@@ -197,7 +197,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
           path: aegis-proto
 
       - name: Install dependencies
@@ -241,7 +241,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
           path: aegis-proto
 
       - name: Install dependencies
@@ -284,7 +284,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 100monkeys-ai/aegis-proto
-          ref: 4454b58b0c7f82ddc3b4c374f6f3654c7c788545
+          ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
           path: aegis-proto
 
       - name: Install dependencies

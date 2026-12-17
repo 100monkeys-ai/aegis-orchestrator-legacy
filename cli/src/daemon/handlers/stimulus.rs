@@ -255,6 +255,71 @@ pub(crate) async fn webhook_handler(
     unregistered_source(&source).into_response()
 }
 
+/// POST /v1/stimuli, the stimulus router's deterministic route (ADR-021).
+///
+/// The run acts as the token's person in the token's tenant; the body names
+/// no person. 202 for a stimulus that started its run, 200 with the first
+/// answer for a repeated key, 4xx `{error, reason}` for a refusal.
+pub(crate) async fn ingest_stimulus_handler(
+    State(state): State<Arc<AppState>>,
+    scope_guard: aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard,
+    identity: Option<axum::extract::Extension<aegis_orchestrator_core::domain::iam::UserIdentity>>,
+    workspace: Option<axum::extract::Extension<aegis_orchestrator_core::domain::tenant::TenantId>>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use aegis_orchestrator_core::application::stimulus_router::{StimulusAnswer, StimulusRequest};
+    let refuse = |status: StatusCode, error: &str, reason: String| {
+        (status, Json(json!({ "error": error, "reason": reason }))).into_response()
+    };
+    if let Err((status, _)) = scope_guard.require("stimulus:ingest") {
+        return refuse(
+            status,
+            "insufficient_scope",
+            "This token may not send stimuli (scope `stimulus:ingest`).".to_string(),
+        );
+    }
+    let Some(axum::extract::Extension(person)) = identity else {
+        return refuse(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "A stimulus is sent with a person's token; this request names none.".to_string(),
+        );
+    };
+    let request: StimulusRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(e) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                "invalid_stimulus",
+                format!("The body is not a stimulus: {e}"),
+            )
+        }
+    };
+    let tenant = crate::daemon::handlers::tenant_for_request(
+        Some(&person),
+        workspace.as_ref().map(|w| &w.0),
+    );
+    match state.stimulus_router.route(&tenant, &person, request).await {
+        Ok(StimulusAnswer::Accepted(receipt)) => {
+            info!(tenant = %tenant, stimulus = %receipt.stimulus_id,
+                execution = %receipt.workflow_execution_id, "a stimulus started its workflow");
+            let location = format!("/v1/workflows/executions/{}", receipt.workflow_execution_id);
+            (
+                StatusCode::ACCEPTED,
+                [(axum::http::header::LOCATION, location)],
+                Json(receipt),
+            )
+                .into_response()
+        }
+        Ok(StimulusAnswer::Repeated(receipt)) => (StatusCode::OK, Json(receipt)).into_response(),
+        Err(refusal) => refuse(
+            StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::BAD_REQUEST),
+            refusal.error,
+            refusal.reason,
+        ),
+    }
+}
+
 /// The answer to a delivery for a source no tenant registered: 401
 /// `secret_not_found`, logged by the webhook guard's refusal (the source's
 /// name, never the body or a signature).
@@ -383,15 +448,7 @@ async fn registered_delivery(
                         .into_response()
                 }
             };
-            let request = aegis_orchestrator_core::application::start_workflow_execution::StartWorkflowExecutionRequest {
-                workflow_id: workflow.clone(),
-                input,
-                blackboard: None,
-                version: None,
-                tenant_id: Some(guard.tenant_id.clone()),
-                security_context_name: None,
-                intent: None,
-            };
+            let request = webhook_start_request(workflow.clone(), input, &guard.tenant_id);
             match state
                 .start_workflow_execution_use_case
                 .start_execution_for_tenant(&guard.tenant_id, request, Some(&owner))
@@ -413,6 +470,45 @@ async fn registered_delivery(
                     .into_response(),
             }
         }
+    }
+}
+
+/// The start a registered webhook delivery asks for: the source's workflow in
+/// the source's tenant, its agent states in the agent runtime's context, as
+/// a schedule's are (AEGIS security-audits/015, F). The run acts as the
+/// source's owner, the identity it is started with; the context is never
+/// derived from that owner.
+fn webhook_start_request(
+    workflow: String,
+    input: serde_json::Value,
+    tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
+) -> aegis_orchestrator_core::application::start_workflow_execution::StartWorkflowExecutionRequest {
+    aegis_orchestrator_core::application::start_workflow_execution::StartWorkflowExecutionRequest {
+        workflow_id: workflow,
+        input,
+        blackboard: None,
+        version: None,
+        tenant_id: Some(tenant_id.clone()),
+        security_context_name: Some("aegis-system-agent-runtime".to_string()),
+        intent: None,
+    }
+}
+
+#[cfg(test)]
+mod webhook_start_tests {
+    use super::*;
+
+    /// AEGIS security-audits/015, F: a webhook-started workflow's agent
+    /// states run in the agent runtime's context, not the operator's.
+    #[test]
+    fn a_webhook_started_workflows_agent_states_run_as_the_owner_in_agent_runtime_not_operator() {
+        let tenant = aegis_orchestrator_core::domain::tenant::TenantId::consumer();
+        let request = webhook_start_request("triage".to_string(), serde_json::json!({}), &tenant);
+        assert_eq!(
+            request.security_context_name.as_deref(),
+            Some("aegis-system-agent-runtime")
+        );
+        assert_eq!(request.tenant_id, Some(tenant));
     }
 }
 

@@ -37,6 +37,25 @@ pub const INFRASTRUCTURE_WARNED_TOOLS: [&str; 3] = [
     "aegis.edge.fleet.invoke",
 ];
 
+/// The tools a person answers on every call: no standing allow is written
+/// for them, and none is honoured. A workload identity's issuer or binding
+/// changes who may act in the workspace without a person (AEGIS ADR-164 W2),
+/// so each one is the person's own decision. Every other gated tool takes a
+/// standing allow (ADR-126 Updates, volume 2); this list survives for
+/// ADR-164 W2's identity tools only.
+pub const EACH_CALL_TOOLS: [&str; 4] = [
+    "aegis.identity.issuer.put",
+    "aegis.identity.issuer.delete",
+    "aegis.identity.binding.put",
+    "aegis.identity.binding.delete",
+];
+
+/// Whether a standing allow may be written for `tool_name`, or let its calls
+/// proceed: false for the [`EACH_CALL_TOOLS`].
+pub fn admits_standing_allow(tool_name: &str) -> bool {
+    !EACH_CALL_TOOLS.contains(&tool_name)
+}
+
 /// The tools whose standing allow lets secrets change with no one asked:
 /// what every later run reads.
 pub const SECRET_WARNED_TOOLS: [&str; 2] = ["aegis.secret.write", "aegis.secret.delete"];

@@ -198,6 +198,28 @@ struct StubAgentLifecycleService {
 
 #[async_trait]
 impl AgentLifecycleService for StubAgentLifecycleService {
+    async fn list_agent_versions_by_name(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+        _: &str,
+    ) -> anyhow::Result<Vec<aegis_orchestrator_core::domain::agent::Agent>> {
+        Ok(Vec::new())
+    }
+
+    async fn change_agent_status(
+        &self,
+        _: &aegis_orchestrator_core::domain::tenant::TenantId,
+        _: &str,
+        _: Option<&str>,
+        _: aegis_orchestrator_core::domain::agent::AgentStatus,
+    ) -> anyhow::Result<
+        aegis_orchestrator_core::domain::repository::StatusChange<
+            aegis_orchestrator_core::domain::agent::Agent,
+        >,
+    > {
+        Ok(aegis_orchestrator_core::domain::repository::StatusChange::NotFound)
+    }
+
     async fn deploy_agent_for_tenant(
         &self,
         _tenant_id: &TenantId,
@@ -226,14 +248,6 @@ impl AgentLifecycleService for StubAgentLifecycleService {
         _tenant_id: &TenantId,
         _id: AgentId,
         _manifest: AgentManifest,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    async fn delete_agent_for_tenant(
-        &self,
-        _tenant_id: &TenantId,
-        _id: AgentId,
     ) -> anyhow::Result<()> {
         Ok(())
     }
@@ -1066,6 +1080,7 @@ async fn validate_with_judges_is_bounded_by_the_alias_table_it_is_given() {
             5,
             20,
             &tenant(),
+            &aegis_orchestrator_core::application::validation_service::JudgeAttribution::workflow_step(None),
         )
         .await
         .unwrap_or_else(|e| panic!("100,000 characters fit production's judge: {e:#}"));
@@ -1090,6 +1105,7 @@ async fn validate_with_judges_is_bounded_by_the_alias_table_it_is_given() {
             5,
             20,
             &tenant(),
+            &aegis_orchestrator_core::application::validation_service::JudgeAttribution::workflow_step(None),
         )
         .await
         .expect_err("above the limit");
