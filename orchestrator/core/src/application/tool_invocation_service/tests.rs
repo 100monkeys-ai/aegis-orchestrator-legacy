@@ -1490,6 +1490,7 @@ async fn workflow_create_is_judged_by_a_judge_of_the_callers_own_workspace() {
             AgentId::new(),
             1,
             &[],
+            None,
             &consumer_tenant_scope(alice),
         )
         .await
@@ -1527,6 +1528,7 @@ async fn workflow_create_takes_a_judge_by_its_agent_id() {
             AgentId::new(),
             1,
             &[],
+            None,
             &consumer_tenant_scope(alice),
         )
         .await
