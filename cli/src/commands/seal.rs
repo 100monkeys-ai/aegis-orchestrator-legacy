@@ -13,10 +13,11 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use chrono::Utc;
 use clap::Subcommand;
 use serde_json::Value;
 
-use crate::daemon::seal_client::{person_session, SealSession};
+use crate::daemon::seal_client::{person_session, post_envelope, SealSession};
 use crate::daemon::DaemonClient;
 use crate::output::{render_serialized, OutputFormat};
 
@@ -53,31 +54,78 @@ pub enum SealCommand {
 }
 
 /// A tool's arguments as `--arguments` gives them: a JSON object.
-pub(crate) fn parse_arguments(_text: &str) -> Result<Value> {
-    bail!("aegis seal is not built yet")
+pub(crate) fn parse_arguments(text: &str) -> Result<Value> {
+    let value: Value = serde_json::from_str(text).context("--arguments is not JSON")?;
+    if !value.is_object() {
+        bail!("--arguments is a JSON object, for example '{{\"name\": \"web\"}}'.");
+    }
+    Ok(value)
 }
 
 /// Sign a call of `tool` with `arguments` on `session`. With `envelope_out`
 /// the envelope is written there and nothing is sent: `None`. Otherwise it
 /// is sent to the orchestrator, or to the SEAL endpoint at `url`: the answer.
 pub(crate) async fn invoke(
-    _session: &SealSession,
-    _tool: &str,
-    _arguments: Value,
-    _url: Option<&str>,
-    _envelope_out: Option<&Path>,
+    session: &SealSession,
+    tool: &str,
+    arguments: Value,
+    url: Option<&str>,
+    envelope_out: Option<&Path>,
 ) -> Result<Option<Value>> {
-    bail!("aegis seal is not built yet")
+    let envelope = session.tool_envelope(tool, arguments, Utc::now())?;
+    if let Some(path) = envelope_out {
+        write_envelope(path, &envelope)?;
+        return Ok(None);
+    }
+    let (status, body) = post_envelope(session.client(), url, &envelope).await?;
+    answer_of(status, body).map(Some)
 }
 
 /// Send the envelope `file` holds, as it gives it, to the orchestrator over
 /// `client`, or to the SEAL endpoint at `url`: the answer.
-pub(crate) async fn send(
-    _client: &DaemonClient,
-    _url: Option<&str>,
-    _file: &Path,
-) -> Result<Value> {
-    bail!("aegis seal is not built yet")
+pub(crate) async fn send(client: &DaemonClient, url: Option<&str>, file: &Path) -> Result<Value> {
+    let text = std::fs::read_to_string(file)
+        .with_context(|| format!("Failed to read {}", file.display()))?;
+    let envelope: Value = serde_json::from_str(&text)
+        .with_context(|| format!("{} does not hold a JSON envelope", file.display()))?;
+    let (status, body) = post_envelope(client, url, &envelope).await?;
+    answer_of(status, body)
+}
+
+/// The endpoint's answer, or its refusal as it gave it: the status and the
+/// whole body, so a refusal's own code and message are read as sent.
+fn answer_of(status: reqwest::StatusCode, body: Value) -> Result<Value> {
+    if !status.is_success() {
+        bail!("The envelope was refused ({status}): {body}");
+    }
+    Ok(body)
+}
+
+/// Write `envelope` to `path`, readable and writable by its owner alone: it
+/// holds the session's token.
+fn write_envelope(path: &Path, envelope: &Value) -> Result<()> {
+    use std::io::Write;
+    let text =
+        serde_json::to_string_pretty(envelope).context("Failed to serialize the envelope")?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("Failed to open {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // A file that was already there keeps its mode unless it is set.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("Failed to restrict {}", path.display()))?;
+    }
+    file.write_all(text.as_bytes())
+        .with_context(|| format!("Failed to write {}", path.display()))
 }
 
 fn show(output: OutputFormat, answer: &Value) -> Result<()> {
