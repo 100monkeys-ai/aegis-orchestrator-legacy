@@ -19,7 +19,7 @@ use aegis_orchestrator_core::domain::execution::ExecutionInput;
 use aegis_orchestrator_core::domain::global_scope::{
     append_after_write, GlobalScopeAction, GlobalScopeAuditRow,
 };
-use aegis_orchestrator_core::domain::iam::{IdentityKind, UserIdentity};
+use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::presentation::keycloak_auth::ScopeGuard;
 
@@ -606,12 +606,7 @@ pub(crate) async fn delete_agent_handler(
 /// caller folds the refusal into the 404 of a missing agent.
 fn agent_admin_authorized(scope: &AgentScope, identity: Option<&UserIdentity>) -> bool {
     match scope {
-        // RED STUB (security-audits/020): a service account passes, as the
-        // role it was given said "aegis:operator".
-        AgentScope::Global => matches!(
-            identity.map(|i| &i.identity_kind),
-            Some(IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. })
-        ),
+        AgentScope::Global => super::is_operator(identity),
         AgentScope::Tenant => true,
     }
 }
@@ -921,7 +916,10 @@ pub(crate) async fn update_agent_handler(
                         )
                         .await;
                     }
-                    Ok((StatusCode::OK, Json(serde_json::json!({"success": true}))).into_response())
+                    Ok(
+                        (StatusCode::OK, Json(serde_json::json!({"success": true})))
+                            .into_response(),
+                    )
                 }
                 Err(e) => Ok((
                     agent_write_refusal_status(&e),
@@ -1091,7 +1089,10 @@ mod tests {
                 "{who:?}"
             );
         }
-        assert!(agent_admin_authorized(&AgentScope::Global, Some(&operator())));
+        assert!(agent_admin_authorized(
+            &AgentScope::Global,
+            Some(&operator())
+        ));
     }
 
     #[test]

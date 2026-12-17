@@ -7,10 +7,13 @@
 
 pub use crate::application::scope_requester::ScopeChangeRequester;
 use crate::domain::events::WorkflowEvent;
+use crate::domain::global_scope::{
+    append_after_write, refuse_global_write_unless_operator, GlobalScopeAction,
+    GlobalScopeAuditRow, GlobalScopeAuditSink,
+};
 use crate::domain::repository::{RepositoryError, WorkflowRepository};
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{WorkflowId, WorkflowScope};
-use crate::domain::global_scope::GlobalScopeAuditSink;
 use crate::infrastructure::event_bus::EventBus;
 use chrono::Utc;
 use std::sync::Arc;
@@ -104,7 +107,24 @@ impl WorkflowScopeService {
             .update_scope(workflow_id, target_scope.clone(), &new_tenant_id)
             .await?;
 
-        // 7. Publish domain event
+        // 7. Record the global write (AEGIS security-audits/020): every change
+        // is to or from global.
+        if let Some(sink) = &self.audit {
+            append_after_write(
+                sink.as_ref(),
+                GlobalScopeAuditRow::workflow(
+                    requester.user_id.clone(),
+                    GlobalScopeAction::WorkflowScopeChange,
+                    &workflow.metadata.name,
+                    &version,
+                    false,
+                    Some((current_scope.as_db_str(), target_scope.as_db_str())),
+                ),
+            )
+            .await;
+        }
+
+        // 8. Publish domain event
         self.event_bus
             .publish_workflow_event(WorkflowEvent::WorkflowScopeChanged {
                 workflow_id,
@@ -134,23 +154,19 @@ impl WorkflowScopeService {
         Ok(())
     }
 
+    /// Every valid change is to or from global, an operator's alone (AEGIS
+    /// security-audits/020): `requester.operator`, which comes from the
+    /// authenticated identity, never from a role a caller names.
     fn check_authorization(
         _from: &WorkflowScope,
-        to: &WorkflowScope,
+        _to: &WorkflowScope,
         requester: &ScopeChangeRequester,
     ) -> Result<(), ScopeChangeError> {
-        match to {
-            // Promoting to Global or demoting from Global: operator/admin only
-            WorkflowScope::Global | WorkflowScope::Tenant => {
-                if !requester.is_operator_or_admin() {
-                    return Err(ScopeChangeError::Unauthorized {
-                        reason: "Scope changes require aegis:operator or aegis:admin role"
-                            .to_string(),
-                    });
-                }
+        refuse_global_write_unless_operator(true, requester.operator).map_err(|reason| {
+            ScopeChangeError::Unauthorized {
+                reason: reason.to_string(),
             }
-        }
-        Ok(())
+        })
     }
 
     async fn check_name_collision(
@@ -193,7 +209,6 @@ mod tests {
     fn operator_requester(tenant_id: &TenantId) -> ScopeChangeRequester {
         ScopeChangeRequester {
             user_id: "operator-user".to_string(),
-            roles: vec!["aegis:operator".to_string()],
             tenant_id: tenant_id.clone(),
             operator: true,
         }
@@ -202,7 +217,6 @@ mod tests {
     fn tenant_admin_requester(tenant_id: &TenantId) -> ScopeChangeRequester {
         ScopeChangeRequester {
             user_id: "tenant-admin-user".to_string(),
-            roles: vec!["tenant:admin".to_string()],
             tenant_id: tenant_id.clone(),
             operator: false,
         }
@@ -211,7 +225,6 @@ mod tests {
     fn unprivileged_requester(tenant_id: &TenantId) -> ScopeChangeRequester {
         ScopeChangeRequester {
             user_id: "regular-user".to_string(),
-            roles: vec!["user".to_string()],
             tenant_id: tenant_id.clone(),
             operator: false,
         }
@@ -385,11 +398,12 @@ mod tests {
         assert!(matches!(events.try_recv(), Err(EventBusError::Empty)));
     }
 
-    /// AEGIS security-audits/020: a role string is no proof of an operator.
-    /// The MCP tools built the requester from roles their caller supplied, so
-    /// `"roles": ["aegis:operator"]` promoted any workflow to global.
+    /// AEGIS security-audits/020: only an operator identity changes a scope
+    /// to global. The MCP tools built the requester from roles their caller
+    /// supplied, so `"roles": ["aegis:operator"]` promoted any workflow to
+    /// global; the requester now carries no role at all.
     #[tokio::test]
-    async fn roles_claiming_operator_do_not_change_a_scope_to_global() {
+    async fn a_non_operator_does_not_change_a_scope_to_global() {
         let tenant_id = TenantId::from_realm_slug("test-tenant").unwrap();
         let repo = Arc::new(InMemoryWorkflowRepository::new());
         let workflow = make_test_workflow("claimed-wf", WorkflowScope::Tenant, &tenant_id);
@@ -398,14 +412,13 @@ mod tests {
         let service = WorkflowScopeService::new(repo, test_event_bus());
         let requester = ScopeChangeRequester {
             user_id: "claimant".to_string(),
-            roles: vec!["aegis:operator".to_string(), "aegis:admin".to_string()],
             tenant_id: tenant_id.clone(),
             operator: false,
         };
         let refused = service
             .change_scope(wf_id, WorkflowScope::Global, &requester)
             .await
-            .expect_err("a claimed role is not an operator");
+            .expect_err("a non-operator is refused");
         assert!(
             matches!(refused, ScopeChangeError::Unauthorized { .. }),
             "{refused}"
@@ -423,7 +436,6 @@ mod tests {
         let service = WorkflowScopeService::new(repo, test_event_bus());
         let requester = ScopeChangeRequester {
             user_id: "op".to_string(),
-            roles: vec![],
             tenant_id: tenant_id.clone(),
             operator: true,
         };
@@ -447,7 +459,11 @@ mod tests {
         let sink = Arc::new(InMemoryGlobalScopeAuditSink::new());
         let service = WorkflowScopeService::new(repo, test_event_bus()).with_audit(sink.clone());
         service
-            .change_scope(wf_id, WorkflowScope::Global, &operator_requester(&tenant_id))
+            .change_scope(
+                wf_id,
+                WorkflowScope::Global,
+                &operator_requester(&tenant_id),
+            )
             .await
             .unwrap();
         let rows = sink.rows().await;

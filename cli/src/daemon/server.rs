@@ -2650,6 +2650,19 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         ),
     );
 
+    // Every global workflow or agent write is recorded in admin_audit_log
+    // (AEGIS security-audits/020); the boot seeding of the built-ins writes
+    // in process and records nothing.
+    let global_scope_audit: Arc<dyn aegis_orchestrator_core::domain::global_scope::GlobalScopeAuditSink> =
+        match db_pool.as_ref() {
+            Some(pool) => Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::postgres_global_scope_audit::PostgresGlobalScopeAuditSink::new(pool.clone()),
+            ),
+            None => Arc::new(
+                aegis_orchestrator_core::infrastructure::repositories::postgres_global_scope_audit::InMemoryGlobalScopeAuditSink::new(),
+            ),
+        };
+
     let mut tool_invocation_service_builder =
         aegis_orchestrator_core::application::tool_invocation_service::ToolInvocationService::new(
             seal_session_repo.clone(),
@@ -2673,6 +2686,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             validation_service.clone(),
         )
         .with_workflow_repository(workflow_repo.clone())
+        .with_global_scope_audit(global_scope_audit.clone())
         .with_workflow_execution_repo(workflow_execution_repo.clone())
         .with_workflow_execution(start_workflow_execution_use_case.clone())
         .with_generated_manifests_root(generated_artifacts_root.clone())
@@ -3444,19 +3458,6 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         }
         Arc::new(ils)
     });
-
-    // Every global workflow or agent write is recorded in admin_audit_log
-    // (AEGIS security-audits/020); the boot seeding of the built-ins writes
-    // in process and records nothing.
-    let global_scope_audit: Arc<dyn aegis_orchestrator_core::domain::global_scope::GlobalScopeAuditSink> =
-        match db_pool.as_ref() {
-            Some(pool) => Arc::new(
-                aegis_orchestrator_core::infrastructure::repositories::postgres_global_scope_audit::PostgresGlobalScopeAuditSink::new(pool.clone()),
-            ),
-            None => Arc::new(
-                aegis_orchestrator_core::infrastructure::repositories::postgres_global_scope_audit::InMemoryGlobalScopeAuditSink::new(),
-            ),
-        };
 
     let workflow_scope_service = Arc::new(
         aegis_orchestrator_core::application::workflow_scope::WorkflowScopeService::new(

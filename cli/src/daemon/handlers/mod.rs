@@ -210,9 +210,16 @@ pub(crate) fn refuse_global_write(
     writes_global: bool,
     identity: Option<&UserIdentity>,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    // RED STUB (security-audits/020): nothing is refused yet.
-    let _ = (writes_global, identity);
-    Ok(())
+    aegis_orchestrator_core::domain::global_scope::refuse_global_write_unless_operator(
+        writes_global,
+        is_operator(identity),
+    )
+    .map_err(|sentence| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": sentence})),
+        )
+    })
 }
 
 /// The requester of a REST scope change: whether it is an operator comes
@@ -221,20 +228,10 @@ pub(crate) fn scope_change_requester(
     identity: Option<&UserIdentity>,
     tenant_id: TenantId,
 ) -> aegis_orchestrator_core::application::scope_requester::ScopeChangeRequester {
-    // RED STUB (security-audits/020): a service account, and a request with
-    // no identity, count as operators, as the handlers had it.
-    let roles: Vec<String> = match identity.map(|i| &i.identity_kind) {
-        Some(IdentityKind::Operator { aegis_role }) => vec![aegis_role.as_claim_str().to_string()],
-        Some(IdentityKind::ServiceAccount { .. }) | None => vec!["aegis:operator".to_string()],
-        Some(IdentityKind::TenantUser { .. }) => vec!["tenant:admin".to_string()],
-        Some(IdentityKind::ConsumerUser { .. }) => vec!["user".to_string()],
-    };
-    let operator = roles.iter().any(|r| r == "aegis:operator" || r == "aegis:admin");
     aegis_orchestrator_core::application::scope_requester::ScopeChangeRequester {
         user_id: identity.map(|i| i.sub.clone()).unwrap_or_default(),
-        roles,
         tenant_id,
-        operator,
+        operator: is_operator(identity),
     }
 }
 

@@ -9,9 +9,12 @@
 use crate::application::scope_requester::ScopeChangeRequester;
 use crate::domain::agent::{AgentId, AgentScope};
 use crate::domain::events::AgentLifecycleEvent;
+use crate::domain::global_scope::{
+    append_after_write, refuse_global_write_unless_operator, GlobalScopeAction,
+    GlobalScopeAuditRow, GlobalScopeAuditSink,
+};
 use crate::domain::repository::{AgentRepository, RepositoryError};
 use crate::domain::tenant::TenantId;
-use crate::domain::global_scope::GlobalScopeAuditSink;
 use crate::infrastructure::event_bus::EventBus;
 use chrono::Utc;
 use std::sync::Arc;
@@ -95,7 +98,24 @@ impl AgentScopeService {
             .update_scope(agent_id, target_scope.clone(), &new_tenant_id)
             .await?;
 
-        // 7. Publish domain event
+        // 7. Record the global write (AEGIS security-audits/020): every change
+        // is to or from global.
+        if let Some(sink) = &self.audit {
+            append_after_write(
+                sink.as_ref(),
+                GlobalScopeAuditRow::agent(
+                    requester.user_id.clone(),
+                    GlobalScopeAction::AgentScopeChange,
+                    &agent.name,
+                    &agent.manifest.metadata.version,
+                    false,
+                    Some((current_scope.as_db_str(), target_scope.as_db_str())),
+                ),
+            )
+            .await;
+        }
+
+        // 8. Publish domain event
         self.event_bus
             .publish_agent_event(AgentLifecycleEvent::AgentScopeChanged {
                 agent_id,
@@ -125,23 +145,19 @@ impl AgentScopeService {
         Ok(())
     }
 
+    /// Every valid change is to or from global, an operator's alone (AEGIS
+    /// security-audits/020): `requester.operator`, which comes from the
+    /// authenticated identity, never from a role a caller names.
     fn check_authorization(
         _from: &AgentScope,
-        to: &AgentScope,
+        _to: &AgentScope,
         requester: &ScopeChangeRequester,
     ) -> Result<(), AgentScopeChangeError> {
-        match to {
-            // Promoting to Global or demoting from Global: operator/admin only
-            AgentScope::Global | AgentScope::Tenant => {
-                if !requester.is_operator_or_admin() {
-                    return Err(AgentScopeChangeError::Unauthorized {
-                        reason: "Scope changes require aegis:operator or aegis:admin role"
-                            .to_string(),
-                    });
-                }
+        refuse_global_write_unless_operator(true, requester.operator).map_err(|reason| {
+            AgentScopeChangeError::Unauthorized {
+                reason: reason.to_string(),
             }
-        }
-        Ok(())
+        })
     }
 
     async fn check_name_collision(
@@ -182,7 +198,6 @@ mod tests {
     fn operator_requester(tenant_id: &TenantId) -> ScopeChangeRequester {
         ScopeChangeRequester {
             user_id: "operator-user".to_string(),
-            roles: vec!["aegis:operator".to_string()],
             tenant_id: tenant_id.clone(),
             operator: true,
         }
@@ -191,7 +206,6 @@ mod tests {
     fn unprivileged_requester(tenant_id: &TenantId) -> ScopeChangeRequester {
         ScopeChangeRequester {
             user_id: "regular-user".to_string(),
-            roles: vec!["user".to_string()],
             tenant_id: tenant_id.clone(),
             operator: false,
         }
@@ -344,9 +358,10 @@ mod tests {
         assert!(matches!(events.try_recv(), Err(EventBusError::Empty)));
     }
 
-    /// AEGIS security-audits/020: a role string is no proof of an operator.
+    /// AEGIS security-audits/020: only an operator identity changes a scope
+    /// to global; the requester carries no role a caller could name.
     #[tokio::test]
-    async fn roles_claiming_operator_do_not_change_a_scope_to_global() {
+    async fn a_non_operator_does_not_change_a_scope_to_global() {
         let tenant_id = TenantId::from_realm_slug("test-tenant").unwrap();
         let repo = Arc::new(InMemoryAgentRepository::new());
         let agent = make_test_agent("claimed-agent", AgentScope::Tenant, &tenant_id);
@@ -355,14 +370,13 @@ mod tests {
         let service = AgentScopeService::new(repo, test_event_bus());
         let requester = ScopeChangeRequester {
             user_id: "claimant".to_string(),
-            roles: vec!["aegis:operator".to_string(), "aegis:admin".to_string()],
             tenant_id: tenant_id.clone(),
             operator: false,
         };
         let refused = service
             .change_scope(agent_id, AgentScope::Global, &requester)
             .await
-            .expect_err("a claimed role is not an operator");
+            .expect_err("a non-operator is refused");
         assert!(
             matches!(refused, AgentScopeChangeError::Unauthorized { .. }),
             "{refused}"
@@ -380,7 +394,6 @@ mod tests {
         let service = AgentScopeService::new(repo, test_event_bus());
         let requester = ScopeChangeRequester {
             user_id: "op".to_string(),
-            roles: vec![],
             tenant_id: tenant_id.clone(),
             operator: true,
         };
@@ -404,7 +417,11 @@ mod tests {
         let sink = Arc::new(InMemoryGlobalScopeAuditSink::new());
         let service = AgentScopeService::new(repo, test_event_bus()).with_audit(sink.clone());
         service
-            .change_scope(agent_id, AgentScope::Global, &operator_requester(&tenant_id))
+            .change_scope(
+                agent_id,
+                AgentScope::Global,
+                &operator_requester(&tenant_id),
+            )
             .await
             .unwrap();
         let rows = sink.rows().await;

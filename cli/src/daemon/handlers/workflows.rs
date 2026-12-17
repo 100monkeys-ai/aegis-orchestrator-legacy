@@ -16,7 +16,9 @@ use aegis_orchestrator_core::application::register_workflow::RegisterWorkflowUse
 use aegis_orchestrator_core::application::start_workflow_execution::{
     StartWorkflowExecutionRequest, StartWorkflowExecutionUseCase,
 };
-use aegis_orchestrator_core::domain::global_scope::{append_after_write, GlobalScopeAuditRow};
+use aegis_orchestrator_core::domain::global_scope::{
+    append_after_write, GlobalScopeAction, GlobalScopeAuditRow,
+};
 use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::domain::tenant::TenantId;
 use aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser;
@@ -42,7 +44,10 @@ fn register_target(
     identity: Option<&UserIdentity>,
     workspace: Option<&TenantId>,
 ) -> Result<
-    (TenantId, aegis_orchestrator_core::domain::workflow::WorkflowScope),
+    (
+        TenantId,
+        aegis_orchestrator_core::domain::workflow::WorkflowScope,
+    ),
     (StatusCode, Json<serde_json::Value>),
 > {
     use aegis_orchestrator_core::domain::workflow::WorkflowScope;
@@ -50,7 +55,10 @@ fn register_target(
         super::refuse_global_write(true, identity)?;
         return Ok((TenantId::system(), WorkflowScope::Global));
     }
-    Ok((tenant_for_request(identity, workspace), WorkflowScope::Tenant))
+    Ok((
+        tenant_for_request(identity, workspace),
+        WorkflowScope::Tenant,
+    ))
 }
 
 /// The audit row of a registration that wrote a global workflow, a new row
@@ -62,9 +70,17 @@ fn global_register_audit_row(
     version: &str,
     force: bool,
 ) -> Option<GlobalScopeAuditRow> {
-    // RED STUB (security-audits/020): nothing is recorded yet.
-    let _ = (identity, scope, name, version, force);
-    None
+    if *scope != aegis_orchestrator_core::domain::workflow::WorkflowScope::Global {
+        return None;
+    }
+    Some(GlobalScopeAuditRow::workflow(
+        identity.map(|i| i.sub.clone()).unwrap_or_default(),
+        GlobalScopeAction::WorkflowRegister,
+        name,
+        version,
+        force,
+        None,
+    ))
 }
 
 pub(crate) async fn register_temporal_workflow_handler(
@@ -924,4 +940,3 @@ mod global_scope_tests {
         .is_none());
     }
 }
-
