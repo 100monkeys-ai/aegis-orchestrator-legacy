@@ -183,8 +183,16 @@ fn request_view(request: &ToolApprovalRequest) -> Value {
 /// 2026-12-13): a settled request's `arguments` and `result` are left out,
 /// and its card reads them by the request's id when opened.
 fn listed_view(request: &ToolApprovalRequest) -> Value {
-    let mut view = request_view(request);
-    if request.status != ToolApprovalStatus::Pending {
+    as_listed(request_view(request))
+}
+
+/// A request's whole view as the list shows it: a settled request (any
+/// `status` but `pending`) loses `arguments` and `result`. The CLI's tests
+/// serve their lists through this, so they answer as this route does.
+pub(crate) fn as_listed(mut view: Value) -> Value {
+    let settled =
+        view.get("status").and_then(Value::as_str) != Some(ToolApprovalStatus::Pending.as_str());
+    if settled {
         if let Some(fields) = view.as_object_mut() {
             fields.remove("arguments");
             fields.remove("result");
