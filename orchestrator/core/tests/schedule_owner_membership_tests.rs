@@ -232,7 +232,7 @@ async fn the_owner_runs_a_team_schedule_now_from_another_workspace() {
     let schedule = stored(&f, &f.team.tenant_id, ScheduleState::Paused).await;
     let pressed = f
         .service
-        .run_now(&own_tenant(), &owner(), schedule.id)
+        .run_now(&owner(), schedule.id)
         .await
         .map(|run| run.fire.outcome);
     assert_eq!(
@@ -254,7 +254,7 @@ async fn run_now_is_refused_once_the_owner_left_the_schedules_workspace() {
     leaves(&f).await;
     let pressed = f
         .service
-        .run_now(&f.team.tenant_id, &owner(), schedule.id)
+        .run_now(&owner(), schedule.id)
         .await
         .map(|run| run.fire.outcome);
     assert_eq!(
@@ -340,7 +340,7 @@ async fn a_member_and_a_personal_schedule_are_not_refused() {
     let own = stored(&f, &own_tenant(), ScheduleState::Paused).await;
     let pressed = f
         .service
-        .run_now(&own_tenant(), &owner(), own.id)
+        .run_now(&owner(), own.id)
         .await
         .map(|run| run.fire.outcome);
     let resumed = f

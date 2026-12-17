@@ -274,7 +274,7 @@ impl ToolInvocationService {
             "aegis.schedule.run_now" => {
                 let owner = person(caller_identity)?;
                 let run = service
-                    .run_now(tenant, owner, schedule_id(args)?)
+                    .run_now(owner, schedule_id(args)?)
                     .await
                     .map_err(sentence)?;
                 Ok(json!({ "run": schedule_run_view(&run) }))

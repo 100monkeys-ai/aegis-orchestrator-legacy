@@ -338,7 +338,9 @@ pub(crate) async fn resume_schedule_handler(
 }
 
 /// `POST /v1/schedules/{id}/run`: one run of the owner's schedule started
-/// now, active or paused, answered as the runs route lists it.
+/// now, active or paused, from whichever workspace the owner is standing
+/// in, answered as the runs route lists it. It runs in the schedule's own
+/// workspace.
 pub(crate) async fn run_schedule_now_handler(
     State(state): State<SchedulesState>,
     scope_guard: ScopeGuard,
@@ -347,9 +349,9 @@ pub(crate) async fn run_schedule_now_handler(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Refusal> {
     scope_guard.require("schedule:write")?;
-    let (owner, tenant_id) = person(identity.as_deref(), tenant.as_deref())?;
+    let (owner, _) = person(identity.as_deref(), tenant.as_deref())?;
     let run = service(&state)?
-        .run_now(&tenant_id, owner, parse_id(&id)?)
+        .run_now(owner, parse_id(&id)?)
         .await
         .map_err(from_service_error)?;
     Ok(Json(json!({ "run": run_view(&run) })))
