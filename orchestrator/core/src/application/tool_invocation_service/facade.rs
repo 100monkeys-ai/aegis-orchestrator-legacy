@@ -2247,12 +2247,15 @@ impl ToolInvocationService {
         } else {
             None
         };
-        // A secret's write or delete let through by its person's standing
-        // allow runs as an answered one does: from its stored request, the
-        // write with the value held for it.
-        let allowed_secret_call = match (auto_allowed, &self.tool_approval_service) {
+        // A secret's write or delete, or a workload identity change (AEGIS
+        // ADR-164, Update of 2026-12-16, item 1), let through by its
+        // person's standing allow runs as an answered one does: from its
+        // stored request, the write with the value held for it, the identity
+        // change with every rule checked again.
+        let allowed_stored_call = match (auto_allowed, &self.tool_approval_service) {
             (Some(approval_id), Some(approvals))
-                if super::secrets::changes_a_secret(&tool_name) =>
+                if super::secrets::changes_a_secret(&tool_name)
+                    || super::identity::identity_change(&tool_name).is_some() =>
             {
                 let request = match caller_identity {
                     Some(identity) => approvals
@@ -2262,16 +2265,21 @@ impl ToolInvocationService {
                     None => Err(format!("{tool_name} has no person to act as")),
                 };
                 Some(match request {
-                    Ok(request) => self
-                        .secret_call_on_approval(&request)
-                        .await
-                        .unwrap_or_else(|| Err(format!("{tool_name} changes no secret"))),
+                    Ok(request) => match self.secret_call_on_approval(&request).await {
+                        Some(answer) => answer,
+                        None => self
+                            .identity_call_on_approval(&request)
+                            .await
+                            .unwrap_or_else(|| {
+                                Err(format!("{tool_name} changes no secret and no identity"))
+                            }),
+                    },
                     Err(e) => Err(e),
                 })
             }
             _ => None,
         };
-        let outcome = match allowed_secret_call {
+        let outcome = match allowed_stored_call {
             Some(answer) => Ok(ToolInvocationResult::Direct(match answer {
                 Ok(value) => value,
                 Err(sentence) => serde_json::json!({ "tool": tool_name, "error": sentence }),

@@ -145,10 +145,6 @@ fn from_service_error(e: ToolApprovalError) -> Refusal {
             StatusCode::CONFLICT,
             Json(json!({ "error": "standing_allow_warning", "message": e.to_string() })),
         ),
-        ToolApprovalError::NoStandingAllow(_) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": "no_standing_allow", "message": e.to_string() })),
-        ),
         ToolApprovalError::RequiresUser(_) | ToolApprovalError::Repository(_) => {
             tracing::error!(error = %e, "Tool approval store failed");
             refusal(
