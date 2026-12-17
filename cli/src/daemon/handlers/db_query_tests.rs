@@ -277,6 +277,31 @@ async fn a_role_that_can_write_a_table_is_refused() {
     }
 }
 
+/// The write-role check leaves out exactly `pg_catalog` and
+/// `information_schema`, by name: a write grant on a table in a user schema
+/// whose name merely starts with `pg_` still refuses the role.
+#[tokio::test]
+async fn a_write_grant_in_a_pg_prefixed_user_schema_is_refused() {
+    let Some(reader) = Reader::create().await else {
+        return;
+    };
+    // `pg_` names are reserved; the superuser may take one with this set.
+    reader
+        .admin(
+            "SET allow_system_table_mods = on; CREATE SCHEMA pg_x_{role}; \
+             CREATE TABLE pg_x_{role}.t (x int); \
+             GRANT USAGE ON SCHEMA pg_x_{role} TO {role}; \
+             GRANT INSERT ON pg_x_{role}.t TO {role}",
+        )
+        .await;
+    let answer = run_read_only(&reader.secret(), "SELECT 1").await;
+    reader
+        .admin("SET allow_system_table_mods = on; DROP SCHEMA pg_x_{role} CASCADE")
+        .await;
+    reader.drop_role().await;
+    assert_eq!(answer.err(), Some(QueryRefusal::RoleMayWrite));
+}
+
 /// A write is refused: the session is read-only and the role cannot write.
 #[tokio::test]
 async fn a_write_is_refused() {
