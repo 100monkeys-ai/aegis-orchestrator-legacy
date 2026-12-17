@@ -189,6 +189,7 @@ fn schedule_view(view: &ScheduleView) -> Value {
     };
     json!({
         "id": s.id.to_string(),
+        "tenant_id": s.tenant_id.as_str(),
         "name": s.name,
         "target_kind": s.target_kind.as_str(),
         "target": s.target,
