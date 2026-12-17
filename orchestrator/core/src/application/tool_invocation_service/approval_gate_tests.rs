@@ -2794,8 +2794,13 @@ async fn an_identity_put_is_held_and_applied_only_on_approval() {
     );
 }
 
+/// A workload identity change takes a standing allow behind a warning, as a
+/// secret's write does (AEGIS ADR-164, Update of 2026-12-16, item 1: W2's
+/// four tools "join the warned tools ... they are not added to any each-call
+/// list"): "always" is refused only until its warning was acknowledged, and
+/// an allow lets the next change through.
 #[tokio::test]
-async fn an_identity_change_takes_no_always_and_no_standing_allow_lets_one_through() {
+async fn an_identity_change_takes_a_standing_allow_once_its_warning_was_acknowledged() {
     let h = harness().await;
     let id = h
         .pending_identity(ISSUER_PUT, identity_issuer_args(&h.tenant))
@@ -2804,7 +2809,7 @@ async fn an_identity_change_takes_no_always_and_no_standing_allow_lets_one_throu
     let refused = h.decide(id, ToolApprovalDecision::Always).await;
 
     assert!(
-        matches!(refused, Err(ToolApprovalError::NoStandingAllow(_))),
+        matches!(refused, Err(ToolApprovalError::StandingAllowWarning(_))),
         "{refused:?}"
     );
     assert_eq!(h.rows().await[0].status, ToolApprovalStatus::Pending);
@@ -2822,11 +2827,11 @@ async fn an_identity_change_takes_no_always_and_no_standing_allow_lets_one_throu
         BINDING_DELETE,
     ] {
         assert!(
-            !crate::domain::tool_approval::admits_standing_allow(tool),
-            "{tool} admits a standing allow"
+            crate::domain::tool_approval::standing_allow_warning(tool, false).is_some(),
+            "{tool} takes a standing allow with no warning"
         );
     }
-    // A standing allow stored for the tool anyway lets no change proceed.
+
     h.repo
         .insert_policy(&crate::domain::tool_approval::ToolApprovalPolicy {
             id: crate::domain::tool_approval::ToolApprovalPolicyId::new(),
@@ -2842,14 +2847,20 @@ async fn an_identity_change_takes_no_always_and_no_standing_allow_lets_one_throu
         })
         .await
         .unwrap();
-    h.pending_identity(ISSUER_PUT, identity_issuer_args(&h.tenant))
-        .await;
-    assert!(h
-        .identity_repo
-        .list_issuers(&h.tenant)
+    let value = h
+        .identity_call(
+            &h.tenant.clone(),
+            ISSUER_PUT,
+            identity_issuer_args(&h.tenant),
+        )
         .await
-        .unwrap()
-        .is_empty());
+        .expect("the change answers");
+    assert_ne!(value["status"], "approval_pending", "{value}");
+    assert_eq!(
+        h.identity_repo.list_issuers(&h.tenant).await.unwrap().len(),
+        1,
+        "the standing allow did not let the change through: {value}"
+    );
 }
 
 #[tokio::test]
