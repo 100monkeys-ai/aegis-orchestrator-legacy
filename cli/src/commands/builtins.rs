@@ -926,7 +926,7 @@ mod tests {
             iteration_timeout(&execution),
             std::time::Duration::from_secs(900)
         );
-        assert_eq!(execution.llm_timeout_seconds, 120);
+        assert_eq!(execution.llm_timeout_seconds, Some(120));
         assert_eq!(execution.max_retries, 5);
         assert_eq!(resources.parse_timeout_seconds(), Some(2445));
     }
@@ -1016,19 +1016,14 @@ mod tests {
     /// not move without a measurement; they are listed here so they stay
     /// visible and a fifth is caught. Remove a name once its template obeys
     /// the rule.
-    const KNOWN_LLM_TIMEOUT_ABOVE_EXECUTION_TIMEOUT: &[&str] = &[
-        "tool-call-policy-judge",
-        "agent-generator-judge",
-        "workflow-generator-judge",
-        "skill-validator",
-    ];
+    const KNOWN_LLM_TIMEOUT_ABOVE_EXECUTION_TIMEOUT: &[&str] = &["skill-validator"];
 
-    /// The production model registry's overall budget for one call, every
-    /// attempt and the fallback alias included (`llm_overall_timeout_secs`,
-    /// `aegis-platform-deployment` `29c8c998`
-    /// `podman/pods/core/aegis-config.yaml` line 106). Production's value, not
-    /// the code's default, because it is what bounds `smart` there.
-    const PRODUCTION_LLM_OVERALL_TIMEOUT_SECS: u64 = 300;
+    /// The production bound on one attempt of a call on `smart`, its model
+    /// entry's `attempt_timeout_secs` in `aegis-platform-deployment`
+    /// `podman/pods/core/aegis-config.yaml` (AEGIS ADR-124, Update of
+    /// 2026-12-17 `update-2026-12-17-bounds-per-alias`, clause 1).
+    /// Production's value, because it is what bounds `smart` there.
+    const PRODUCTION_SMART_ATTEMPT_TIMEOUT_SECS: u64 = 190;
 
     /// Regression test for `builtin-intent-to-execution` failing in
     /// VALIDATE_CODE (AEGIS known-defects-5 and -7, the High row): the code
@@ -1044,11 +1039,13 @@ mod tests {
     /// that holds it (manifest-spec-v1, "Constraint Rules":
     /// `llm_timeout_seconds ≤ spec.security.resources.timeout`), for every
     /// built-in agent outside the known set above. The code validator's one
-    /// call is not bounded below the registry's overall budget, so the
-    /// per-call bound cuts nothing the registry would still answer.
+    /// call is not bounded below `smart`'s attempt bound, so the per-call
+    /// bound cuts nothing the registry would still answer. An agent that
+    /// writes no `llm_timeout_seconds` has its alias's bound and is not
+    /// checked here.
     #[test]
-    fn builtin_agent_llm_timeout_fits_its_execution_and_code_validator_reaches_the_registry_budget()
-    {
+    fn builtin_agent_llm_timeout_fits_its_execution_and_code_validator_reaches_smarts_attempt_bound(
+    ) {
         use aegis_orchestrator_core::domain::agent::{ExecutionStrategy, ResourceLimits};
         use aegis_orchestrator_core::domain::supervisor::DEFAULT_EXECUTION_TIMEOUT_SECONDS;
 
@@ -1069,7 +1066,9 @@ mod tests {
             let execution_timeout = resources
                 .parse_timeout_seconds()
                 .unwrap_or(DEFAULT_EXECUTION_TIMEOUT_SECONDS);
-            let llm_timeout = execution.llm_timeout_seconds;
+            let Some(llm_timeout) = execution.llm_timeout_seconds else {
+                continue;
+            };
 
             if *name == AEGIS_CODE_VALIDATOR_AGENT_NAME {
                 code_validator_llm_timeout = Some(llm_timeout);
@@ -1106,8 +1105,8 @@ mod tests {
         let code_validator_llm_timeout = code_validator_llm_timeout
             .unwrap_or_else(|| panic!("{AEGIS_CODE_VALIDATOR_AGENT_NAME} is not a built-in agent"));
         assert!(
-            code_validator_llm_timeout >= PRODUCTION_LLM_OVERALL_TIMEOUT_SECS,
-            "{AEGIS_CODE_VALIDATOR_AGENT_NAME}: llm_timeout_seconds {code_validator_llm_timeout} s is below the registry's overall budget {PRODUCTION_LLM_OVERALL_TIMEOUT_SECS} s, so smart's fallback alias is unreachable"
+            code_validator_llm_timeout >= PRODUCTION_SMART_ATTEMPT_TIMEOUT_SECS,
+            "{AEGIS_CODE_VALIDATOR_AGENT_NAME}: llm_timeout_seconds {code_validator_llm_timeout} s is below smart's attempt bound {PRODUCTION_SMART_ATTEMPT_TIMEOUT_SECS} s, so smart's fallback alias is unreachable"
         );
     }
 

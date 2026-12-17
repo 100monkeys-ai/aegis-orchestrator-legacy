@@ -556,9 +556,24 @@ pub struct ModelConfig {
     /// itself names a fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_alias: Option<String>,
+
+    /// Bound in seconds on one attempt of a model call on this alias (AEGIS
+    /// ADR-124, Update of 2026-12-17 `update-2026-12-17-bounds-per-alias`,
+    /// clause 1). An attempt not answered when it elapses ends the call with
+    /// the timeout error and is not sent again to the same model (clause 2).
+    /// It is also the per-call bound of an agent on this alias that writes no
+    /// `llm_timeout_seconds` (clause 4). Absent: the registry does not bound
+    /// an attempt on this alias. When set, a positive number (checked by
+    /// `validate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_timeout_secs: Option<u64>,
 }
 
+/// `spec.llm_selection`. A model call's bounds are its alias's
+/// (`ModelConfig::attempt_timeout_secs`), so no key here bounds a call, and
+/// an unknown key is refused (AEGIS ADR-124, Update of 2026-12-17).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LLMSelection {
     /// Selection strategy when multiple providers match
     #[serde(default)]
@@ -580,22 +595,6 @@ pub struct LLMSelection {
     /// Delay between retries in milliseconds
     #[serde(default = "default_retry_delay")]
     pub retry_delay_ms: u64,
-
-    /// Overall wall-clock budget in seconds for `generate_chat` / `generate`,
-    /// covering all retries plus a single fallback-provider attempt.
-    /// When this elapses the registry returns `LLMError::Network("upstream
-    /// timeout after Ns")`. Default: 30s.
-    #[serde(default = "default_llm_overall_timeout_secs")]
-    pub llm_overall_timeout_secs: u64,
-
-    /// Bound in seconds on one attempt of a model call (AEGIS ADR-124, the
-    /// measured Update of 2026-10-01). An attempt that has not answered when
-    /// it elapses is abandoned and fails like an HTTP 408: retried, counted
-    /// against `max_retries`, and inside `llm_overall_timeout_secs`. Absent:
-    /// no bound on an attempt. When set, a positive number not above
-    /// `llm_overall_timeout_secs` (checked by `validate`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub llm_attempt_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2655,10 +2654,6 @@ fn default_retry_delay() -> u64 {
     1000
 }
 
-fn default_llm_overall_timeout_secs() -> u64 {
-    30
-}
-
 fn default_heartbeat() -> u64 {
     30
 }
@@ -2820,8 +2815,6 @@ impl Default for LLMSelection {
             fallback_provider: None,
             max_retries: 3,
             retry_delay_ms: 1000,
-            llm_overall_timeout_secs: 30,
-            llm_attempt_timeout_secs: None,
         }
     }
 }
@@ -3319,6 +3312,13 @@ impl NodeConfigManifest {
                         model.alias
                     );
                 }
+
+                if model.attempt_timeout_secs == Some(0) {
+                    anyhow::bail!(
+                        "model alias '{}': attempt_timeout_secs must be a positive number of seconds, got 0",
+                        model.alias
+                    );
+                }
             }
         }
 
@@ -3382,21 +3382,6 @@ impl NodeConfigManifest {
                 .any(|p| &p.name == fallback_provider)
             {
                 anyhow::bail!("Fallback provider '{fallback_provider}' not found in llm_providers");
-            }
-        }
-
-        let selection = &self.spec.llm_selection;
-        if let Some(attempt_secs) = selection.llm_attempt_timeout_secs {
-            if attempt_secs == 0 {
-                anyhow::bail!(
-                    "spec.llm_selection.llm_attempt_timeout_secs must be a positive number of seconds, got 0"
-                );
-            }
-            if attempt_secs > selection.llm_overall_timeout_secs {
-                anyhow::bail!(
-                    "spec.llm_selection.llm_attempt_timeout_secs ({attempt_secs}) is above llm_overall_timeout_secs ({}): an attempt is never given longer than the whole call",
-                    selection.llm_overall_timeout_secs
-                );
             }
         }
 
@@ -3603,6 +3588,7 @@ mod tests {
                         max_output_tokens: None,
                         temperature: None,
                         fallback_alias: None,
+                        attempt_timeout_secs: None,
                     }],
                 }],
                 llm_selection: LLMSelection::default(),
@@ -4080,6 +4066,7 @@ path: "/metrics"
                 max_output_tokens: None,
                 temperature: None,
                 fallback_alias: None,
+                attempt_timeout_secs: None,
             }],
         }];
         manifest

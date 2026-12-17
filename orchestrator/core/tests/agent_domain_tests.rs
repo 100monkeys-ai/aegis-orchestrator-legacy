@@ -635,7 +635,7 @@ fn an_unwritten_llm_timeout_seconds_is_left_to_the_alias() {
 fn execution_strategy_defaults() {
     let es = ExecutionStrategy::default();
     assert_eq!(es.max_retries, 5);
-    assert_eq!(es.llm_timeout_seconds, 300);
+    assert_eq!(es.llm_timeout_seconds, None);
     assert!(matches!(es.mode, ExecutionMode::Iterative));
     assert!(es.validation.is_none());
     assert!(es.tool_validation.is_none());
@@ -649,7 +649,7 @@ fn execution_strategy_iterative_with_validation() {
         mode: ExecutionMode::Iterative,
         max_retries: 10,
         iteration_timeout: Some("60s".to_string()),
-        llm_timeout_seconds: 120,
+        llm_timeout_seconds: Some(120),
         validation: Some(vec![ValidatorSpec::ExitCode {
             expected: 0,
             min_score: 1.0,
@@ -936,7 +936,7 @@ fn execution_strategy_json_round_trip() {
         mode: ExecutionMode::Iterative,
         max_retries: 3,
         iteration_timeout: Some("120s".to_string()),
-        llm_timeout_seconds: 60,
+        llm_timeout_seconds: Some(60),
         validation: Some(vec![ValidatorSpec::ExitCode {
             expected: 0,
             min_score: 1.0,
