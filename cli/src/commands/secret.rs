@@ -146,7 +146,7 @@ pub(crate) enum Outcome {
     Expired,
 }
 
-/// The outcome a request's view (`GET /v1/tool-approvals`) shows, or `None`
+/// The outcome a request's view (`GET /v1/tool-approvals/{id}`) shows, or `None`
 /// while it waits, or while an approved call has not yet recorded its
 /// result.
 pub(crate) fn outcome_of(view: &Value) -> Option<Outcome> {
@@ -167,8 +167,10 @@ pub(crate) fn outcome_of(view: &Value) -> Option<Outcome> {
     }
 }
 
-/// Wait for the answer to the request `approval_id`, reading the person's
-/// requests in the session's workspace every `every` until `wait` passes.
+/// Wait for the answer to the request `approval_id`, reading it by its id in
+/// the session's workspace every `every` until `wait` passes. The request
+/// is read whole: the list leaves out a settled request's `result` (ADR-126,
+/// Status tracking of 2026-12-13), so a wait on the list never ends.
 pub(crate) async fn wait_for_answer(
     session: &SealSession,
     approval_id: &str,
@@ -184,9 +186,7 @@ pub(crate) async fn wait_for_answer(
         let sent = client
             .request(
                 reqwest::Method::GET,
-                // No `status`: every request of the person (ADR-126 D4), decided
-                // or not; the route knows no `any`.
-                format!("{}/v1/tool-approvals", client.base_url()),
+                format!("{}/v1/tool-approvals/{approval_id}", client.base_url()),
             )
             .send()
             .await;
@@ -202,14 +202,7 @@ pub(crate) async fn wait_for_answer(
             }
             Ok(_) | Err(_) => None,
         };
-        let found = body
-            .as_ref()
-            .and_then(|b| b.get("requests"))
-            .and_then(Value::as_array)
-            .and_then(|all| {
-                all.iter()
-                    .find(|r| r.get("id").and_then(Value::as_str) == Some(approval_id))
-            });
+        let found = body.as_ref().and_then(|b| b.get("request"));
         if let Some(outcome) = found.and_then(outcome_of) {
             return Ok(outcome);
         }
