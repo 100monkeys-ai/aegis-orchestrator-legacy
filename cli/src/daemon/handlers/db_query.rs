@@ -224,7 +224,9 @@ pub(crate) fn redact(message: &str, url: &str) -> String {
 /// superuser, is `pg_write_all_data` or `postgres`, owns a table, view,
 /// sequence or materialized view, holds INSERT, UPDATE, DELETE or TRUNCATE
 /// on a table or view (a column's INSERT or UPDATE included), or holds
-/// USAGE or UPDATE on a sequence.
+/// USAGE or UPDATE on a sequence. The system schemas are left out: only a
+/// superuser owns or grants there, and `pg_settings` grants UPDATE to PUBLIC
+/// (it is how SET is spelled as an UPDATE), which writes no data.
 const ROLE_MAY_WRITE: &str = "SELECT EXISTS (\
      SELECT 1 FROM pg_roles m \
      WHERE pg_has_role(current_user, m.oid, 'MEMBER') \
@@ -232,6 +234,8 @@ const ROLE_MAY_WRITE: &str = "SELECT EXISTS (\
             OR m.rolname IN ('pg_write_all_data', 'postgres') \
             OR EXISTS (SELECT 1 FROM pg_class c \
                        WHERE c.relkind IN ('r', 'p', 'v', 'f', 'm', 'S') \
+                         AND c.relnamespace NOT IN ('pg_catalog'::regnamespace, \
+                                                    'information_schema'::regnamespace) \
                          AND (c.relowner = m.oid \
                               OR (c.relkind = 'S' \
                                   AND has_sequence_privilege(m.oid, c.oid, 'USAGE, UPDATE')) \
