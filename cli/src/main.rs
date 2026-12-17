@@ -40,7 +40,7 @@ use opentelemetry_sdk::logs::SdkLoggerProvider;
 use std::path::PathBuf;
 use std::time::Duration;
 use tracing::{info, warn};
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, Layer};
+use tracing_subscriber::{filter::FilterExt, layer::SubscriberExt, util::SubscriberInitExt, Layer};
 
 mod auth;
 mod commands;
@@ -151,6 +151,14 @@ enum Commands {
         command: commands::state::StateCommand,
     },
 
+    /// SEAL: call one tool over a SEAL session, write its signed envelope
+    /// to a file without sending it, or send the envelope a file holds
+    #[command(name = "seal")]
+    Seal {
+        #[command(subcommand)]
+        command: commands::seal::SealCommand,
+    },
+
     /// Configuration management
     #[command(name = "config")]
     Config {
@@ -199,6 +207,13 @@ enum Commands {
     Profile {
         #[command(subcommand)]
         command: commands::profile::ProfileCommand,
+    },
+
+    /// Query the database of the team workspace you act in, read-only.
+    #[command(name = "db")]
+    Db {
+        #[command(subcommand)]
+        command: commands::db::DbCommand,
     },
 
     /// Choose the workspace the CLI acts in: your own or a team's.
@@ -357,6 +372,9 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        Some(Commands::Seal { command }) => {
+            commands::seal::run(command, &api_host, api_port, cli.output).await
+        }
         Some(Commands::Config { command }) => {
             commands::config::handle_command(command, cli.config, cli.output).await
         }
@@ -382,6 +400,9 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Profile { command }) => {
             commands::profile::handle_command(command, &api_host, api_port, cli.output).await
+        }
+        Some(Commands::Db { command }) => {
+            commands::db::handle_command(command, &api_host, api_port, cli.output).await
         }
         Some(Commands::Workspace { command }) => {
             commands::workspace::handle_command(command, &api_host, api_port, cli.output).await
@@ -454,9 +475,13 @@ async fn main() -> Result<()> {
 
 /// Initialize tracing subscriber for logging
 fn init_logging(level: &str, config: Option<&LoggingConfig>) -> Result<Option<SdkLoggerProvider>> {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .or_else(|_| tracing_subscriber::EnvFilter::try_new(level))
-        .context("Failed to create log filter")?;
+    // Each layer carries its own filter, so the database timing layer sees
+    // sqlx's TRACE timings that the log output and its export leave out.
+    let log_filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .or_else(|_| tracing_subscriber::EnvFilter::try_new(level))
+            .context("Failed to create log filter")
+    };
 
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_target(false)
@@ -465,7 +490,9 @@ fn init_logging(level: &str, config: Option<&LoggingConfig>) -> Result<Option<Sd
         .with_line_number(false)
         .compact();
 
-    let subscriber = tracing_subscriber::registry().with(filter).with(fmt_layer);
+    let subscriber = tracing_subscriber::registry()
+        .with(fmt_layer.with_filter(log_filter()?))
+        .with(daemon::db_timing::db_timing_layer());
 
     if let Some(cfg) = config {
         if let Some(endpoint) = &cfg.otlp_endpoint {
@@ -556,7 +583,7 @@ fn init_logging(level: &str, config: Option<&LoggingConfig>) -> Result<Option<Sd
             let min_level_filter = tracing_subscriber::EnvFilter::new(&cfg.min_level);
 
             subscriber
-                .with(otlp_layer.with_filter(min_level_filter))
+                .with(otlp_layer.with_filter(log_filter()?.and(min_level_filter)))
                 .init();
 
             return Ok(Some(provider));

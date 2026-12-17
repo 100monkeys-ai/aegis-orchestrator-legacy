@@ -2,7 +2,7 @@
 # Ubuntu 22.04 for glibc 2.35 compatibility.
 # Cached by docker/build-push-action with GHA cache.
 
-FROM ubuntu:24.04 AS builder
+FROM ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -28,11 +28,6 @@ COPY aegis-orchestrator/orchestrator/core/Cargo.toml ./aegis-orchestrator/orches
 COPY aegis-orchestrator/orchestrator/swarm/Cargo.toml ./aegis-orchestrator/orchestrator/swarm/
 COPY aegis-orchestrator/sdks/Cargo.toml ./aegis-orchestrator/sdks/
 COPY aegis-proto ./aegis-proto
-
-# Copy vendored bollard-stubs in full (patched for Podman "stopping" state);
-# it must be present before any cargo commands so bollard compiles against the
-# real stubs, not an empty placeholder.
-COPY aegis-orchestrator/orchestrator/vendor/bollard-stubs ./aegis-orchestrator/orchestrator/vendor/bollard-stubs
 
 # Download all crates (cached if Cargo.lock is unchanged)
 RUN cd aegis-orchestrator && cargo fetch --locked

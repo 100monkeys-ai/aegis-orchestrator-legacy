@@ -5,7 +5,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1 — Builder
 # ---------------------------------------------------------------------------
-FROM ubuntu:24.04 AS builder
+FROM ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -32,11 +32,6 @@ COPY aegis-orchestrator/orchestrator/swarm/Cargo.toml ./aegis-orchestrator/orche
 COPY aegis-orchestrator/sdks/Cargo.toml ./aegis-orchestrator/sdks/
 COPY aegis-proto ./aegis-proto
 
-# Copy vendored bollard-stubs in full (patched for Podman "stopping" state);
-# it must be present before any cargo commands so bollard compiles against the
-# real stubs, not an empty placeholder.
-COPY aegis-orchestrator/orchestrator/vendor/bollard-stubs ./aegis-orchestrator/orchestrator/vendor/bollard-stubs
-
 # Create stub source files so cargo can resolve the workspace manifests.
 # These are throwaway — the real source is copied after cargo fetch.
 RUN mkdir -p aegis-orchestrator/cli/src && echo "fn main() {}" > aegis-orchestrator/cli/src/main.rs \
@@ -57,7 +52,7 @@ RUN cd aegis-orchestrator && cargo build --release --bin aegis --locked
 # ---------------------------------------------------------------------------
 # Stage 2 — Runtime
 # ---------------------------------------------------------------------------
-FROM ubuntu:24.04 AS runtime
+FROM ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 AS runtime
 
 # Install runtime dependencies (rustls -- no libssl needed)
 RUN apt-get update && apt-get install -y \

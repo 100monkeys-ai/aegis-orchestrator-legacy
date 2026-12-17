@@ -55,6 +55,11 @@ pub(crate) struct AppState {
     pub(crate) start_workflow_execution_use_case: Arc<StandardStartWorkflowExecutionUseCase>,
     pub(crate) workflow_repo: Arc<dyn WorkflowRepository>,
     pub(crate) workflow_execution_repo: Arc<dyn WorkflowExecutionRepository>,
+    /// Where every global workflow or agent write is recorded:
+    /// `admin_audit_log` with a database, in process without one (AEGIS
+    /// security-audits/020).
+    pub(crate) global_scope_audit:
+        Arc<dyn aegis_orchestrator_core::domain::global_scope::GlobalScopeAuditSink>,
     pub(crate) workflow_scope_service:
         Arc<aegis_orchestrator_core::application::workflow_scope::WorkflowScopeService>,
     pub(crate) agent_scope_service:
@@ -106,6 +111,9 @@ pub(crate) struct AppState {
     pub(crate) webhook_sources: Option<
         Arc<aegis_orchestrator_core::application::webhook_source_service::WebhookSourceService>,
     >,
+    /// ADR-021: the stimulus router behind `POST /v1/stimuli`.
+    pub(crate) stimulus_router:
+        Arc<aegis_orchestrator_core::application::stimulus_router::StimulusRouter>,
     /// AEGIS ADR-157 D4: the webhook deliveries already accepted, so a
     /// replayed delivery starts no run. Remembered for 30 days.
     pub(crate) webhook_deliveries:
@@ -141,6 +149,8 @@ pub(crate) struct AppState {
         Option<Arc<dyn aegis_orchestrator_core::domain::team::MembershipRepository>>,
     pub(crate) config: NodeConfigManifest,
     pub(crate) start_time: std::time::Instant,
+    /// Whether the database answers, as `/health/ready` reports it.
+    pub(crate) database_readiness: Arc<crate::daemon::handlers::health::DatabaseReadiness>,
     /// This node's own executable, served as an edge daemon release
     /// (ADR-157 D10, Update of 2026-12-10).
     pub(crate) daemon_release: Arc<crate::daemon::handlers::daemon_release::SelfRelease>,

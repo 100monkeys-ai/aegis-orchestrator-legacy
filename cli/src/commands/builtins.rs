@@ -50,6 +50,12 @@ pub const SKILL_VALIDATOR_AGENT_TEMPLATE: &str =
 pub const SKILL_IMPORT_WORKFLOW_TEMPLATE: &str =
     include_str!("../../templates/workflows/skill-import.yaml");
 
+/// The run `aegis.workflow.create` starts: it judges a manifest and
+/// registers it on pass.
+pub const WORKFLOW_CREATE_WORKFLOW_NAME: &str = "builtin-workflow-create";
+pub const WORKFLOW_CREATE_WORKFLOW_TEMPLATE: &str =
+    include_str!("../../templates/workflows/builtin-workflow-create.yaml");
+
 pub const INTENT_EXECUTION_WORKFLOW_NAME: &str = "builtin-intent-to-execution";
 pub const INTENT_EXECUTION_WORKFLOW_TEMPLATE: &str =
     include_str!("../../templates/workflows/builtin-intent-to-execution.yaml");
@@ -88,7 +94,7 @@ struct BuiltinTemplateSpec {
 
 /// Canonical registry of all built-in agent templates for deployment.
 pub const BUILTIN_AGENTS: &[(&str, &str)] = &[
-    ("hello-world-agent", HELLO_WORLD_TEMPLATE),
+    ("hello-world", HELLO_WORLD_TEMPLATE),
     ("code-quality-judge", CODE_QUALITY_JUDGE_TEMPLATE),
     ("tool-call-policy-judge", TOOL_CALL_POLICY_JUDGE_TEMPLATE),
     (
@@ -164,6 +170,10 @@ pub const BUILTIN_WORKFLOWS: &[(&str, &str)] = &[
         WORKFLOW_GENERATOR_WORKFLOW_NAME,
         WORKFLOW_GENERATOR_WORKFLOW_TEMPLATE,
     ),
+    (
+        WORKFLOW_CREATE_WORKFLOW_NAME,
+        WORKFLOW_CREATE_WORKFLOW_TEMPLATE,
+    ),
     ("skill-import", SKILL_IMPORT_WORKFLOW_TEMPLATE),
     (
         INTENT_EXECUTION_WORKFLOW_NAME,
@@ -196,6 +206,10 @@ pub const BUILTIN_WORKFLOWS: &[(&str, &str)] = &[
     (
         "provider-apply",
         include_str!("../../templates/workflows/provider-apply.yaml"),
+    ),
+    (
+        "cloudflare-pages-deploy",
+        include_str!("../../templates/workflows/cloudflare-pages-deploy.yaml"),
     ),
 ];
 
@@ -280,6 +294,11 @@ const BUILTIN_TEMPLATES: &[BuiltinTemplateSpec] = &[
         category: "workflows",
         file_name: "builtin-workflow-generator.yaml",
         content: WORKFLOW_GENERATOR_WORKFLOW_TEMPLATE,
+    },
+    BuiltinTemplateSpec {
+        category: "workflows",
+        file_name: "builtin-workflow-create.yaml",
+        content: WORKFLOW_CREATE_WORKFLOW_TEMPLATE,
     },
     BuiltinTemplateSpec {
         category: "workflows",
@@ -630,6 +649,103 @@ mod tests {
                 .contains("Always run workflow validation before any create or update call"),
             "workflow creator template should require workflow validation before deployment"
         );
+    }
+
+    /// `aegis.workflow.create` answers with a run, not a registration: the
+    /// creator agent waits on that run with `aegis.workflow.wait` and reads
+    /// its outcome before it reports the workflow created.
+    #[test]
+    fn workflow_creator_template_waits_on_the_create_run() {
+        assert!(
+            WORKFLOW_CREATOR_AGENT_TEMPLATE
+                .contains("call `aegis.workflow.wait` with the `execution_id` it answers"),
+            "the creator template waits on the create run"
+        );
+        let raw: serde_yaml::Value = serde_yaml::from_str(WORKFLOW_CREATOR_AGENT_TEMPLATE).unwrap();
+        let tools: Vec<String> = raw["spec"]["tools"]
+            .as_sequence()
+            .expect("the creator declares its tools")
+            .iter()
+            .map(|t| {
+                t.as_str()
+                    .map(str::to_string)
+                    .or_else(|| t["name"].as_str().map(str::to_string))
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert!(
+            tools.iter().any(|t| t == "aegis.workflow.wait"),
+            "the creator may call aegis.workflow.wait: {tools:?}"
+        );
+    }
+
+    /// The built-in run `aegis.workflow.create` starts: one `workflow_create`
+    /// step given the tool's request, then the outcome on the blackboard,
+    /// created with the workflow's name and version or not created with the
+    /// reason.
+    #[test]
+    fn the_workflow_create_run_judges_and_registers_in_one_step() {
+        use aegis_orchestrator_core::domain::workflow::StateKind;
+        let (_, template) = BUILTIN_WORKFLOWS
+            .iter()
+            .find(|(name, _)| *name == "builtin-workflow-create")
+            .expect("builtin-workflow-create is a built-in workflow");
+        assert!(
+            BUILTIN_TEMPLATES
+                .iter()
+                .any(|t| t.file_name == "builtin-workflow-create.yaml"),
+            "builtin-workflow-create is synced with the other templates"
+        );
+        let raw: serde_yaml::Value = serde_yaml::from_str(template).unwrap();
+        let states = &raw["spec"]["states"];
+        assert_eq!(raw["spec"]["initial_state"].as_str(), Some("CREATE"));
+        assert_eq!(
+            states["CREATE"]["args"]["request"].as_str(),
+            Some("{{{input.request}}}")
+        );
+        let routes: Vec<(&str, &str)> = states["CREATE"]["transitions"]
+            .as_sequence()
+            .expect("CREATE has transitions")
+            .iter()
+            .map(|t| {
+                (
+                    t["condition"].as_str().unwrap_or_default(),
+                    t["target"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            routes,
+            vec![("on_success", "CREATED"), ("on_failure", "NOT_CREATED")]
+        );
+        assert_eq!(
+            states["CREATED"]["args"]["outcome"].as_str(),
+            Some("created")
+        );
+        assert_eq!(
+            states["NOT_CREATED"]["args"]["outcome"].as_str(),
+            Some("not_created")
+        );
+        assert_eq!(
+            states["NOT_CREATED"]["args"]["reason"].as_str(),
+            Some("{{{CREATE.output.sentence}}}")
+        );
+        let workflow =
+            aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser::parse_yaml(
+                template,
+            )
+            .unwrap_or_else(|e| panic!("builtin-workflow-create does not parse: {e}"));
+        let create = workflow
+            .spec
+            .states
+            .iter()
+            .find(|(name, _)| name.as_str() == "CREATE")
+            .map(|(_, state)| state)
+            .expect("a CREATE state");
+        match &create.kind {
+            StateKind::Action { action, .. } => assert_eq!(action.as_str(), "workflow_create"),
+            other => panic!("CREATE is not an Action: {other:?}"),
+        }
     }
 
     #[test]
@@ -1009,6 +1125,23 @@ mod tests {
         "critic-agent",
         "security-auditor-agent",
     ];
+
+    /// Each built-in agent is keyed by its manifest's own name, the name
+    /// a customer lists, exports and names in a workflow, so the registry
+    /// never names an agent that does not exist (`hello-world`, not its
+    /// template file's `hello-world-agent`).
+    #[test]
+    fn every_built_in_agent_is_keyed_by_its_own_name() {
+        let wrong: Vec<String> = BUILTIN_AGENTS
+            .iter()
+            .filter_map(|(key, yaml)| {
+                let doc: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+                let name = doc["metadata"]["name"].as_str().unwrap_or_default();
+                (name != *key).then(|| format!("{key} names the agent {name}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 
     /// Regression test for Forge run `40e66741` (AEGIS known-defects row
     /// `forge-architect-tries-exceed-state-bound-2026-10-15`): ARCHITECT's
@@ -1521,11 +1654,9 @@ mod tests {
     }
 
     /// No built-in workflow splices an input or a state's output into shell
-    /// text: a System state's `command` runs with `sh -c` inside the core
-    /// process (`orchestrator/core/src/presentation/grpc/server.rs`
-    /// `execute_system_command`), and a ContainerRun state with `shell: true`
-    /// runs its joined command with `sh -c`, so a template expression there
-    /// would be parsed by a shell. A value reaches such a state through `env`,
+    /// text: a ContainerRun state with `shell: true` runs its joined command
+    /// with `sh -c`, so a template expression there would be parsed by a
+    /// shell. A value reaches such a state through `env`,
     /// which the worker renders and the process receives as its environment,
     /// and the command names it in a double-quoted expansion.
     #[test]
@@ -1541,7 +1672,6 @@ mod tests {
                 .unwrap();
             for (state_name, state) in &workflow.spec.states {
                 let shell_text = match &state.kind {
-                    StateKind::System { command, .. } => Some(command.clone()),
                     StateKind::ContainerRun { command, shell, .. } if *shell => {
                         Some(command.join(" "))
                     }
@@ -3087,6 +3217,171 @@ mod tests {
         );
     }
 
+    /// A start removes the platform's dispatch keys from a run's input before
+    /// it checks the input against the workflow's `input_schema` (AEGIS
+    /// ADR-147 C2, ADR-136 G3, ADR-140 D6, ADR-126; `start_workflow_execution`).
+    /// A built-in whose schema requires one refuses every start with "\"trees\"
+    /// is a required property", as cloudflare-pages-deploy 1.0.0 did.
+    #[test]
+    fn no_built_in_workflow_requires_a_key_the_start_removes() {
+        use aegis_orchestrator_core::domain::{execution, git_repo, run_tree};
+        let removed = [
+            run_tree::TREES_INPUT_KEY,
+            git_repo::REPOSITORIES_INPUT_KEY,
+            execution::CONTEXTS_INPUT_KEY,
+            execution::CONVERSATION_INPUT_KEY,
+            execution::PROFILE_INPUT_KEY,
+            execution::PROFILE_BOUNDS_INPUT_KEY,
+        ];
+        let mut complaints = Vec::new();
+        for (name, yaml) in BUILTIN_WORKFLOWS {
+            let wf: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            let required = wf["metadata"]["input_schema"]["required"]
+                .as_sequence()
+                .cloned()
+                .unwrap_or_default();
+            for key in required.iter().filter_map(|v| v.as_str()) {
+                if removed.contains(&key) {
+                    complaints.push(format!("{name} requires {key}"));
+                }
+            }
+        }
+        assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+
+    /// `cloudflare-pages-deploy` is a built-in any tenant runs to build a
+    /// static site from its Carbon Forge tree and publish it to its own
+    /// Cloudflare Pages project, with no git host in the loop. Everything
+    /// tenant-specific is an input: the project, the account, the build
+    /// command and image, the site and output directories, the branch and
+    /// the vault path of the token. The build reads no secret, so nothing it
+    /// runs sees the token; the deploy is one ContainerRun (the only kind that
+    /// reads a secret), on a fixed image, with wrangler from its own install
+    /// rather than the tree's, the token read from the secret the input names.
+    #[test]
+    fn cloudflare_pages_deploy_builds_without_the_token_and_deploys_with_it() {
+        let Some((_, yaml)) = BUILTIN_WORKFLOWS
+            .iter()
+            .find(|(n, _)| *n == "cloudflare-pages-deploy")
+        else {
+            let names: Vec<&str> = BUILTIN_WORKFLOWS.iter().map(|(n, _)| *n).collect();
+            panic!(
+                "cloudflare-pages-deploy is not registered; the built-in workflows are {names:?}"
+            );
+        };
+        aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser::parse_yaml(yaml)
+            .unwrap_or_else(|e| panic!("cloudflare-pages-deploy does not parse: {e}"));
+        let wf: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            wf["metadata"]["name"].as_str(),
+            Some("cloudflare-pages-deploy")
+        );
+        assert_eq!(wf["metadata"]["labels"]["builtin"].as_str(), Some("true"));
+
+        let schema = &wf["metadata"]["input_schema"];
+        let required: Vec<&str> = schema["required"]
+            .as_sequence()
+            .expect("required inputs")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for key in [
+            "project_name",
+            "account_id",
+            "api_token_secret",
+            "build_command",
+        ] {
+            assert!(required.contains(&key), "{key} is not a required input");
+        }
+        // `trees` is the dispatch key the start removes before it checks the
+        // input against the schema (AEGIS ADR-147 C2): the schema describes
+        // it and cannot require it.
+        assert!(
+            !required.contains(&"trees"),
+            "trees is required, so every start is refused \"trees\" is a required property"
+        );
+        assert_eq!(
+            schema["properties"]["trees"]["type"].as_str(),
+            Some("array")
+        );
+        for key in [
+            "branch",
+            "output_dir",
+            "site_dir",
+            "build_image",
+            "wrangler_version",
+            "commit_message",
+        ] {
+            assert_eq!(
+                schema["properties"][key]["type"].as_str(),
+                Some("string"),
+                "{key} is not an optional string input"
+            );
+        }
+
+        let states = &wf["spec"]["states"];
+        assert_eq!(wf["spec"]["initial_state"].as_str(), Some("BUILD"));
+        let build = &states["BUILD"];
+        let deploy = &states["DEPLOY"];
+        for (name, state) in [("BUILD", build), ("DEPLOY", deploy)] {
+            assert_eq!(state["kind"].as_str(), Some("ContainerRun"), "{name}");
+            assert_eq!(state["network_mode"].as_str(), Some("egress"), "{name}");
+            let mounts_tree = state["volumes"]
+                .as_sequence()
+                .is_some_and(|v| v.iter().any(|m| m["name"].as_str() == Some("tree")));
+            assert!(mounts_tree, "{name} does not mount the run's tree");
+        }
+
+        let secret_refs = |state: &serde_yaml::Value| -> Vec<String> {
+            state["env"]
+                .as_mapping()
+                .map(|env| {
+                    env.values()
+                        .filter_map(|v| v.as_str())
+                        .filter(|v| v.contains("((secret."))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert!(
+            secret_refs(build).is_empty(),
+            "the build step must read no secret: {:?}",
+            secret_refs(build)
+        );
+        assert_eq!(
+            deploy["env"]["CLOUDFLARE_API_TOKEN"].as_str(),
+            Some("((secret.{{{input.api_token_secret}}}))"),
+            "the deploy reads the token from the secret the input names"
+        );
+        assert_eq!(
+            secret_refs(deploy).len(),
+            1,
+            "the deploy reads exactly one secret"
+        );
+        assert!(
+            !deploy["image"].as_str().unwrap_or("{{").contains("{{"),
+            "the step holding the token runs a fixed image, not an input's"
+        );
+        let script = deploy["command"][0].as_str().expect("the deploy script");
+        assert!(
+            script.contains("/deploy/node_modules/.bin/wrangler pages deploy"),
+            "the deploy runs its own wrangler, never the tree's:\n{script}"
+        );
+        for terminal in ["COMPLETE", "BUILD_FAILED", "DEPLOY_FAILED"] {
+            assert_eq!(
+                states[terminal]["action"].as_str(),
+                Some("update_blackboard"),
+                "{terminal}"
+            );
+        }
+        assert_eq!(
+            states["COMPLETE"]["args"]["deployment_url"].as_str(),
+            Some("{{trim DEPLOY.output.stdout}}"),
+            "COMPLETE records the deployment's URL"
+        );
+    }
+
     /// `carbon-tree-check` runs a check on a Carbon Forge lane and gives the
     /// run's verdict on it with `lane_approve`: success when the check exits
     /// zero, failure with a note otherwise, bound to the composition the run
@@ -3115,9 +3410,10 @@ mod tests {
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        for key in ["check_command", "trees"] {
-            assert!(required.contains(&key), "{key} is not a required input");
-        }
+        // `trees` is a dispatch key the start removes before it checks the
+        // schema (#679), so it is described but not required; its entries
+        // still require a lane.
+        assert_eq!(required, vec!["check_command"], "the required inputs");
         let tree_required: Vec<&str> = schema["properties"]["trees"]["items"]["required"]
             .as_sequence()
             .expect("a trees entry's required keys")

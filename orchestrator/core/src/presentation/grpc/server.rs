@@ -28,7 +28,6 @@ use crate::domain::iam::{resolve_effective_tenant, IdentityKind, UserIdentity, Z
 use crate::domain::tenant::TenantId;
 use crate::domain::volume::{StorageClass, VolumeBackend, VolumeOwnership};
 
-const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_JUDGE_WEIGHT: f64 = 1.0;
 const DEFAULT_VALIDATION_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_VALIDATION_POLL_INTERVAL_MS: u64 = 1000;
@@ -664,51 +663,17 @@ impl AegisRuntime for AegisRuntimeService {
         Ok(Response::new(ReceiverStream::new(rx)))
     }
 
-    /// Execute a system command
+    /// A workflow runs no shell command in the orchestrator: every call is
+    /// refused, naming ContainerRun, and no process starts
+    /// (security-audits/019).
     async fn execute_system_command(
         &self,
         request: Request<ExecuteSystemCommandRequest>,
     ) -> Result<Response<ExecuteSystemCommandResponse>, Status> {
-        let _identity = self.authorize(&request, "ExecuteSystemCommand").await?;
-        let req = request.into_inner();
-
-        // Execute command using tokio::process::Command
-        let start_time = std::time::Instant::now();
-
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-c").arg(&req.command);
-
-        // Set environment variables
-        for (key, value) in req.env {
-            cmd.env(key, value);
-        }
-
-        // Set working directory
-        if let Some(workdir) = req.workdir {
-            cmd.current_dir(workdir);
-        }
-
-        // Execute with timeout
-        let timeout = std::time::Duration::from_secs(
-            req.timeout_seconds
-                .map(|secs| secs as u64)
-                .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS),
-        );
-
-        match tokio::time::timeout(timeout, cmd.output()).await {
-            Ok(Ok(output)) => {
-                let duration_ms = start_time.elapsed().as_millis() as u64;
-
-                Ok(Response::new(ExecuteSystemCommandResponse {
-                    exit_code: output.status.code().unwrap_or(-1),
-                    stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-                    stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-                    duration_ms,
-                }))
-            }
-            Ok(Err(e)) => Err(Status::internal(format!("Command execution failed: {e}"))),
-            Err(_) => Err(Status::deadline_exceeded("Command execution timed out")),
-        }
+        self.authorize(&request, "ExecuteSystemCommand").await?;
+        Err(Status::unimplemented(
+            crate::domain::workflow::SYSTEM_STATE_REFUSAL,
+        ))
     }
 
     /// Validate output using gradient scoring (judge agents)
@@ -717,21 +682,46 @@ impl AegisRuntime for AegisRuntimeService {
         request: Request<ValidateRequest>,
     ) -> Result<Response<ValidateResponse>, Status> {
         let auth = self.authorize(&request, "ValidateWithJudges").await?;
-        let tenant_id = match auth {
-            Some((_id, tid, _sg)) => tid,
-            None => Self::tenant_id_from_request(None, &request),
-        };
+        // The run's tenant: the workflow interpreter's service account names
+        // it by `x-tenant-id`; any other caller acts in its own tenant and
+        // the header is ignored.
+        let tenant_id = Self::step_tenant(auth, &request, "");
         let req = request.into_inner();
 
-        // Parse judge agent IDs and preserve per-judge weights (ADR-017)
-        let judge_configs: Vec<(AgentId, f64)> = req
-            .judges
-            .iter()
-            .map(|j| {
-                AgentId::from_string(&j.agent_id).map(|id| (id, normalize_judge_weight(j.weight)))
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| Status::invalid_argument(format!("Invalid judge agent_id: {e}")))?;
+        // Each judge by its agent id or its name, the name looked for among
+        // the agents the run's tenant sees, as ExecuteAgent takes an agent;
+        // per-judge weights are preserved (ADR-017).
+        let mut judge_configs: Vec<(AgentId, f64)> = Vec::with_capacity(req.judges.len());
+        for j in &req.judges {
+            let judge_id = if let Ok(id) = AgentId::from_string(&j.agent_id) {
+                id
+            } else if let Some(ref svc) = self.agent_service {
+                match svc
+                    .lookup_agent_visible_for_tenant(&tenant_id, &j.agent_id)
+                    .await
+                {
+                    Ok(Some(id)) => id,
+                    Ok(None) => {
+                        return Err(Status::not_found(format!(
+                            "Judge agent '{}' not found",
+                            j.agent_id
+                        )))
+                    }
+                    Err(e) => {
+                        return Err(Status::internal(format!(
+                            "Failed to resolve judge agent '{}': {e}",
+                            j.agent_id
+                        )))
+                    }
+                }
+            } else {
+                return Err(Status::invalid_argument(format!(
+                    "Invalid judge agent_id '{}': not a UUID and agent name resolution is unavailable",
+                    j.agent_id
+                )));
+            };
+            judge_configs.push((judge_id, normalize_judge_weight(j.weight)));
+        }
 
         // Parse context_json once; extract execution_id/agent_id for proper child-execution linking
         let context_value: Option<serde_json::Value> = if req.context_json.is_empty() {
@@ -799,6 +789,12 @@ impl AegisRuntime for AegisRuntimeService {
                 DEFAULT_VALIDATION_TIMEOUT_SECS, // 300 second timeout
                 DEFAULT_VALIDATION_POLL_INTERVAL_MS, // 1000ms poll interval
                 &tenant_id,
+                // The worker names the workflow execution as the judged
+                // execution; a judge started top-level acts for its starter
+                // (AEGIS security-audits/015, C).
+                &crate::application::validation_service::JudgeAttribution::workflow_step(Some(
+                    exec_id.0,
+                )),
             )
             .await
         {
@@ -1712,6 +1708,17 @@ impl AegisRuntime for AegisRuntimeService {
             )
         };
 
+        // The workflow execution the handler belongs to (aegis-proto #41), so
+        // a handler with no parent acts for its starter (AEGIS
+        // security-audits/015, D).
+        let workflow_execution_id = req
+            .workflow_execution_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(uuid::Uuid::parse_str)
+            .transpose()
+            .map_err(|e| Status::invalid_argument(format!("Invalid workflow_execution_id: {e}")))?;
+
         match svc
             .invoke(
                 &handler_config,
@@ -1719,6 +1726,7 @@ impl AegisRuntime for AegisRuntimeService {
                 parent_execution_id.as_ref(),
                 &tenant_id,
                 req.intent.as_deref(),
+                workflow_execution_id,
             )
             .await
         {
@@ -2141,8 +2149,8 @@ use crate::infrastructure::aegis_runtime_proto::{
     FsalLookupRequest as ProtoLookupReq, FsalLookupResponse, FsalMutateRequest as ProtoMutateReq,
     FsalMutateResponse, FsalReadRequest as ProtoReadReq, FsalReadResponse,
     FsalReaddirRequest as ProtoReaddirReq, FsalReaddirResponse,
-    FsalRenameRequest as ProtoRenameReq, FsalTruncateRequest as ProtoTruncateReq,
-    FsalWriteRequest as ProtoWriteReq, FsalWriteResponse,
+    FsalRenameRequest as ProtoRenameReq, FsalSyncRequest as ProtoSyncReq,
+    FsalTruncateRequest as ProtoTruncateReq, FsalWriteRequest as ProtoWriteReq, FsalWriteResponse,
 };
 
 /// gRPC implementation of `FsalService` that delegates to the shared `AegisFSAL`.
@@ -2154,6 +2162,16 @@ impl FsalGrpcService {
     pub fn new(fsal: Arc<crate::domain::fsal::AegisFSAL>) -> Self {
         Self { fsal }
     }
+}
+
+/// FsalService.Sync (fsync): everything the volume's write-back queue holds
+/// on this host is in storage before the answer (AEGIS ADR-036 Updates,
+/// storage step 4). This host writes no volume back, so it answers at once
+/// for any well-formed request.
+fn answer_sync(req: &ProtoSyncReq) -> Result<FsalMutateResponse, Status> {
+    resolve_fsal_execution_id(&req.execution_id, &req.workflow_execution_id)?;
+    parse_uuid_field(&req.volume_id, "volume_id")?;
+    Ok(FsalMutateResponse {})
 }
 
 /// Parse a UUID string from a proto field, returning a gRPC `InvalidArgument` on failure.
@@ -2446,6 +2464,13 @@ impl FsalServiceTrait for FsalGrpcService {
             .map_err(fsal_error_to_status)?;
 
         Ok(Response::new(FsalMutateResponse {}))
+    }
+
+    async fn sync(
+        &self,
+        request: Request<ProtoSyncReq>,
+    ) -> Result<Response<FsalMutateResponse>, Status> {
+        answer_sync(&request.into_inner()).map(Response::new)
     }
 
     async fn create_file(
@@ -2762,10 +2787,36 @@ mod tests {
         }
     }
 
-    struct NoopAgentLifecycleService;
+    /// Holds no agent unless `judges` names some: each is a tenant, a name
+    /// and an id. `reads` records, as (tenant, name or id), every lookup made
+    /// of it, so a test can tell in which tenant a judge was looked for.
+    #[derive(Default)]
+    struct NoopAgentLifecycleService {
+        judges: Vec<(TenantId, String, AgentId)>,
+        reads: Mutex<Vec<(String, String)>>,
+    }
 
     #[async_trait]
     impl crate::application::agent::AgentLifecycleService for NoopAgentLifecycleService {
+        async fn list_agent_versions_by_name(
+            &self,
+            _: &crate::domain::tenant::TenantId,
+            _: &str,
+        ) -> anyhow::Result<Vec<crate::domain::agent::Agent>> {
+            Ok(Vec::new())
+        }
+
+        async fn change_agent_status(
+            &self,
+            _: &crate::domain::tenant::TenantId,
+            _: &str,
+            _: Option<&str>,
+            _: crate::domain::agent::AgentStatus,
+        ) -> anyhow::Result<crate::domain::repository::StatusChange<crate::domain::agent::Agent>>
+        {
+            Ok(crate::domain::repository::StatusChange::NotFound)
+        }
+
         async fn deploy_agent_for_tenant(
             &self,
             _tenant_id: &crate::domain::tenant::TenantId,
@@ -2781,9 +2832,13 @@ mod tests {
 
         async fn get_agent_for_tenant(
             &self,
-            _tenant_id: &crate::domain::tenant::TenantId,
-            _id: AgentId,
+            tenant_id: &crate::domain::tenant::TenantId,
+            id: AgentId,
         ) -> Result<crate::domain::agent::Agent> {
+            self.reads
+                .lock()
+                .expect("reads mutex poisoned")
+                .push((tenant_id.to_string(), id.0.to_string()));
             Err(anyhow!(
                 "NoopAgentLifecycleService: get_agent_for_tenant not implemented"
             ))
@@ -2797,16 +2852,6 @@ mod tests {
         ) -> Result<()> {
             Err(anyhow!(
                 "NoopAgentLifecycleService: update_agent_for_tenant not implemented"
-            ))
-        }
-
-        async fn delete_agent_for_tenant(
-            &self,
-            _tenant_id: &crate::domain::tenant::TenantId,
-            _id: AgentId,
-        ) -> Result<()> {
-            Err(anyhow!(
-                "NoopAgentLifecycleService: delete_agent_for_tenant not implemented"
             ))
         }
 
@@ -2834,10 +2879,20 @@ mod tests {
 
         async fn lookup_agent_visible_for_tenant(
             &self,
-            _tenant_id: &crate::domain::tenant::TenantId,
-            _name: &str,
+            tenant_id: &crate::domain::tenant::TenantId,
+            name: &str,
         ) -> Result<Option<AgentId>> {
-            Ok(None)
+            self.reads
+                .lock()
+                .expect("reads mutex poisoned")
+                .push((tenant_id.to_string(), name.to_string()));
+            Ok(self
+                .judges
+                .iter()
+                .find(|(tenant, judge, _)| {
+                    judge == name && (tenant == tenant_id || *tenant == TenantId::system())
+                })
+                .map(|(_, _, id)| *id))
         }
 
         async fn list_versions_for_tenant(
@@ -2864,7 +2919,7 @@ mod tests {
         Arc::new(ValidationService::new(
             Arc::new(EventBus::new(8)),
             execution_service,
-            Arc::new(NoopAgentLifecycleService),
+            Arc::new(NoopAgentLifecycleService::default()),
         ))
     }
 
@@ -3087,6 +3142,40 @@ mod tests {
         );
     }
 
+    /// security-audits/019: the orchestrator runs no shell command for a
+    /// workflow. `ExecuteSystemCommand` answers unimplemented, naming
+    /// ContainerRun, and starts no process.
+    #[tokio::test]
+    async fn execute_system_command_runs_nothing() {
+        let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+            execution_id: ExecutionId::new(),
+            stream_events: Vec::new(),
+            persisted_execution: None,
+            tenant_lookups: Mutex::new(Vec::new()),
+        });
+        let validation_service = test_validation_service(execution_service.clone());
+        let service = AegisRuntimeService::new(execution_service, validation_service);
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+
+        let refused = service
+            .execute_system_command(Request::new(ExecuteSystemCommandRequest {
+                command: format!("touch '{}'", marker.display()),
+                env: std::collections::HashMap::new(),
+                workdir: None,
+                timeout_seconds: Some(5),
+            }))
+            .await
+            .expect_err("the orchestrator ran a workflow's shell command");
+        assert_eq!(refused.code(), tonic::Code::Unimplemented);
+        assert!(
+            refused.message().contains("kind: ContainerRun"),
+            "the refusal names ContainerRun: {}",
+            refused.message()
+        );
+        assert!(!marker.exists(), "a process ran");
+    }
+
     /// AEGIS ADR-141 F5: a node with no tool invocation service answers a
     /// repository step unavailable, and a workflow execution id that is not
     /// one is refused before anything is read.
@@ -3105,7 +3194,7 @@ mod tests {
             .run_repository_action(Request::new(RunRepositoryActionRequest {
                 workflow_execution_id: uuid::Uuid::new_v4().to_string(),
                 action: "diff".to_string(),
-                message: None,
+                ..Default::default()
             }))
             .await
             .expect_err("a node with no tool invocation service answered a step");
@@ -3115,7 +3204,7 @@ mod tests {
             .run_repository_action(Request::new(RunRepositoryActionRequest {
                 workflow_execution_id: "not-a-run".to_string(),
                 action: "diff".to_string(),
-                message: None,
+                ..Default::default()
             }))
             .await
             .expect_err("a malformed workflow execution id was accepted");
@@ -3421,6 +3510,7 @@ mod tests {
                 _parent_execution_id: Option<&ExecutionId>,
                 _tenant_id: &TenantId,
                 _intent: Option<&str>,
+                _workflow_execution_id: Option<uuid::Uuid>,
             ) -> std::result::Result<Option<String>, OutputHandlerError> {
                 Ok(Some("stub-result".to_string()))
             }
@@ -3453,6 +3543,7 @@ mod tests {
                 final_output: "hello".to_string(),
                 handler_config_json: webhook_config.to_string(),
                 intent: None,
+                workflow_execution_id: None,
             }))
             .await;
 
@@ -3502,6 +3593,7 @@ mod tests {
                 final_output: "hello".to_string(),
                 handler_config_json: webhook_config.to_string(),
                 intent: None,
+                workflow_execution_id: None,
             }))
             .await
             .expect_err("invoke_output_handler should fail when service is not wired");
@@ -3535,6 +3627,7 @@ mod tests {
                 parent_execution_id: Option<&ExecutionId>,
                 _tenant_id: &TenantId,
                 _intent: Option<&str>,
+                _workflow_execution_id: Option<uuid::Uuid>,
             ) -> std::result::Result<Option<String>, OutputHandlerError> {
                 assert!(
                     parent_execution_id.is_none(),
@@ -3569,6 +3662,7 @@ mod tests {
                 final_output: "hello".to_string(),
                 handler_config_json: webhook_config.to_string(),
                 intent: None,
+                workflow_execution_id: None,
             }))
             .await;
 
@@ -3585,6 +3679,75 @@ mod tests {
                     status
                 );
             }
+        }
+    }
+
+    /// AEGIS security-audits/015, D: the workflow execution id the worker
+    /// sends (aegis-proto #41) reaches the output handler service, so a
+    /// handler with no parent acts for that workflow's starter.
+    #[tokio::test]
+    async fn invoke_output_handler_passes_the_workflow_execution_id_it_is_sent() {
+        use crate::application::output_handler_service::{
+            OutputHandlerError, OutputHandlerService,
+        };
+        use crate::domain::output_handler::OutputHandlerConfig;
+
+        struct RecordsWorkflow(Mutex<Vec<Option<uuid::Uuid>>>);
+        #[async_trait]
+        impl OutputHandlerService for RecordsWorkflow {
+            async fn invoke(
+                &self,
+                _config: &OutputHandlerConfig,
+                _final_output: &str,
+                _parent_execution_id: Option<&ExecutionId>,
+                _tenant_id: &TenantId,
+                _intent: Option<&str>,
+                workflow_execution_id: Option<uuid::Uuid>,
+            ) -> std::result::Result<Option<String>, OutputHandlerError> {
+                self.0.lock().unwrap().push(workflow_execution_id);
+                Ok(Some("ok".to_string()))
+            }
+        }
+
+        let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+            execution_id: ExecutionId::new(),
+            stream_events: Vec::new(),
+            persisted_execution: None,
+            tenant_lookups: Mutex::new(Vec::new()),
+        });
+        let validation_service = test_validation_service(execution_service.clone());
+        let handler = Arc::new(RecordsWorkflow(Mutex::new(Vec::new())));
+        let service = AegisRuntimeService::new(execution_service, validation_service)
+            .with_output_handler_service(handler.clone());
+        let workflow_execution_id = uuid::Uuid::new_v4();
+
+        for (sent, expected) in [
+            (
+                Some(workflow_execution_id.to_string()),
+                Some(workflow_execution_id),
+            ),
+            (Some(String::new()), None),
+            (None, None),
+        ] {
+            service
+                .invoke_output_handler(Request::new(InvokeOutputHandlerRequest {
+                    execution_id: String::new(),
+                    tenant_id: TenantId::system().to_string(),
+                    final_output: "hello".to_string(),
+                    handler_config_json: serde_json::json!({
+                        "type": "webhook",
+                        "url": "http://localhost:9999/hook",
+                        "method": "POST",
+                        "headers": {},
+                        "required": false
+                    })
+                    .to_string(),
+                    intent: None,
+                    workflow_execution_id: sent,
+                }))
+                .await
+                .expect("the handler runs");
+            assert_eq!(handler.0.lock().unwrap().pop(), Some(expected));
         }
     }
 
@@ -3612,6 +3775,7 @@ mod tests {
                 parent_execution_id: Option<&ExecutionId>,
                 _tenant_id: &TenantId,
                 _intent: Option<&str>,
+                _workflow_execution_id: Option<uuid::Uuid>,
             ) -> std::result::Result<Option<String>, OutputHandlerError> {
                 let parent = parent_execution_id.expect(
                     "non-empty execution_id in gRPC request must be passed as Some to invoke()",
@@ -3651,6 +3815,7 @@ mod tests {
                 final_output: "hello".to_string(),
                 handler_config_json: webhook_config.to_string(),
                 intent: None,
+                workflow_execution_id: None,
             }))
             .await;
 
@@ -3709,6 +3874,57 @@ mod tests {
             config.fsal.is_none(),
             "GrpcServerConfig.fsal must be accessible and must be None when not provided"
         );
+    }
+
+    fn sync_request(
+        execution_id: &str,
+        volume_id: &str,
+        workflow_execution_id: &str,
+    ) -> ProtoSyncReq {
+        ProtoSyncReq {
+            execution_id: execution_id.to_string(),
+            volume_id: volume_id.to_string(),
+            workflow_execution_id: workflow_execution_id.to_string(),
+        }
+    }
+
+    /// **Sync answers at once for a volume this host does not write back**
+    /// (aegis_runtime.proto, FsalService.Sync): nothing is queued here, so
+    /// an fsync from the FUSE daemon completes, for a run's own volume and
+    /// for a workflow's.
+    #[test]
+    fn sync_answers_at_once_for_a_volume_this_host_does_not_write_back() {
+        let volume = uuid::Uuid::new_v4().to_string();
+        for req in [
+            sync_request(&uuid::Uuid::new_v4().to_string(), &volume, ""),
+            sync_request("", &volume, &uuid::Uuid::new_v4().to_string()),
+        ] {
+            assert!(
+                answer_sync(&req).is_ok(),
+                "sync was refused: {:?}",
+                answer_sync(&req).err()
+            );
+        }
+    }
+
+    /// **A Sync that names no volume, or no execution, is refused**
+    /// `InvalidArgument`, as every other FSAL call is.
+    #[test]
+    fn a_sync_that_names_no_volume_or_execution_is_refused() {
+        let id = uuid::Uuid::new_v4().to_string();
+        for req in [
+            sync_request(&id, "", ""),
+            sync_request(&id, "not-a-uuid", ""),
+            sync_request("", &id, ""),
+        ] {
+            assert_eq!(
+                answer_sync(&req)
+                    .expect_err("a malformed sync was answered")
+                    .code(),
+                tonic::Code::InvalidArgument,
+                "{req:?}"
+            );
+        }
     }
 
     /// Regression: `resolve_fsal_execution_id` must accept an empty
@@ -3931,6 +4147,7 @@ mod tests {
                 _parent_execution_id: Option<&ExecutionId>,
                 tenant_id: &TenantId,
                 _intent: Option<&str>,
+                _workflow_execution_id: Option<uuid::Uuid>,
             ) -> std::result::Result<Option<String>, OutputHandlerError> {
                 self.tenants.lock().unwrap().push(tenant_id.to_string());
                 Ok(Some("dispatched".to_string()))
@@ -4002,6 +4219,7 @@ mod tests {
                 })
                 .to_string(),
                 intent: None,
+                workflow_execution_id: None,
             }
         }
 
@@ -4088,6 +4306,210 @@ mod tests {
                 *handler.tenants.lock().unwrap(),
                 vec!["tenant-a".to_string()],
                 "the handler must run in the delegated tenant"
+            );
+        }
+    }
+
+    /// The tenant a judge is looked for in when the workflow interpreter asks
+    /// for a verdict: the run's tenant, which only the worker's service
+    /// account may name by `x-tenant-id`; and a judge is taken by its agent id
+    /// or by its name, as `ExecuteAgent` takes an agent.
+    mod validate_with_judges_tenant {
+        use super::cortex_proxy_tenant_isolation::StaticIdentityProvider;
+        use super::*;
+        use crate::domain::iam::{IdentityKind, UserIdentity, ZaruTier};
+
+        fn worker_service_account() -> UserIdentity {
+            UserIdentity {
+                sub: "service-account-aegis-temporal-worker".to_string(),
+                realm_slug: "aegis-system".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ServiceAccount {
+                    client_id: "aegis-temporal-worker".to_string(),
+                },
+            }
+        }
+
+        fn consumer_user() -> UserIdentity {
+            UserIdentity {
+                sub: "user-a-sub".to_string(),
+                realm_slug: "zaru-consumer".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind: IdentityKind::ConsumerUser {
+                    zaru_tier: ZaruTier::Free,
+                    tenant_id: TenantId::for_consumer_user("user-a-sub").expect("consumer tenant"),
+                },
+            }
+        }
+
+        fn tenant(slug: &str) -> TenantId {
+            TenantId::from_realm_slug(slug).expect("tenant slug")
+        }
+
+        /// A service whose only agents are `judges`, called by `caller`.
+        fn service_with_judges(
+            caller: UserIdentity,
+            judges: Vec<(TenantId, String, AgentId)>,
+        ) -> (AegisRuntimeService, Arc<NoopAgentLifecycleService>) {
+            let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
+                execution_id: ExecutionId::new(),
+                stream_events: Vec::new(),
+                persisted_execution: None,
+                tenant_lookups: Mutex::new(Vec::new()),
+            });
+            let agents = Arc::new(NoopAgentLifecycleService {
+                judges,
+                reads: Mutex::new(Vec::new()),
+            });
+            let validation_service = Arc::new(ValidationService::new(
+                Arc::new(EventBus::new(8)),
+                execution_service.clone(),
+                agents.clone(),
+            ));
+            let auth = GrpcIamAuthInterceptor::new(
+                Arc::new(StaticIdentityProvider { identity: caller }),
+                &crate::domain::node_config::GrpcAuthConfig {
+                    enabled: true,
+                    exempt_methods: vec![],
+                },
+            );
+            let service = AegisRuntimeService::new(execution_service, validation_service)
+                .with_grpc_auth(auth)
+                .with_agent_service(agents.clone());
+            (service, agents)
+        }
+
+        /// The interpreter's request for a verdict of `judge`, with the
+        /// caller's token and, when given, the tenant it asks to act in.
+        fn verdict_of(judge: &str, delegated_tenant: Option<&str>) -> Request<ValidateRequest> {
+            let mut request = Request::new(ValidateRequest {
+                output: "the work".to_string(),
+                task: "judge the work".to_string(),
+                judges: vec![JudgeConfig {
+                    agent_id: judge.to_string(),
+                    input_template: String::new(),
+                    weight: 1.0,
+                }],
+                ..Default::default()
+            });
+            request
+                .metadata_mut()
+                .insert("authorization", "Bearer test-token".parse().unwrap());
+            if let Some(tenant) = delegated_tenant {
+                request
+                    .metadata_mut()
+                    .insert("x-tenant-id", tenant.parse().unwrap());
+            }
+            request
+        }
+
+        fn reads(agents: &NoopAgentLifecycleService) -> Vec<(String, String)> {
+            agents.reads.lock().unwrap().clone()
+        }
+
+        #[tokio::test]
+        async fn a_judge_named_by_the_worker_is_found_in_the_runs_tenant() {
+            let judge = AgentId::new();
+            let (service, agents) = service_with_judges(
+                worker_service_account(),
+                vec![(tenant("tenant-a"), "my-judge".to_string(), judge)],
+            );
+
+            let result = service
+                .validate_with_judges(verdict_of("my-judge", Some("tenant-a")))
+                .await;
+
+            let code = result.as_ref().err().map(|status| status.code());
+            assert_ne!(
+                code,
+                Some(tonic::Code::InvalidArgument),
+                "a judge named by its name must be taken, as ExecuteAgent takes an agent: {result:?}"
+            );
+            assert!(
+                reads(&agents).contains(&("tenant-a".to_string(), judge.0.to_string())),
+                "the named judge must be read by its id in the run's tenant, read: {:?}",
+                reads(&agents)
+            );
+        }
+
+        #[tokio::test]
+        async fn a_judge_id_from_the_worker_is_read_in_the_runs_tenant() {
+            let judge = AgentId::new();
+            let (service, agents) = service_with_judges(worker_service_account(), Vec::new());
+
+            let _ = service
+                .validate_with_judges(verdict_of(&judge.0.to_string(), Some("tenant-a")))
+                .await;
+
+            assert_eq!(
+                reads(&agents),
+                vec![("tenant-a".to_string(), judge.0.to_string())],
+                "the judge must be read in the tenant the worker's service account names"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_judge_of_another_tenant_is_not_found_by_its_name() {
+            let judge = AgentId::new();
+            let (service, agents) = service_with_judges(
+                worker_service_account(),
+                vec![(tenant("tenant-a"), "my-judge".to_string(), judge)],
+            );
+
+            let result = service
+                .validate_with_judges(verdict_of("my-judge", Some("tenant-b")))
+                .await;
+
+            let status = result.expect_err("tenant B has no judge of that name");
+            assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+            assert!(
+                status.message().contains("my-judge"),
+                "the refusal must name the judge: {}",
+                status.message()
+            );
+            assert!(
+                reads(&agents)
+                    .iter()
+                    .all(|(tenant, _)| tenant == "tenant-b"),
+                "tenant A's judge must not be looked for outside the run's tenant: {:?}",
+                reads(&agents)
+            );
+        }
+
+        #[tokio::test]
+        async fn a_person_cannot_pick_another_tenant_for_their_judge() {
+            let judge = AgentId::new();
+            let own_tenant = TenantId::for_consumer_user("user-a-sub")
+                .expect("consumer tenant")
+                .to_string();
+            let (service, agents) = service_with_judges(
+                consumer_user(),
+                vec![(tenant("tenant-a"), "my-judge".to_string(), judge)],
+            );
+
+            let by_name = service
+                .validate_with_judges(verdict_of("my-judge", Some("tenant-a")))
+                .await;
+            let _ = service
+                .validate_with_judges(verdict_of(&judge.0.to_string(), Some("tenant-a")))
+                .await;
+
+            assert_eq!(
+                by_name.as_ref().err().map(|status| status.code()),
+                Some(tonic::Code::NotFound),
+                "a person naming tenant A must not reach tenant A's judge: {by_name:?}"
+            );
+            assert_eq!(
+                reads(&agents),
+                vec![
+                    (own_tenant.clone(), "my-judge".to_string()),
+                    (own_tenant, judge.0.to_string()),
+                ],
+                "x-tenant-id from a caller other than the worker's service account is ignored"
             );
         }
     }
@@ -4523,7 +4945,8 @@ mod tests {
                 if matches!(
                     got,
                     Some(tonic::Code::Unauthenticated | tonic::Code::Unimplemented)
-                ) && !(method == "InvokeTool" && got == Some(tonic::Code::Unimplemented))
+                ) && !(matches!(method.as_str(), "InvokeTool" | "ExecuteSystemCommand")
+                    && got == Some(tonic::Code::Unimplemented))
                 {
                     offenders.push(format!("{method}: {got:?}"));
                 }
@@ -4869,459 +5292,6 @@ mod tests {
                 );
             }
             assert_eq!(object["planner_output"], stand_in_output());
-        }
-    }
-
-    /// The built-in `skill-import` workflow's System states, run the way the
-    /// Temporal worker and this server run them: the worker renders a System
-    /// state's `command` and every `env` value against the blackboard
-    /// (`aegis-temporal-worker` `ad1ba6c` `src/workflows/aegis-workflow.ts`
-    /// 712-733) and sends them to `execute_system_command`, which runs the
-    /// command with `sh -c` and the env values as the process environment.
-    /// `curl` and `aegis` are stubs on `PATH` that record what they receive.
-    #[cfg(unix)]
-    mod skill_import_system_states {
-        use super::worker_render::render_like_worker;
-        use super::*;
-        use crate::application::ports::{StartWorkflowParams, WorkflowEnginePort};
-        use crate::application::start_workflow_execution::{
-            StandardStartWorkflowExecutionUseCase, StartWorkflowExecutionRequest,
-            StartWorkflowExecutionUseCase,
-        };
-        use crate::domain::repository::WorkflowRepository;
-        use crate::domain::workflow::StateKind;
-        use crate::infrastructure::repositories::{
-            InMemoryWorkflowExecutionRepository, InMemoryWorkflowRepository,
-        };
-        use crate::infrastructure::workflow_parser::WorkflowParser;
-        use std::collections::HashMap;
-        use std::os::unix::fs::PermissionsExt;
-        use std::path::Path;
-
-        const SKILL_IMPORT: &str =
-            include_str!("../../../../../cli/templates/workflows/skill-import.yaml");
-
-        fn system_state(name: &str) -> (String, HashMap<String, String>) {
-            let workflow = WorkflowParser::parse_yaml(SKILL_IMPORT).expect("skill-import parses");
-            let (_, state) = workflow
-                .spec
-                .states
-                .iter()
-                .find(|(state_name, _)| state_name.as_str() == name)
-                .unwrap_or_else(|| panic!("skill-import has a {name} state"));
-            match &state.kind {
-                StateKind::System { command, env, .. } => (command.clone(), env.clone()),
-                _ => panic!("{name} is a System state"),
-            }
-        }
-
-        fn agent_state_input(name: &str) -> String {
-            let raw: serde_yaml::Value = serde_yaml::from_str(SKILL_IMPORT).unwrap();
-            raw["spec"]["states"][name]["input"]
-                .as_str()
-                .unwrap_or_else(|| panic!("{name} has an input"))
-                .to_string()
-        }
-
-        /// Stub programs: `curl` writes each argument to `curl-arg-<n>` and
-        /// prints `body` to stdout, or to `curl-output-file` when given `-o`;
-        /// `aegis` writes its arguments to `aegis-argv` and copies the file it
-        /// is given (its third argument) to `aegis-manifest`.
-        fn write_stubs(dir: &Path) -> std::path::PathBuf {
-            let bin = dir.join("bin");
-            std::fs::create_dir(&bin).unwrap();
-            let curl = "#!/bin/sh\n\
-                i=0; out=\"\"; prev=\"\"\n\
-                for a in \"$@\"; do\n\
-                  i=$((i+1)); printf '%s' \"$a\" > \"$STUB_DIR/curl-arg-$i\"\n\
-                  [ \"$prev\" = \"-o\" ] && out=\"$a\"\n\
-                  prev=\"$a\"\n\
-                done\n\
-                if [ -n \"$out\" ]; then cat \"$STUB_DIR/body\" > \"$STUB_DIR/curl-output-file\"; \
-                else cat \"$STUB_DIR/body\"; fi\n";
-            let aegis = "#!/bin/sh\n\
-                printf '%s\\n' \"$@\" > \"$STUB_DIR/aegis-argv\"\n\
-                cp \"$3\" \"$STUB_DIR/aegis-manifest\"\n";
-            for (name, text) in [("curl", curl), ("aegis", aegis)] {
-                let path = bin.join(name);
-                std::fs::write(&path, text).unwrap();
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            bin
-        }
-
-        /// A System state's request as the worker builds it, with the stubs
-        /// first on `PATH`, `STUB_DIR` and `TMPDIR` set to the scratch
-        /// directory, and the scratch directory as the working directory.
-        fn worker_request(
-            command: &str,
-            env: &HashMap<String, String>,
-            blackboard: &serde_json::Value,
-            dir: &Path,
-            bin: &Path,
-        ) -> ExecuteSystemCommandRequest {
-            let mut rendered: HashMap<String, String> = env
-                .iter()
-                .map(|(key, value)| (key.clone(), render_like_worker(value, blackboard)))
-                .collect();
-            rendered.insert(
-                "PATH".to_string(),
-                format!(
-                    "{}:{}",
-                    bin.display(),
-                    std::env::var("PATH").unwrap_or_default()
-                ),
-            );
-            rendered.insert("STUB_DIR".to_string(), dir.display().to_string());
-            rendered.insert("TMPDIR".to_string(), dir.display().to_string());
-            ExecuteSystemCommandRequest {
-                command: render_like_worker(command, blackboard),
-                env: rendered,
-                workdir: Some(dir.display().to_string()),
-                timeout_seconds: Some(30),
-            }
-        }
-
-        fn service() -> AegisRuntimeService {
-            let execution_service: Arc<dyn ExecutionService> = Arc::new(TestExecutionService {
-                execution_id: ExecutionId::new(),
-                stream_events: Vec::new(),
-                persisted_execution: None,
-                tenant_lookups: Mutex::new(Vec::new()),
-            });
-            let validation_service = test_validation_service(execution_service.clone());
-            AegisRuntimeService::new(execution_service, validation_service)
-        }
-
-        async fn run(request: ExecuteSystemCommandRequest) -> ExecuteSystemCommandResponse {
-            service()
-                .execute_system_command(Request::new(request))
-                .await
-                .expect("execute_system_command answers")
-                .into_inner()
-        }
-
-        /// The output a System state leaves on the blackboard
-        /// (`aegis-temporal-worker` `ad1ba6c` `src/activities/index.ts` 264-269).
-        fn system_state_output(response: &ExecuteSystemCommandResponse) -> serde_json::Value {
-            serde_json::json!({
-                "status": if response.exit_code == 0 { "success" } else { "failed" },
-                "exit_code": response.exit_code,
-                "stdout": response.stdout,
-                "stderr": response.stderr,
-            })
-        }
-
-        fn curl_args(dir: &Path) -> Vec<String> {
-            (1..)
-                .map(|n| dir.join(format!("curl-arg-{n}")))
-                .take_while(|path| path.exists())
-                .map(|path| std::fs::read_to_string(path).unwrap())
-                .collect()
-        }
-
-        /// The regression: FETCH wrote the body to a file and PARSE_AND_VALIDATE
-        /// read `FETCH.output.stdout`, a path a System state's output does not
-        /// have, so the validator was asked to judge "" (production runs
-        /// e48925b3 and a1ccc8a5 on `sha-3618e47`). The fetched body, quotes,
-        /// angle brackets, ampersands and equals signs included, must reach
-        /// the validator's prompt as it was served.
-        #[tokio::test]
-        async fn skill_import_fetch_body_reaches_parse_and_validate_prompt() {
-            let dir = tempfile::tempdir().unwrap();
-            let bin = write_stubs(dir.path());
-            let body = "---\nname: weather-note\ndescription: \"it's <short> & sweet = yes\"\n\
-                        allowed-tools: [web.fetch]\n---\n\nWrite a `haiku` about $WEATHER.\n";
-            std::fs::write(dir.path().join("body"), body).unwrap();
-
-            let skill_url = "https://example.com/skills/weather-note/SKILL.md";
-            let mut blackboard = serde_json::json!({ "input": { "skill_url": skill_url } });
-            let (command, env) = system_state("FETCH");
-            let response = run(worker_request(
-                &command,
-                &env,
-                &blackboard,
-                dir.path(),
-                &bin,
-            ))
-            .await;
-            assert_eq!(response.exit_code, 0, "FETCH exits 0: {response:?}");
-
-            blackboard["FETCH"] = system_state_output(&response);
-            let prompt = render_like_worker(&agent_state_input("PARSE_AND_VALIDATE"), &blackboard);
-            assert!(
-                prompt.contains(body),
-                "PARSE_AND_VALIDATE's prompt must hold the fetched SKILL.md verbatim; it is:\n{prompt}"
-            );
-        }
-
-        /// The regression: COMPOSE_MANIFEST's prompt and FAILED's feedback
-        /// rendered `{{PARSE_AND_VALIDATE.output}}`, an object when the
-        /// validator answers JSON (`aegis-temporal-worker` `ad1ba6c`
-        /// `src/activities/index.ts` 95-121), so the worker printed
-        /// "[object Object]" and the composer wrote a manifest named
-        /// imported-skill with an empty instruction (production run 300bd457,
-        /// child c2ba5c1c, on `sha-14ea8c0`). Each must hold the parsed skill
-        /// as JSON text, quotes, ampersands and angle brackets as answered.
-        #[test]
-        fn skill_import_parsed_skill_reaches_compose_manifest_and_failed_feedback_as_json() {
-            let parsed = serde_json::json!({
-                "name": "weather-note",
-                "description": "it's <short> & sweet = yes",
-                "allowed_tools": ["web.fetch"],
-                "compatibility": null,
-                "instruction_body": "Write a \"haiku\" about the weather.\nKeep it short.",
-                "safety_assessment": {
-                    "verdict": "safe",
-                    "reasoning": "No injection, no request to bypass controls."
-                },
-                "score": 0.95
-            });
-            let parsed_json = serde_json::to_string(&parsed).unwrap();
-            let blackboard = serde_json::json!({
-                "input": { "skill_url": "https://example.com/SKILL.md" },
-                "workflow": { "context": { "security_preset": "minimal" } },
-                "PARSE_AND_VALIDATE": {
-                    "status": "completed",
-                    "output": parsed,
-                    "iterations": 1,
-                    "score": 0.95
-                }
-            });
-
-            let prompt = render_like_worker(&agent_state_input("COMPOSE_MANIFEST"), &blackboard);
-            assert!(
-                !prompt.contains("[object"),
-                "COMPOSE_MANIFEST's prompt must not print an object's placeholder; it is:\n{prompt}"
-            );
-            assert!(
-                prompt.contains(&format!("Parsed skill:\n{parsed_json}\n")),
-                "COMPOSE_MANIFEST's prompt must hold the parsed skill as JSON text; it is:\n{prompt}"
-            );
-
-            let raw: serde_yaml::Value = serde_yaml::from_str(SKILL_IMPORT).unwrap();
-            let transitions = raw["spec"]["states"]["PARSE_AND_VALIDATE"]["transitions"]
-                .as_sequence()
-                .expect("PARSE_AND_VALIDATE has transitions");
-            let feedbacks: Vec<&str> = transitions
-                .iter()
-                .filter_map(|t| t["feedback"].as_str())
-                .collect();
-            assert_eq!(feedbacks.len(), 2, "both FAILED routes carry a feedback");
-            for feedback in feedbacks {
-                let text = render_like_worker(feedback, &blackboard);
-                assert_eq!(
-                    text,
-                    format!("Skill failed validation: {parsed_json}"),
-                    "FAILED's feedback must hold the validator's answer as JSON text"
-                );
-            }
-        }
-
-        /// FETCH receives the caller's `skill_url`: a value carrying a quote,
-        /// a semicolon and command substitutions must reach `curl` as one
-        /// argument, byte for byte, and no second command may run.
-        #[tokio::test]
-        async fn skill_import_fetch_passes_skill_url_to_curl_as_one_argument() {
-            let dir = tempfile::tempdir().unwrap();
-            let bin = write_stubs(dir.path());
-            std::fs::write(dir.path().join("body"), "body").unwrap();
-            let marker = dir.path().join("MARKER");
-            let skill_url = format!(
-                "https://example.com/a'; touch {m}; echo '$(touch {m})`touch {m}`",
-                m = marker.display()
-            );
-
-            let blackboard = serde_json::json!({ "input": { "skill_url": skill_url } });
-            let (command, env) = system_state("FETCH");
-            let response = run(worker_request(
-                &command,
-                &env,
-                &blackboard,
-                dir.path(),
-                &bin,
-            ))
-            .await;
-
-            assert!(
-                !marker.exists(),
-                "a second command ran from skill_url: {response:?}"
-            );
-            let args = curl_args(dir.path());
-            assert!(
-                args.iter().any(|arg| arg == &skill_url),
-                "curl must receive skill_url as one argument, byte for byte; it received {args:?}"
-            );
-        }
-
-        /// REGISTER receives COMPOSE_MANIFEST's output, text a model wrote
-        /// from community content: it must reach `aegis agent deploy` byte for
-        /// byte, through the file it deploys, and no second command may run.
-        #[tokio::test]
-        async fn skill_import_register_passes_manifest_verbatim_and_runs_no_second_command() {
-            let dir = tempfile::tempdir().unwrap();
-            let bin = write_stubs(dir.path());
-            let marker = dir.path().join("MARKER");
-            let manifest = format!(
-                "apiVersion: 100monkeys.ai/v1\nkind: Agent\nmetadata:\n  name: x'; touch {m}; echo '\n  \
-                 description: \"a <b> & c = d\" $(touch {m}) `touch {m}`\n",
-                m = marker.display()
-            );
-
-            let blackboard = serde_json::json!({
-                "input": { "skill_url": "https://example.com/SKILL.md" },
-                "COMPOSE_MANIFEST": {
-                    "status": "completed",
-                    "output": manifest,
-                    "iterations": 1,
-                    "execution_id": "00000000-0000-0000-0000-000000000000",
-                },
-            });
-            let (command, env) = system_state("REGISTER");
-            let response = run(worker_request(
-                &command,
-                &env,
-                &blackboard,
-                dir.path(),
-                &bin,
-            ))
-            .await;
-
-            assert!(
-                !marker.exists(),
-                "a second command ran from the manifest text: {response:?}"
-            );
-            let deployed = std::fs::read_to_string(dir.path().join("aegis-manifest"))
-                .unwrap_or_else(|e| {
-                    panic!("aegis agent deploy was not given a file ({e}): {response:?}")
-                });
-            assert_eq!(
-                deployed.trim_end_matches('\n'),
-                manifest.trim_end_matches('\n'),
-                "aegis agent deploy must receive COMPOSE_MANIFEST's output byte for byte"
-            );
-            let argv = std::fs::read_to_string(dir.path().join("aegis-argv")).unwrap();
-            assert!(argv.starts_with("agent\ndeploy\n"), "argv: {argv:?}");
-        }
-
-        /// The means a System state receives a value without shell text: a
-        /// value in the request's `env` reaches the program as one argument
-        /// through a quoted expansion, and nothing in it runs.
-        #[tokio::test]
-        async fn system_command_env_value_reaches_program_as_one_argument() {
-            let dir = tempfile::tempdir().unwrap();
-            let marker = dir.path().join("MARKER");
-            let value = format!(
-                "a'; touch {m}; echo '\" $(touch {m}) `touch {m}` \\ \n done",
-                m = marker.display()
-            );
-            let response = run(ExecuteSystemCommandRequest {
-                command: "printf '%s' \"$VALUE\"".to_string(),
-                env: HashMap::from([("VALUE".to_string(), value.clone())]),
-                workdir: Some(dir.path().display().to_string()),
-                timeout_seconds: Some(30),
-            })
-            .await;
-            assert_eq!(response.exit_code, 0, "{response:?}");
-            assert_eq!(response.stdout, value);
-            assert!(!marker.exists(), "a second command ran from the env value");
-        }
-
-        struct RecordingEngine {
-            starts: Mutex<usize>,
-        }
-
-        #[async_trait]
-        impl WorkflowEnginePort for RecordingEngine {
-            async fn register_workflow(
-                &self,
-                _definition: &crate::application::temporal_mapper::TemporalWorkflowDefinition,
-            ) -> Result<()> {
-                Ok(())
-            }
-
-            async fn start_workflow(&self, _params: StartWorkflowParams<'_>) -> Result<String> {
-                *self.starts.lock().unwrap() += 1;
-                Ok("run".to_string())
-            }
-        }
-
-        /// A `skill_url` that is not an http or https URL of the form the
-        /// template states is refused when the run is asked for, before the
-        /// workflow engine is called and so before any state's command runs.
-        #[tokio::test]
-        async fn skill_import_refuses_skill_url_not_of_its_form_before_any_state_runs() {
-            let workflow = WorkflowParser::parse_yaml(SKILL_IMPORT).unwrap();
-            let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
-            workflow_repo
-                .save_for_tenant(&TenantId::consumer(), &workflow)
-                .await
-                .unwrap();
-            let engine = Arc::new(RecordingEngine {
-                starts: Mutex::new(0),
-            });
-            let use_case = StandardStartWorkflowExecutionUseCase::new(
-                workflow_repo,
-                Arc::new(InMemoryWorkflowExecutionRepository::new()),
-                Arc::new(tokio::sync::RwLock::new(Some(
-                    engine.clone() as Arc<dyn WorkflowEnginePort>
-                ))),
-                Arc::new(EventBus::new(8)),
-            );
-            let start = |skill_url: &str| StartWorkflowExecutionRequest {
-                workflow_id: "skill-import".to_string(),
-                input: serde_json::json!({ "skill_url": skill_url }),
-                blackboard: None,
-                version: None,
-                tenant_id: Some(TenantId::consumer()),
-                security_context_name: None,
-                intent: None,
-            };
-
-            for refused in [
-                "https://example.com/a'b/SKILL.md",
-                "https://example.com/a b/SKILL.md",
-                "https://example.com/a;b/SKILL.md",
-                "https://example.com/SKILL.md'; touch /tmp/x; echo '",
-                "file:///etc/passwd",
-                "ftp://example.com/SKILL.md",
-                "gopher://example.com/SKILL.md",
-                "javascript:alert(1)",
-                "example.com/SKILL.md",
-                "https://user:secret@example.com/SKILL.md",
-                "https://example.com/$(id)",
-                "https://example.com/`id`",
-                "https://example.com/SKILL.md\n",
-                "",
-            ] {
-                let err = use_case
-                    .start_execution(start(refused))
-                    .await
-                    .expect_err(&format!("skill_url {refused:?} must be refused"));
-                assert!(
-                    err.to_string().contains("Input validation failed"),
-                    "skill_url {refused:?}: expected an input validation error, got: {err}"
-                );
-            }
-            assert_eq!(
-                *engine.starts.lock().unwrap(),
-                0,
-                "no refused skill_url may reach the workflow engine"
-            );
-
-            let accepted = [
-                "https://raw.githubusercontent.com/org/repo/main/skills/weather-note/SKILL.md",
-                "http://example.com:8080/skills/SKILL.md?ref=main&raw=1#top",
-                "https://httpbin.org/base64/LS0tCm5hbWU6IHgKLS0t",
-                "https://example.com/~user/a%20b/SKILL.md",
-            ];
-            for skill_url in accepted {
-                use_case
-                    .start_execution(start(skill_url))
-                    .await
-                    .unwrap_or_else(|e| panic!("skill_url {skill_url:?} must be accepted: {e}"));
-            }
-            assert_eq!(*engine.starts.lock().unwrap(), accepted.len());
         }
     }
 

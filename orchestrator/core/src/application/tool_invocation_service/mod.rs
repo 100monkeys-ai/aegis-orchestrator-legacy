@@ -8,6 +8,8 @@ mod approvals;
 mod attachment_args;
 mod attachments;
 mod audit;
+#[cfg(test)]
+mod chat_turn_and_archive_tests;
 mod context_args;
 mod discovery;
 mod documents;
@@ -19,6 +21,7 @@ mod gateway;
 mod goal_tests;
 mod goals;
 mod host_states;
+mod identity;
 #[cfg(test)]
 mod mail_tools_tests;
 #[cfg(test)]
@@ -137,6 +140,12 @@ pub struct ToolInvocationService {
     validation_service: Option<Arc<ValidationService>>,
     /// Optional workflow repository for managing workflows.
     workflow_repository: Option<Arc<dyn repository::WorkflowRepository>>,
+    /// The agents `aegis.agent.promote` and `demote` change the scope of;
+    /// `None` answers both that no agent repository is configured.
+    agent_repository: Option<Arc<dyn repository::AgentRepository>>,
+    /// Where `aegis.workflow.promote` and `demote` record a change to or
+    /// from global (AEGIS security-audits/020); `None` records nothing.
+    global_scope_audit: Option<Arc<dyn crate::domain::global_scope::GlobalScopeAuditSink>>,
     /// Optional workflow execution repository for `aegis.workflow.logs` and `aegis.task.logs`.
     workflow_execution_repo: Option<Arc<dyn repository::WorkflowExecutionRepository>>,
     /// Optional workflow execution use case.
@@ -253,6 +262,10 @@ pub struct ToolInvocationService {
     /// The `aegis.secret.*` tools' store, and the values of writes waiting
     /// for their person. `None` answers every secret tool as unavailable.
     secret_writes: Option<Arc<crate::application::secret_write_service::SecretWriteService>>,
+    /// AEGIS ADR-164 W1, W2: the tenant's workload identity registry, for
+    /// the `aegis.identity.*` tools. `None` answers each as unavailable.
+    workload_identity:
+        Option<Arc<crate::application::workload_identity_service::WorkloadIdentityService>>,
     /// ADR-157 D11: the provider states a workflow plans and applies.
     provider_state_service:
         Option<Arc<crate::application::provider_state_service::ProviderStateService>>,
