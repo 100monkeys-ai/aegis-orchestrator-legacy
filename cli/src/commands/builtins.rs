@@ -50,6 +50,12 @@ pub const SKILL_VALIDATOR_AGENT_TEMPLATE: &str =
 pub const SKILL_IMPORT_WORKFLOW_TEMPLATE: &str =
     include_str!("../../templates/workflows/skill-import.yaml");
 
+/// The run `aegis.workflow.create` starts: it judges a manifest and
+/// registers it on pass.
+pub const WORKFLOW_CREATE_WORKFLOW_NAME: &str = "builtin-workflow-create";
+pub const WORKFLOW_CREATE_WORKFLOW_TEMPLATE: &str =
+    include_str!("../../templates/workflows/builtin-workflow-create.yaml");
+
 pub const INTENT_EXECUTION_WORKFLOW_NAME: &str = "builtin-intent-to-execution";
 pub const INTENT_EXECUTION_WORKFLOW_TEMPLATE: &str =
     include_str!("../../templates/workflows/builtin-intent-to-execution.yaml");
@@ -163,6 +169,10 @@ pub const BUILTIN_WORKFLOWS: &[(&str, &str)] = &[
     (
         WORKFLOW_GENERATOR_WORKFLOW_NAME,
         WORKFLOW_GENERATOR_WORKFLOW_TEMPLATE,
+    ),
+    (
+        WORKFLOW_CREATE_WORKFLOW_NAME,
+        WORKFLOW_CREATE_WORKFLOW_TEMPLATE,
     ),
     ("skill-import", SKILL_IMPORT_WORKFLOW_TEMPLATE),
     (
@@ -280,6 +290,11 @@ const BUILTIN_TEMPLATES: &[BuiltinTemplateSpec] = &[
         category: "workflows",
         file_name: "builtin-workflow-generator.yaml",
         content: WORKFLOW_GENERATOR_WORKFLOW_TEMPLATE,
+    },
+    BuiltinTemplateSpec {
+        category: "workflows",
+        file_name: "builtin-workflow-create.yaml",
+        content: WORKFLOW_CREATE_WORKFLOW_TEMPLATE,
     },
     BuiltinTemplateSpec {
         category: "workflows",
