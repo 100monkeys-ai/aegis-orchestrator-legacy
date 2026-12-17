@@ -232,7 +232,26 @@ const ROLE_MAY_WRITE: &str = "SELECT r.rolsuper \
 /// own trust roots rather than read as a path; the stored value is not
 /// changed.
 pub(crate) fn connect_options(url: &str) -> Result<PgConnectOptions, QueryRefusal> {
-    PgConnectOptions::from_str(url).map_err(|_| QueryRefusal::Unreachable)
+    let url = match url.split_once('?') {
+        Some((base, query)) => {
+            let kept: Vec<&str> = query
+                .split('&')
+                .filter(|pair| {
+                    !matches!(
+                        pair.split_once('='),
+                        Some(("sslrootcert" | "ssl-root-cert" | "ssl-ca", "system"))
+                    )
+                })
+                .collect();
+            if kept.is_empty() {
+                base.to_string()
+            } else {
+                format!("{base}?{}", kept.join("&"))
+            }
+        }
+        None => url.to_string(),
+    };
+    PgConnectOptions::from_str(&url).map_err(|_| QueryRefusal::Unreachable)
 }
 
 /// Run `sql` read-only on the database `url` names. Only rows are answered;
