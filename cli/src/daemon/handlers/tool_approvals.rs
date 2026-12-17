@@ -823,6 +823,7 @@ mod tests {
                     binding_argument: Some("mailbox".into()),
                     approval_summary: None,
                 },
+                profile_bounds: &[],
             })
             .await
             .expect("gate");
@@ -1120,6 +1121,7 @@ mod tests {
     ) -> ToolApprovalId {
         let outcome = service
             .gate(GatedCall {
+                workload: None,
                 tenant_id: tenant,
                 user_sub: Some(sub),
                 execution_id: ExecutionId::new(),
