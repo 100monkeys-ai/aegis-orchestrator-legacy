@@ -243,7 +243,10 @@ async fn a_lease_expires_by_the_database_clock() {
     db.drop().await;
 }
 
-/// Record what one round of two acquires gave, `ra` to a and `rb` to b.
+/// Record what one round of two acquires gave, `ra` to a and `rb` to b:
+/// somebody holds the duty, and no epoch has two holders. Both may be
+/// granted in one round, when the second acquire lands after the first's
+/// lease ran out; the two grants are then at different epochs.
 fn record_round(
     holders: &mut std::collections::HashMap<DutyEpoch, &'static str>,
     round: usize,
@@ -251,22 +254,24 @@ fn record_round(
     rb: Option<DutyEpoch>,
 ) {
     assert!(
-        ra.is_some() != rb.is_some(),
-        "round {round}: exactly one holder, a got {ra:?} and b got {rb:?}"
+        ra.is_some() || rb.is_some(),
+        "round {round}: nobody holds the duty"
     );
-    let (who, epoch) = match (ra, rb) {
-        (Some(e), None) => ("a", e),
-        (None, Some(e)) => ("b", e),
-        _ => unreachable!(),
-    };
-    if let Some(previous) = holders.insert(epoch, who) {
-        assert_eq!(previous, who, "epoch {epoch} had two holders");
+    if let (Some(ea), Some(eb)) = (ra, rb) {
+        assert_ne!(ea, eb, "round {round}: one epoch was granted to both");
+    }
+    for (who, granted) in [("a", ra), ("b", rb)] {
+        let Some(epoch) = granted else { continue };
+        if let Some(previous) = holders.insert(epoch, who) {
+            assert_eq!(previous, who, "epoch {epoch} had two holders");
+        }
     }
 }
 
-/// Two nodes race for one duty, many times at once: exactly one holds it
-/// each round, every renewal keeps the epoch, and a change of holder moves
-/// it on.
+/// Two nodes race for one duty, many times at once: no epoch ever has two
+/// holders, every renewal keeps the epoch, and a change of holder moves it
+/// on. The lease is long and the holder gives the duty up for each fresh
+/// race, so no round waits on a clock or depends on how fast it runs.
 #[tokio::test]
 async fn two_nodes_racing_for_a_duty_get_exactly_one_holder_per_epoch() {
     let Some(db) = Db::new().await else { return };
@@ -280,17 +285,26 @@ async fn two_nodes_racing_for_a_duty_get_exactly_one_holder_per_epoch() {
     let mut holders = std::collections::HashMap::new();
     for round in 0..20 {
         let (ra, rb) = tokio::join!(
-            duties.try_acquire(duty, a, SHORT),
-            duties.try_acquire(duty, b, SHORT)
+            duties.try_acquire(duty, a, TTL),
+            duties.try_acquire(duty, b, TTL)
         );
-        record_round(&mut holders, round, ra.unwrap(), rb.unwrap());
+        let (ra, rb) = (ra.unwrap(), rb.unwrap());
+        record_round(&mut holders, round, ra, rb);
         if round % 5 == 4 {
-            // Let the lease run out, so the next round is a fresh race.
-            tokio::time::sleep(SHORT + Duration::from_millis(200)).await;
+            // The holder gives the duty up, so the next round is a fresh
+            // race.
+            for (holder, granted) in [(a, ra), (b, rb)] {
+                if let Some(epoch) = granted {
+                    duties.release(duty, holder, epoch).await.unwrap();
+                }
+            }
         }
     }
-    let epochs: Vec<_> = holders.keys().copied().collect();
-    assert!(epochs.iter().all(|e| e.0 >= 1));
+    assert!(holders.keys().all(|e| e.0 >= 1));
+    assert!(
+        holders.len() >= 4,
+        "each fresh race moves the epoch on: {holders:?}"
+    );
     db.drop().await;
 }
 
