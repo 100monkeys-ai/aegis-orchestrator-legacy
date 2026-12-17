@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! `aegis db query --file Q.sql`: run a read-only SQL file in the team
 //! workspace the CLI acts in, against the database whose read-only URL the
-//! team's store holds at `secrets/planetscale/pgq-reader#url`
+//! team's store holds at `planetscale/pgq-reader`, field `url`
 //! (`POST /v1/db/query`).
 //!
 //! The query runs inside the orchestrator. The CLI sends the file and

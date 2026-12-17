@@ -3,8 +3,10 @@
 //! `POST /v1/db/query`: a team workspace runs a read-only SQL file against
 //! the database its store names, and is answered with the rows alone.
 //!
-//! The connection URL is the workspace secret
-//! `secrets/planetscale/pgq-reader#url`, read inside the orchestrator and
+//! The connection URL is the workspace secret `planetscale/pgq-reader`,
+//! field `url` (the workspace store's path, as `aegis secret write` names
+//! it; ((secret.planetscale/pgq-reader#url)) in a workflow), read inside
+//! the orchestrator and
 //! never answered: not in the rows, not in an error, not in a log line. The
 //! role it names must be one that cannot write (no superuser, no
 //! `pg_write_all_data`, no `postgres`, no table of its own); every session is
@@ -67,7 +69,7 @@ pub(crate) enum QueryRefusal {
     MembershipUnavailable,
     /// The SQL is empty or larger than [`MAX_SQL_BYTES`].
     BadSql,
-    /// The team's store holds no `secrets/planetscale/pgq-reader#url`.
+    /// The team's store holds no `planetscale/pgq-reader`, field `url`.
     NoDatabase,
     /// The store could not be read.
     StoreUnavailable,
@@ -105,13 +107,13 @@ impl QueryRefusal {
                 "Your role in the team could not be read.".to_string()
             }
             QueryRefusal::NotATeam => {
-                "A database query runs in a team workspace: act in the team whose store holds secrets/planetscale/pgq-reader.".to_string()
+                "A database query runs in a team workspace: act in the team whose store holds planetscale/pgq-reader.".to_string()
             }
             QueryRefusal::BadSql => format!(
                 "Send one SQL file of 1 to {MAX_SQL_BYTES} bytes as \"sql\"."
             ),
             QueryRefusal::NoDatabase => {
-                "This workspace's store holds no secrets/planetscale/pgq-reader#url.".to_string()
+                "This workspace's store holds no planetscale/pgq-reader with a field url.".to_string()
             }
             QueryRefusal::StoreUnavailable => {
                 "The workspace's store could not be read.".to_string()
@@ -225,6 +227,14 @@ const ROLE_MAY_WRITE: &str = "SELECT r.rolsuper \
                 WHERE c.relowner = r.oid AND c.relkind IN ('r', 'p')) \
      FROM pg_roles r WHERE r.rolname = current_user";
 
+/// The connection options `url` names. libpq's `sslrootcert=system` (trust
+/// the system's roots) is not a file, so it is taken as the TLS client's
+/// own trust roots rather than read as a path; the stored value is not
+/// changed.
+pub(crate) fn connect_options(url: &str) -> Result<PgConnectOptions, QueryRefusal> {
+    PgConnectOptions::from_str(url).map_err(|_| QueryRefusal::Unreachable)
+}
+
 /// Run `sql` read-only on the database `url` names. Only rows are answered;
 /// every refusal's sentence is redacted of the URL.
 pub(crate) async fn run_read_only(
@@ -232,8 +242,7 @@ pub(crate) async fn run_read_only(
     sql: &str,
 ) -> Result<QueryAnswer, QueryRefusal> {
     let url = url.expose().trim();
-    let options = PgConnectOptions::from_str(url)
-        .map_err(|_| QueryRefusal::Unreachable)?
+    let options = connect_options(url)?
         .application_name("aegis-db-query")
         .options([
             ("default_transaction_read_only", "on"),

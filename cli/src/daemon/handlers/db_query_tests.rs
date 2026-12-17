@@ -14,19 +14,19 @@ use serde_json::{json, Value};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection};
 
+use aegis_orchestrator_core::application::secret_write_service::SecretStoreKind;
 use aegis_orchestrator_core::domain::secrets::SensitiveString;
 use aegis_orchestrator_core::domain::team::{
     Membership, MembershipRepository, MembershipRole, Team, TeamRepository,
 };
 use aegis_orchestrator_core::domain::tenancy::TenantTier;
 use aegis_orchestrator_core::domain::vault_audit::{VaultAction, VaultAuditSink};
-use aegis_orchestrator_core::domain::workspace_secrets::SecretRef;
 use aegis_orchestrator_core::infrastructure::event_bus::EventBus;
 use aegis_orchestrator_core::infrastructure::repositories::postgres_vault_audit::InMemoryVaultAuditSink;
 use aegis_orchestrator_core::infrastructure::secrets_manager::{SecretsManager, TestSecretStore};
 
 use super::{
-    db_query_router, redact, run_read_only, DbQueryState, QueryRefusal, DB_QUERY_SECRET, MAX_ROWS,
+    connect_options, db_query_router, redact, run_read_only, DbQueryState, QueryRefusal, MAX_ROWS,
 };
 use crate::daemon::handlers::test_support::{
     consumer, identity_provider, serve_with_teams, Memberships, Teams,
@@ -276,7 +276,8 @@ struct Served {
 
 /// The route served for one team, `OWNER` its owner, `ADMIN` an admin and
 /// `MEMBER` a plain member, all active, whose store holds `url` at
-/// `secrets/planetscale/pgq-reader#url` when given.
+/// `planetscale/pgq-reader`, field `url`, when given, written where the
+/// workspace store's own writes (`aegis secret write`) put that path.
 async fn serve(url: Option<&str>) -> Served {
     let team = Team::provision("Infrastructure".into(), OWNER.into(), TenantTier::Business)
         .expect("a team");
@@ -285,13 +286,14 @@ async fn serve(url: Option<&str>) -> Served {
         Arc::new(EventBus::new(16)),
     ));
     if let Some(url) = url {
-        let reference = SecretRef::parse(DB_QUERY_SECRET).unwrap();
-        let at = reference.location(&team.tenant_id);
+        let at = SecretStoreKind::Workspace
+            .location(&team.tenant_id, "planetscale/pgq-reader")
+            .expect("the workspace store's path");
         secrets
             .write_secret(
                 &at.effective_mount(),
                 &at.path,
-                HashMap::from([(reference.field.clone(), SensitiveString::new(url))]),
+                HashMap::from([("url".to_string(), SensitiveString::new(url))]),
                 &aegis_orchestrator_core::domain::secrets::AccessContext::system("test"),
             )
             .await
@@ -453,4 +455,25 @@ async fn only_the_teams_owner_or_an_admin_may_query() {
             (OWNER, json!("database_unreachable")),
         ]
     );
+}
+
+/// The stored URL keeps libpq's `sslrootcert=system`. It is not read as a
+/// certificate file named "system": the client verifies the server against
+/// its own trust roots, still `verify-full`, with every other part kept.
+#[test]
+fn sslrootcert_system_is_the_clients_own_trust_roots() {
+    use sqlx::ConnectOptions;
+    let options = connect_options(
+        "postgresql://pgq_reader:pw@db.example.com:6432/aegis?sslmode=verify-full&sslrootcert=system",
+    )
+    .expect("the URL parses");
+    assert!(matches!(
+        options.get_ssl_mode(),
+        sqlx::postgres::PgSslMode::VerifyFull
+    ));
+    assert_eq!(options.get_host(), "db.example.com");
+    assert_eq!(options.get_port(), 6432);
+    assert_eq!(options.get_database(), Some("aegis"));
+    let url = options.to_url_lossy().to_string();
+    assert!(!url.contains("sslrootcert"), "{url}");
 }
