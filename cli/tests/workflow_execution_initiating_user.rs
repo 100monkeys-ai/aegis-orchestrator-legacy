@@ -99,6 +99,20 @@ impl TestDb {
             .unwrap_or_else(|e| panic!("migration {version}: {e}"));
     }
 
+    /// Applies every shipped migration from `version` on, as an upgrade
+    /// of a database at `version - 1` does.
+    async fn upgrade_from(&self, version: i64) {
+        let mut versions: Vec<i64> = MIGRATOR
+            .iter()
+            .map(|m| m.version)
+            .filter(|v| *v >= version)
+            .collect();
+        versions.sort_unstable();
+        for v in versions {
+            self.apply(v).await;
+        }
+    }
+
     async fn remove(self) {
         self.pool.close().await;
         sqlx::query(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
@@ -237,7 +251,7 @@ async fn a_row_from_before_migration_041_reads_as_it_did_with_no_starter() {
     .await
     .unwrap();
 
-    db.apply(41).await;
+    db.upgrade_from(41).await;
 
     let repo = PostgresWorkflowExecutionRepository::new(db.pool.clone());
     let read = repo
