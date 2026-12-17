@@ -1203,6 +1203,65 @@ spec:
         assert_eq!(ids, vec![KNOWN_AGENT_ID.to_string(); 2]);
     }
 
+    /// An Agent state's `pre_execution_validator` is run through
+    /// ValidateWithJudges too, so it reaches the worker as its agent id,
+    /// whether the manifest names it by its name or by its id.
+    #[tokio::test]
+    async fn a_pre_execution_validator_reaches_the_worker_as_its_agent_id() {
+        for validator in ["known-judge", KNOWN_AGENT_ID] {
+            let yaml = format!(
+                r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: validated-workflow
+  version: "1.0.0"
+spec:
+  initial_state: BUILD
+  states:
+    BUILD:
+      kind: Agent
+      agent: builder
+      input: "build it"
+      pre_execution_validator: {validator}
+      transitions:
+        - condition: always
+          target: done
+    done:
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo done
+      transitions: []
+"#
+            );
+            let engine = Arc::new(RecordingEngine::new());
+            let service = StandardRegisterWorkflowUseCase::new(
+                Arc::new(InMemoryWorkflowRepository::new()),
+                Arc::new(tokio::sync::RwLock::new(Some(
+                    engine.clone() as Arc<dyn WorkflowEnginePort>
+                ))),
+                Arc::new(EventBus::new(8)),
+                test_agent_service(),
+            );
+            service
+                .register_workflow(&yaml, false)
+                .await
+                .unwrap_or_else(|e| panic!("{validator}: {e}"));
+            let definition = engine
+                .calls()
+                .pop()
+                .expect("the worker is given the workflow");
+            assert_eq!(
+                definition.states["BUILD"]
+                    .pre_execution_validator
+                    .as_deref(),
+                Some(KNOWN_AGENT_ID),
+                "{validator}"
+            );
+        }
+    }
+
     /// An agent id that names no agent is a missing judge.
     #[tokio::test]
     async fn a_judge_id_that_names_no_agent_is_refused_as_missing() {
