@@ -2496,4 +2496,89 @@ mod tests {
             .await
             .expect("no first-party list: unchanged");
     }
+
+    // ── A realm family's slug is checked against the tenants and teams this
+    //    deployment holds before any JWKS fetch (Zaru ADR-0088 Q4) ─────────
+
+    /// The tenant and team realm families, their keys served from `jwks_base`.
+    fn test_service_with_family_jwks(jwks_base: &str) -> StandardIamService {
+        let family = |prefix: &str| IamRealmConfig {
+            slug: format!("{prefix}*"),
+            issuer_url: format!("https://auth.example.com/realms/{prefix}*").into(),
+            jwks_uri: format!("{jwks_base}/realms/{prefix}*/protocol/openid-connect/certs").into(),
+            audience: TEST_AUDIENCE.to_string(),
+            kind: "tenant".to_string(),
+            first_party_clients: vec![],
+        };
+        let config = IamConfig {
+            realms: vec![family("tenant-"), family("team-")],
+            jwks_cache_ttl_seconds: 300,
+            claims: IamClaimsConfig::default(),
+            keycloak_admin: None,
+            operator_escalation: Default::default(),
+        };
+        let event_bus = Arc::new(EventBus::with_default_capacity());
+        StandardIamService::new(&config, event_bus).expect("the family config must build")
+    }
+
+    #[tokio::test]
+    async fn made_up_family_slugs_cause_no_jwks_fetch() {
+        let mut keycloak = mockito::Server::new_async().await;
+        let any_fetch = keycloak
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let service = test_service_with_family_jwks(&keycloak.url());
+        for i in 0..50 {
+            for prefix in ["tenant", "team"] {
+                let iss = format!("https://auth.example.com/realms/{prefix}-made-up-{i}");
+                let token =
+                    sign_with_kid(token_claims(&iss, DCR_CLIENT, "openid zaru-mcp"), "any-kid");
+                let err = service
+                    .validate_token(&token)
+                    .await
+                    .expect_err("a realm of no tenant or team is not trusted");
+                assert!(
+                    matches!(err, IamError::UnknownIssuer { .. }),
+                    "{iss}: got {err:?}"
+                );
+            }
+        }
+        any_fetch.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_held_teams_realm_still_verifies_against_its_fetched_keys() {
+        let mut keycloak = mockito::Server::new_async().await;
+        let jwks = serde_json::json!({
+            "keys": [{
+                "kty": "RSA",
+                "kid": TEAM_KID,
+                "n": TEST_JWK_N,
+                "e": TEST_JWK_E,
+                "alg": "RS256",
+                "use": "sig",
+            }]
+        });
+        let team_fetch = keycloak
+            .mock(
+                "GET",
+                format!("/realms/team-{TEAM}/protocol/openid-connect/certs").as_str(),
+            )
+            .with_header("content-type", "application/json")
+            .with_body(jwks.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let service = test_service_with_family_jwks(&keycloak.url());
+        let iss = format!("https://auth.example.com/realms/team-{TEAM}");
+        let token = sign_with_kid(token_claims(&iss, DCR_CLIENT, "openid zaru-mcp"), TEAM_KID);
+        let validated = service
+            .validate_token(&token)
+            .await
+            .expect("a held team's connection token verifies");
+        assert_eq!(validated.identity.realm_slug, format!("team-{TEAM}"));
+        team_fetch.assert_async().await;
+    }
 }
