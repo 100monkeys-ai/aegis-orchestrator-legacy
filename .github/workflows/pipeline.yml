@@ -213,7 +213,10 @@ jobs:
           # openssh-server is installed above. With this set, a test that
           # needs sshd fails when it cannot start one, instead of skipping.
           AEGIS_TEST_SSHD: "1"
-        run: cargo test --workspace --locked
+        # --no-fail-fast runs every test binary even after one fails, so a
+        # red run reports every failing test, not only those in the first
+        # binary that fails. A green run takes the same time either way.
+        run: cargo test --workspace --locked --no-fail-fast
 
   doc:
     name: Documentation
