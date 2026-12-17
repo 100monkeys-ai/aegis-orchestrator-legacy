@@ -1111,6 +1111,46 @@ mod tests {
         );
     }
 
+    /// The four built-in judges keep no clock of their own (AEGIS ADR-124,
+    /// Update of 2026-12-17 `update-2026-12-17-bounds-per-alias`, clause 5,
+    /// moving the 300 s ADR-052's Update of 2026-10-04 set): no
+    /// `resources.timeout`, no `llm_timeout_seconds`, and no exemption from
+    /// the two-tries bound, so a judge on a slow model is waited for to its
+    /// alias's bound and never cut off at a written number.
+    #[test]
+    fn the_built_in_judges_keep_no_clock_of_their_own() {
+        use aegis_orchestrator_core::domain::supervisor::TWO_TRIES_EXEMPT;
+
+        const JUDGES: &[&str] = &[
+            "code-quality-judge",
+            "tool-call-policy-judge",
+            "agent-generator-judge",
+            "workflow-generator-judge",
+        ];
+        for judge in JUDGES {
+            let (_, yaml) = BUILTIN_AGENTS
+                .iter()
+                .find(|(name, _)| name == judge)
+                .unwrap_or_else(|| panic!("{judge} is not a built-in agent"));
+            let doc: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            let spec = &doc["spec"];
+            assert!(
+                spec["security"]["resources"]["timeout"].is_null(),
+                "{judge} writes resources.timeout {:?}; its bound follows its alias",
+                spec["security"]["resources"]["timeout"]
+            );
+            assert!(
+                spec["execution"]["llm_timeout_seconds"].is_null(),
+                "{judge} writes llm_timeout_seconds {:?}; its per-call bound is its alias's",
+                spec["execution"]["llm_timeout_seconds"]
+            );
+            assert!(
+                !TWO_TRIES_EXEMPT.iter().any(|(name, _)| name == judge),
+                "{judge} is exempt from the two-tries bound; a judge keeps no clock of its own"
+            );
+        }
+    }
+
     /// The seven agents of the Forge.
     const FORGE_AGENTS: &[&str] = &[
         "requirements-analyst",

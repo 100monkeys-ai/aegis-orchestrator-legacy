@@ -618,6 +618,19 @@ fn volume_spec_seal_backend() {
 // 8. ExecutionStrategy
 // ============================================================================
 
+/// A manifest that writes no `llm_timeout_seconds` leaves its per-call bound
+/// to its model's alias (AEGIS ADR-124, Update of 2026-12-17
+/// `update-2026-12-17-bounds-per-alias`, clause 4): no number is filled in
+/// for it, so the default strategy carries none.
+#[test]
+fn an_unwritten_llm_timeout_seconds_is_left_to_the_alias() {
+    let written = serde_json::to_value(ExecutionStrategy::default()).unwrap();
+    assert!(
+        written.get("llm_timeout_seconds").is_none(),
+        "no per-call bound is filled in for a manifest that writes none: {written}"
+    );
+}
+
 #[test]
 fn execution_strategy_defaults() {
     let es = ExecutionStrategy::default();

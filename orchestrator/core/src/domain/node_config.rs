@@ -4273,88 +4273,88 @@ grpc_port: 50051
             .expect("clustered external bind WITH mTLS must validate");
     }
 
-    // ── llm_selection.llm_attempt_timeout_secs (AEGIS ADR-124, measured Update of 2026-10-01) ──
+    // ── A model call's bounds come from its alias (AEGIS ADR-124, Update of
+    // 2026-12-17 `update-2026-12-17-bounds-per-alias`, clause 1) ──
     //
-    // One model call had no bound of its own: a stalled attempt ended only at
-    // the provider's 408 after about 235 s, leaving about 64 s of a 300 s
-    // judgment for the retry. The key bounds each attempt; it must be a
-    // positive number of seconds and not above the overall budget, which it
-    // could never reach.
+    // One node-wide attempt bound (190 s in production) and one overall
+    // budget (300 s) bounded every alias, so gemma, a thinking model that
+    // needs about 430 s for its full output, was cut on every slow answer.
+    // Each model entry declares its own `attempt_timeout_secs`, and the two
+    // node-wide keys are gone.
 
-    fn manifest_with_llm_selection(yaml: &str) -> NodeConfigManifest {
+    /// A node configuration with one enabled provider whose one model entry
+    /// carries `entry_extra` (YAML lines at the entry's indent).
+    fn manifest_with_model_entry(entry_extra: &str) -> NodeConfigManifest {
+        let provider: LLMProviderConfig = serde_yaml::from_str(&format!(
+            "name: workers-ai\ntype: openai-compatible\nendpoint: \"https://example.invalid/v1\"\n\
+             api_key: \"test-key\"\nenabled: true\nmodels:\n  - alias: \"judge\"\n    \
+             model: \"@cf/google/gemma-4-26b-a4b-it\"\n    capabilities: [\"chat\"]\n    \
+             context_window: 256000\n{entry_extra}"
+        ))
+        .expect("the provider block parses");
         let mut manifest = NodeConfigManifest::default();
-        manifest.spec.llm_selection =
-            serde_yaml::from_str(yaml).expect("the llm_selection block parses");
+        manifest.spec.llm_providers = vec![provider];
         manifest
     }
 
     #[test]
-    fn llm_attempt_timeout_of_zero_is_refused() {
-        let manifest = manifest_with_llm_selection(
-            "llm_overall_timeout_secs: 300\nllm_attempt_timeout_secs: 0\n",
-        );
-        let err = manifest
-            .validate()
-            .expect_err("an attempt timeout of 0 seconds must be refused");
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("llm_attempt_timeout_secs") && msg.contains("positive"),
-            "the refusal must name the key and say it must be positive, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn llm_attempt_timeout_above_the_overall_timeout_is_refused() {
-        let manifest = manifest_with_llm_selection(
-            "llm_overall_timeout_secs: 300\nllm_attempt_timeout_secs: 301\n",
-        );
-        let err = manifest
-            .validate()
-            .expect_err("an attempt timeout above the overall timeout must be refused");
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("llm_attempt_timeout_secs")
-                && msg.contains("301")
-                && msg.contains("llm_overall_timeout_secs")
-                && msg.contains("300"),
-            "the refusal must name both keys and both values, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn llm_attempt_timeout_within_the_overall_timeout_is_accepted() {
-        for attempt in ["190", "300"] {
-            let manifest = manifest_with_llm_selection(&format!(
-                "llm_overall_timeout_secs: 300\nllm_attempt_timeout_secs: {attempt}\n"
-            ));
-            manifest
-                .validate()
-                .unwrap_or_else(|e| panic!("attempt timeout {attempt} of 300 must validate: {e}"));
-            let written = serde_yaml::to_value(&manifest.spec.llm_selection).unwrap();
-            assert_eq!(
-                written
-                    .get("llm_attempt_timeout_secs")
-                    .and_then(|v| v.as_u64()),
-                Some(attempt.parse::<u64>().unwrap()),
-                "the key must be read and written back as configured"
-            );
-        }
-    }
-
-    #[test]
-    fn llm_attempt_timeout_absent_is_no_bound() {
-        let manifest = manifest_with_llm_selection("llm_overall_timeout_secs: 300\n");
-        manifest
-            .validate()
-            .expect("a configuration without the key must validate");
-        for selection in [&manifest.spec.llm_selection, &LLMSelection::default()] {
-            let written = serde_yaml::to_value(selection).unwrap();
+    fn a_node_wide_model_call_bound_is_refused() {
+        for key in [
+            "llm_attempt_timeout_secs: 190\n",
+            "llm_overall_timeout_secs: 300\n",
+        ] {
+            let err = serde_yaml::from_str::<LLMSelection>(&format!("max_retries: 3\n{key}"))
+                .expect_err("a node-wide bound on every alias's model call is not a key");
+            let msg = err.to_string();
+            let name = key.split(':').next().unwrap();
             assert!(
-                written.get("llm_attempt_timeout_secs").is_none(),
-                "absent, the key stays absent (no bound): {written:?}"
+                msg.contains(name),
+                "the refusal must name the key {name}, got: {msg}"
             );
         }
-        assert_eq!(manifest.spec.llm_selection.llm_overall_timeout_secs, 300);
+    }
+
+    #[test]
+    fn a_model_entrys_attempt_bound_is_read_and_written_back() {
+        let manifest = manifest_with_model_entry("    attempt_timeout_secs: 480\n");
+        manifest
+            .validate()
+            .expect("an entry with a positive attempt bound validates");
+        let entry = &manifest.spec.llm_providers[0].models[0];
+        let written = serde_yaml::to_value(entry).unwrap();
+        assert_eq!(
+            written.get("attempt_timeout_secs").and_then(|v| v.as_u64()),
+            Some(480),
+            "the entry's attempt bound is read and written back: {written:?}"
+        );
+    }
+
+    #[test]
+    fn a_model_entrys_attempt_bound_of_zero_is_refused() {
+        let manifest = manifest_with_model_entry("    attempt_timeout_secs: 0\n");
+        let err = manifest
+            .validate()
+            .expect_err("an attempt bound of 0 seconds must be refused");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("attempt_timeout_secs")
+                && msg.contains("judge")
+                && msg.contains("positive"),
+            "the refusal must name the key, the alias and say it must be positive, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn a_model_entry_without_an_attempt_bound_is_not_bounded() {
+        let manifest = manifest_with_model_entry("");
+        manifest
+            .validate()
+            .expect("an entry without an attempt bound validates");
+        let written = serde_yaml::to_value(&manifest.spec.llm_providers[0].models[0]).unwrap();
+        assert!(
+            written.get("attempt_timeout_secs").is_none(),
+            "absent, the key stays absent (no bound): {written:?}"
+        );
         assert_eq!(manifest.spec.llm_selection.max_retries, 3);
     }
 
