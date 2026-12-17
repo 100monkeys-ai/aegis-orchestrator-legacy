@@ -124,6 +124,13 @@ jobs:
           ref: e76d43b4cb89d0479579cc9fcbe6841ed7bf10a6
           path: aegis-proto
 
+      - name: "Disk: at the start"
+        if: always()
+        run: |
+          df -h / /mnt 2>/dev/null || df -h /
+          du -sh aegis-orchestrator/target ~/.cargo ~/.rustup 2>/dev/null || true
+          docker system df 2>/dev/null || true
+
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -146,6 +153,13 @@ jobs:
       # in development mode on the loopback interface, for the Keycloak admin
       # client's tests against the real thing. 26 reads the bootstrap admin
       # from KC_BOOTSTRAP_ADMIN_USERNAME and KC_BOOTSTRAP_ADMIN_PASSWORD.
+      - name: "Disk: after the toolchain and the cache"
+        if: always()
+        run: |
+          df -h / /mnt 2>/dev/null || df -h /
+          du -sh aegis-orchestrator/target ~/.cargo ~/.rustup 2>/dev/null || true
+          docker system df 2>/dev/null || true
+
       - name: Start Keycloak
         run: |
           docker run -d --name aegis-test-keycloak -p 127.0.0.1:18080:8080 \
@@ -198,6 +212,17 @@ jobs:
           fi
           docker build -q -t "${image%@*}" -f aegis-orchestrator/docker/Dockerfile.git aegis-orchestrator/docker
 
+      - name: Build the tests
+        working-directory: aegis-orchestrator
+        run: cargo test --workspace --locked --no-run
+
+      - name: "Disk: after building the tests"
+        if: always()
+        run: |
+          df -h / /mnt 2>/dev/null || df -h /
+          du -sh aegis-orchestrator/target ~/.cargo ~/.rustup 2>/dev/null || true
+          docker system df 2>/dev/null || true
+
       - name: Run tests
         working-directory: aegis-orchestrator
         env:
@@ -214,6 +239,14 @@ jobs:
           # needs sshd fails when it cannot start one, instead of skipping.
           AEGIS_TEST_SSHD: "1"
         run: cargo test --workspace --locked
+
+      - name: "Disk: after the tests"
+        if: always()
+        run: |
+          df -h / /mnt 2>/dev/null || df -h /
+          du -sh aegis-orchestrator/target ~/.cargo ~/.rustup 2>/dev/null || true
+          docker system df 2>/dev/null || true
+          du -sh aegis-orchestrator/target/debug/{deps,build,incremental} 2>/dev/null || true
 
   doc:
     name: Documentation
