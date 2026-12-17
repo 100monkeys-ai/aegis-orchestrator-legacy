@@ -2003,6 +2003,7 @@ impl ExecutionService for ChatSessionJudgeExecutionService {
         _: String,
         _: Option<&crate::domain::iam::UserIdentity>,
     ) -> Result<ExecutionId> {
+        *self.started.lock().unwrap() = Some(tokio::time::Instant::now());
         Ok(ExecutionId::new())
     }
     async fn start_execution_with_id(
