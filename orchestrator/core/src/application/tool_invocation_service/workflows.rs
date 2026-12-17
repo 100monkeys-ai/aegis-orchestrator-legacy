@@ -97,57 +97,6 @@ impl ToolInvocationService {
         }
     }
 
-    pub(super) async fn invoke_aegis_workflow_delete_tool(
-        &self,
-        args: &mut Value,
-        _scope: &crate::domain::iam::TenantScope,
-    ) -> Result<ToolInvocationResult, SealSessionError> {
-        let tenant_id = Self::enforce_tenant_arg(args, _scope)?;
-        let name = args.get("name").and_then(|v| v.as_str()).ok_or_else(|| {
-            SealSessionError::InvalidArguments(
-                "aegis.workflow.delete requires 'name' string".to_string(),
-            )
-        })?;
-
-        let repo = match &self.workflow_repository {
-            Some(repo) => repo,
-            None => {
-                return Ok(ToolInvocationResult::Direct(serde_json::json!({
-                    "tool": "aegis.workflow.delete",
-                    "error": "Workflow repository not configured"
-                })));
-            }
-        };
-
-        // Find by name or ID
-        let workflow_id = match repo.find_by_name_for_tenant(&tenant_id, name).await {
-            Ok(Some(w)) => w.id,
-            _ => {
-                if let Ok(uuid) = uuid::Uuid::parse_str(name) {
-                    crate::domain::workflow::WorkflowId(uuid)
-                } else {
-                    return Ok(ToolInvocationResult::Direct(serde_json::json!({
-                        "tool": "aegis.workflow.delete",
-                        "error": "Workflow not found"
-                    })));
-                }
-            }
-        };
-
-        match repo.delete_for_tenant(&tenant_id, workflow_id).await {
-            Ok(_) => Ok(ToolInvocationResult::Direct(serde_json::json!({
-                "tool": "aegis.workflow.delete",
-                "deleted": true,
-                "workflow_id": workflow_id.0.to_string()
-            }))),
-            Err(e) => Ok(ToolInvocationResult::Direct(serde_json::json!({
-                "tool": "aegis.workflow.delete",
-                "deleted": false,
-                "error": format!("Failed to delete workflow: {e}")
-            }))),
-        }
-    }
-
     pub(super) async fn invoke_aegis_workflow_validate_tool(
         &self,
         args: &Value,
@@ -1427,10 +1376,7 @@ impl ToolInvocationService {
             _ => {
                 if let Ok(uuid) = uuid::Uuid::parse_str(name) {
                     match repo
-                        .find_by_id_for_tenant(
-                            &tenant_id,
-                            crate::domain::workflow::WorkflowId(uuid),
-                        )
+                        .find_by_id_visible(&tenant_id, crate::domain::workflow::WorkflowId(uuid))
                         .await
                     {
                         Ok(Some(w)) => w,
@@ -1817,6 +1763,22 @@ impl ToolInvocationService {
             .map(AgentId)
             .unwrap_or_default();
 
+        // Each judge is waited for as long as its own manifest bounds its
+        // execution (`spec.security.resources.timeout`, the supervisor's
+        // default when it gives none): the supervisor ends a judge there, so
+        // no judge is called timed out while it may still answer.
+        let mut judge_bound_seconds = 0;
+        for (judge_id, _) in &judges {
+            let judge = self
+                .agent_lifecycle
+                .get_agent_visible(tenant_id, *judge_id)
+                .await
+                .map_err(|e| {
+                    SealSessionError::NotFound(format!("Judge agent '{judge_id}' not found: {e}"))
+                })?;
+            judge_bound_seconds = judge_bound_seconds.max(judge.manifest.execution_bound_seconds());
+        }
+
         // A judge that fails is the manifest's semantic validation failing,
         // answered in the words the judges' failure gives.
         let semantic_consensus = match validation_service
@@ -1834,7 +1796,7 @@ impl ToolInvocationService {
                     min_judges_required: 1,
                     confidence_weighting: Some(ConfidenceWeighting::default()),
                 }),
-                90,
+                judge_bound_seconds,
                 500,
                 tenant_id,
                 &crate::application::validation_service::JudgeAttribution::workflow_step(Some(run)),
@@ -2798,6 +2760,47 @@ mod workflow_run_tests {
         }
     }
 
+    /// A global built-in workflow, `transcribe-audio` as its template
+    /// reads, saved under the system tenant as the daemon's boot saves it.
+    async fn with_the_transcribe_audio_built_in(h: &Harness) -> Workflow {
+        let mut workflow =
+            WorkflowParser::parse_yaml(TRANSCRIBE_AUDIO).expect("the template parses");
+        workflow.scope = crate::domain::workflow::WorkflowScope::Global;
+        crate::domain::repository::WorkflowRepository::save_for_tenant(
+            h.workflow_repository.as_ref(),
+            &TenantId::system(),
+            &workflow,
+        )
+        .await
+        .unwrap();
+        workflow
+    }
+
+    async fn export(h: &Harness, name: &str) -> Value {
+        direct(
+            h.service
+                .invoke_aegis_workflow_export_tool(&mut json!({ "name": name }), &scope(OWNER))
+                .await
+                .expect("aegis.workflow.export answers"),
+        )
+    }
+
+    /// A built-in workflow aegis.workflow.list lists is exported by name
+    /// and by id: the export resolves over the set the caller sees.
+    #[tokio::test]
+    async fn a_built_in_workflow_is_exported_by_name_and_by_id() {
+        let h = harness();
+        let workflow = with_the_transcribe_audio_built_in(&h).await;
+        let mut complaints = Vec::new();
+        for name in [workflow.metadata.name.clone(), workflow.id.0.to_string()] {
+            let answer = export(&h, &name).await;
+            if answer.get("name").and_then(Value::as_str) != Some(workflow.metadata.name.as_str()) {
+                complaints.push(format!("export of {name} answered {answer}"));
+            }
+        }
+        assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+
     /// W49b (3): a run `aegis.workflow.run` starts with a `goal_id` is bound
     /// to that goal, as `aegis.workflow.generate` binds its run, so the
     /// goal's cancel reaches it.
@@ -3057,5 +3060,149 @@ mod scope_requester_tests {
             aegis_role: AegisRole::Admin,
         });
         assert!(escalated.is_operator());
+    }
+}
+
+impl ToolInvocationService {
+    /// `aegis.workflow.archive` and `aegis.workflow.unarchive` (AEGIS
+    /// ADR-148 A2): one of the tenant's workflow versions leaves its lists,
+    /// or comes back. Nothing is deleted; a built-in's status is set by its
+    /// deploy.
+    pub(super) async fn invoke_aegis_workflow_archive_tool(
+        &self,
+        tool_name: &str,
+        args: &mut Value,
+        scope: &crate::domain::iam::TenantScope,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        use crate::domain::repository::{StatusChange, BUILTIN_STATUS_REFUSAL};
+        use crate::domain::workflow::WorkflowStatus;
+
+        let tenant_id = Self::enforce_tenant_arg(args, scope)?;
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                SealSessionError::InvalidArguments(format!("{tool_name} requires 'name' string"))
+            })?;
+        let version = args
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let Some(repo) = &self.workflow_repository else {
+            return Ok(ToolInvocationResult::Direct(serde_json::json!({
+                "tool": tool_name,
+                "changed": false,
+                "error": "Workflow repository not configured"
+            })));
+        };
+        let status = if tool_name == "aegis.workflow.archive" {
+            WorkflowStatus::Archived
+        } else {
+            WorkflowStatus::Active
+        };
+        let answer = match repo
+            .change_status(&tenant_id, &name, version.as_deref(), status)
+            .await
+        {
+            Ok(StatusChange::Changed(workflow)) => serde_json::json!({
+                "tool": tool_name,
+                "changed": true,
+                "id": workflow.id.0.to_string(),
+                "name": workflow.metadata.name,
+                "version": workflow.metadata.version,
+                "status": workflow.status.as_db_str(),
+            }),
+            Ok(StatusChange::NotFound) => serde_json::json!({
+                "tool": tool_name,
+                "changed": false,
+                "error": format!("workflow '{name}' not found"),
+            }),
+            Ok(StatusChange::Global) => serde_json::json!({
+                "tool": tool_name,
+                "changed": false,
+                "error": BUILTIN_STATUS_REFUSAL,
+            }),
+            Ok(StatusChange::Ambiguous { name, versions }) => serde_json::json!({
+                "tool": tool_name,
+                "changed": false,
+                "error": StatusChange::<()>::ambiguous_sentence(&name, versions),
+            }),
+            Err(e) => serde_json::json!({
+                "tool": tool_name,
+                "changed": false,
+                "error": e.to_string(),
+            }),
+        };
+        Ok(ToolInvocationResult::Direct(answer))
+    }
+
+    /// `aegis.workflow.versions`: every version of the tenant's workflow
+    /// of that name, newest first, each with its status and scope (AEGIS
+    /// ADR-148).
+    pub(super) async fn invoke_aegis_workflow_versions_tool(
+        &self,
+        args: &mut Value,
+        scope: &crate::domain::iam::TenantScope,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        let tenant_id = Self::enforce_tenant_arg(args, scope)?;
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                SealSessionError::InvalidArguments(
+                    "aegis.workflow.versions requires 'name' string".to_string(),
+                )
+            })?;
+        let Some(repo) = &self.workflow_repository else {
+            return Ok(ToolInvocationResult::Direct(serde_json::json!({
+                "tool": "aegis.workflow.versions",
+                "error": "Workflow repository not configured"
+            })));
+        };
+        // The tenant's rows of the name and, for a tenant other than the
+        // system's, the built-in's global rows, any status.
+        let rows = async {
+            let mut rows = repo.list_by_name_for_tenant(&tenant_id, &name).await?;
+            if !tenant_id.is_system() {
+                rows.extend(
+                    repo.list_by_name_for_tenant(&TenantId::system(), &name)
+                        .await?
+                        .into_iter()
+                        .filter(|w| w.scope == crate::domain::workflow::WorkflowScope::Global),
+                );
+            }
+            Ok::<_, crate::domain::repository::RepositoryError>(rows)
+        }
+        .await;
+        let answer = match rows {
+            Ok(mut rows) => {
+                rows.sort_by_key(|w| std::cmp::Reverse(w.created_at));
+                let versions: Vec<Value> = rows
+                    .iter()
+                    .map(|workflow| {
+                        serde_json::json!({
+                            "id": workflow.id.0.to_string(),
+                            "version": workflow.metadata.version,
+                            "status": workflow.status.as_db_str(),
+                            "scope": workflow.scope.to_string(),
+                            "created_at": workflow.created_at.to_rfc3339(),
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "tool": "aegis.workflow.versions",
+                    "name": name,
+                    "count": versions.len(),
+                    "versions": versions,
+                })
+            }
+            Err(e) => serde_json::json!({
+                "tool": "aegis.workflow.versions",
+                "error": e.to_string(),
+            }),
+        };
+        Ok(ToolInvocationResult::Direct(answer))
     }
 }

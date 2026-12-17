@@ -1068,6 +1068,27 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             // YAML-load path.
             let svc = StandardIamService::new(&resolved_iam, event_bus.clone())
                 .map_err(|e| anyhow::anyhow!("IAM service initialization failed: {e}"))?;
+            // A tenant-* or team-* realm's slug is checked against the
+            // tenants and teams held here before its keys are fetched (Zaru
+            // ADR-0088 Q4). With no database, every family realm's token is
+            // refused.
+            let svc = match db_pool.as_ref() {
+                Some(pool) => svc.with_family_directory(Arc::new(
+                    aegis_orchestrator_core::infrastructure::iam::RepositoryRealmFamilyDirectory::new(
+                        Arc::new(
+                            aegis_orchestrator_core::infrastructure::repositories::postgres_tenant::PostgresTenantRepository::new(
+                                pool.clone(),
+                            ),
+                        ),
+                        Arc::new(
+                            aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(
+                                pool.clone(),
+                            ),
+                        ),
+                    ),
+                )),
+                None => svc,
+            };
             Some(Arc::new(svc) as Arc<dyn IdentityProvider>)
         }
         None => None,
@@ -2687,6 +2708,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             validation_service.clone(),
         )
         .with_workflow_repository(workflow_repo.clone())
+        .with_agent_repository(agent_repo.clone())
         .with_global_scope_audit(global_scope_audit.clone())
         .with_workflow_execution_repo(workflow_execution_repo.clone())
         .with_workflow_execution(start_workflow_execution_use_case.clone())
@@ -3095,6 +3117,49 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     tool_invocation_service_builder = tool_invocation_service_builder
         .with_tool_approvals(tool_approval_service)
         .with_secret_writes(secret_writes);
+    // AEGIS ADR-164 W1, W2: the workspace's workload identity registry, in
+    // PostgreSQL; a node without a database has none. A trusted issuer's
+    // audience names the deployment's API origin, `spec.workload_identity`.
+    if let Some(pool) = db_pool.as_ref() {
+        let api_origin = match config.spec.workload_identity.api_origin.as_deref() {
+            Some(raw) => {
+                let origin = resolve_env_value(raw)
+                    .context("spec.workload_identity.api_origin could not be resolved")?;
+                aegis_orchestrator_core::domain::workload_identity::validate_api_origin(&origin)
+                    .map_err(|e| anyhow::anyhow!("spec.workload_identity.api_origin: {e}"))?;
+                Some(origin)
+            }
+            None => {
+                tracing::warn!(
+                    "spec.workload_identity.api_origin is not set: no workspace can trust an OIDC issuer"
+                );
+                None
+            }
+        };
+        tool_invocation_service_builder = tool_invocation_service_builder.with_workload_identity(
+            Arc::new(
+                aegis_orchestrator_core::application::workload_identity_service::WorkloadIdentityService::new(
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::repositories::postgres_workload_identity::PostgresWorkloadIdentityRepository::new(pool.clone()),
+                    ),
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::repositories::postgres_profile::PostgresProfileRepository::new(pool.clone()),
+                    ),
+                    Arc::new(
+                        aegis_orchestrator_core::application::workload_identity_service::MembershipTeamManagers {
+                            teams: Arc::new(
+                                aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(pool.clone()),
+                            ),
+                            memberships: Arc::new(
+                                aegis_orchestrator_core::infrastructure::repositories::PgMembershipRepository::new(pool.clone()),
+                            ),
+                        },
+                    ),
+                    api_origin,
+                ),
+            ),
+        );
+    }
 
     // Keycloak Admin client — shared between TenantProvisioningService, the
     // colony handlers and the operator escalation's role lookup. Built before
@@ -3600,6 +3665,11 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             ),
         ) as Arc<dyn aegis_orchestrator_core::domain::team::MembershipRepository>
     });
+    // A schedule in a team's workspace acts only while its owner is an
+    // active member of the team (AEGIS ADR-139).
+    if let (Some(teams), Some(memberships)) = (team_repo_opt.clone(), membership_repo_opt.clone()) {
+        schedule_service.set_teams(teams, memberships);
+    }
 
     // Effective tier service (ADR-111 Phase 3). Constructed BEFORE TeamService
     // so membership transitions (accept_invitation / revoke_membership) can
@@ -5476,7 +5546,7 @@ fn share_llm_registry<L>(
 // list_stimuli_handler, get_stimulus_handler, list_security_incidents_handler,
 // list_storage_violations_handler, dashboard_summary_handler moved to handlers/observability.rs
 // deploy_agent_handler, execute_agent_handler, stream_agent_events_handler,
-// list_agents_handler, delete_agent_handler, get_agent_handler, lookup_agent_handler moved to handlers/agents.rs
+// list_agents_handler, get_agent_handler, lookup_agent_handler moved to handlers/agents.rs
 
 // dispatch_gateway_handler moved to handlers/dispatch.rs
 
