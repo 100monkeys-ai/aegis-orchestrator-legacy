@@ -214,6 +214,9 @@ impl AegisCatalogue {
             || tool == "aegis.git.land"
             || tool == "aegis.git.push"
             || tool.starts_with("aegis.system.")
+            // Throwaway red for #615: the guard #615 removes, restored.
+            || tool == "aegis.edge.fleet.invoke"
+            || tool == "aegis.edge.fleet.cancel"
     }
 }
 
