@@ -98,6 +98,8 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-22.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     # A throwaway PostgreSQL for the tests that need a real database. The
     # major version is production's. Each such test makes its own database
     # on it and drops it at the end.
@@ -213,7 +215,7 @@ jobs:
           # openssh-server is installed above. With this set, a test that
           # needs sshd fails when it cannot start one, instead of skipping.
           AEGIS_TEST_SSHD: "1"
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   doc:
     name: Documentation
