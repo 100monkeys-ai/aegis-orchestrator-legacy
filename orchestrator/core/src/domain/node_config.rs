@@ -4331,18 +4331,55 @@ grpc_port: 50051
         );
     }
 
+    /// An unbounded model call is how a run hangs forever: a chat model
+    /// entry without its attempt bound is refused when the configuration
+    /// loads, naming the alias and the key.
     #[test]
-    fn a_model_entry_without_an_attempt_bound_is_not_bounded() {
+    fn a_model_entry_without_an_attempt_bound_is_refused() {
         let manifest = manifest_with_model_entry("");
-        manifest
+        let err = manifest
             .validate()
-            .expect("an entry without an attempt bound validates");
-        let written = serde_yaml::to_value(&manifest.spec.llm_providers[0].models[0]).unwrap();
+            .expect_err("a model entry with no attempt bound must be refused");
+        let msg = format!("{err}");
         assert!(
-            written.get("attempt_timeout_secs").is_none(),
-            "absent, the key stays absent (no bound): {written:?}"
+            msg.contains("attempt_timeout_secs")
+                && msg.contains("judge")
+                && msg.contains("required"),
+            "the refusal must name the key, the alias and say it is required, got: {msg}"
         );
-        assert_eq!(manifest.spec.llm_selection.max_retries, 3);
+    }
+
+    /// An image generation entry's calls never pass through the registry's
+    /// attempt bound (the image adapter bounds each request itself), so the
+    /// key on it would be read by nothing and is refused; without it the
+    /// entry validates.
+    #[test]
+    fn an_image_generation_entry_takes_no_attempt_bound() {
+        let image_entry = |extra: &str| {
+            let provider: LLMProviderConfig = serde_yaml::from_str(&format!(
+                "name: workers-ai\ntype: openai-compatible\nendpoint: \"https://example.invalid/v1\"\n\
+                 api_key: \"test-key\"\nenabled: true\nmodels:\n  - alias: \"image\"\n    \
+                 model: \"@cf/black-forest-labs/flux-1-schnell\"\n    \
+                 capabilities: [\"image_generation\"]\n    context_window: 0\n{extra}"
+            ))
+            .expect("the provider block parses");
+            let mut manifest = NodeConfigManifest::default();
+            manifest.spec.llm_providers = vec![provider];
+            manifest
+        };
+        image_entry("")
+            .validate()
+            .expect("an image generation entry without an attempt bound validates");
+        let err = image_entry("    attempt_timeout_secs: 190\n")
+            .validate()
+            .expect_err("an attempt bound nothing reads must be refused");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("attempt_timeout_secs")
+                && msg.contains("image")
+                && msg.contains("image_generation"),
+            "the refusal must name the key, the alias and why, got: {msg}"
+        );
     }
 
     /// A capability entry carries `requires_approval` (AEGIS ADR-126 D1);

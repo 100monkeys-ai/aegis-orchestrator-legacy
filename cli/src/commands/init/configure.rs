@@ -1856,6 +1856,57 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("; "));
     }
 
+    /// A model call is bounded by its alias's `attempt_timeout_secs`, which
+    /// every chat model entry must carry or the node refuses to start: every
+    /// model entry `aegis init` renders carries a positive bound, and every
+    /// rendered `llm_providers` block validates.
+    #[test]
+    fn every_rendered_model_entry_carries_its_attempt_bound() {
+        let wizard = ConfigWizard::new(true, PathBuf::from("/tmp"), None);
+        let mut failures = Vec::new();
+        for (llm, extras) in [
+            (LlmChoice::Ollama, false),
+            (LlmChoice::OpenAI, false),
+            (LlmChoice::Anthropic, false),
+            (LlmChoice::Gemini, false),
+            (LlmChoice::OpenAICompatible, false),
+            (LlmChoice::OpenAI, true),
+        ] {
+            let label = format!("{llm:?} (extras {extras})");
+            let components = SelectedComponents {
+                temporal: false,
+                storage: false,
+                seal_gateway: false,
+                ollama_llm: false,
+                observability: false,
+                llm,
+            };
+            let rendered =
+                wizard.render_aegis_config(&alias_test_config(extras), &components, "test-tag");
+            let doc: serde_yaml::Value =
+                serde_yaml::from_str(&rendered).expect("rendered configuration parses");
+            let mut manifest =
+                aegis_orchestrator_core::domain::node_config::NodeConfigManifest::default();
+            manifest.spec.llm_providers =
+                serde_yaml::from_value(doc["spec"]["llm_providers"].clone())
+                    .expect("the rendered llm_providers parse");
+            for provider in &manifest.spec.llm_providers {
+                for model in &provider.models {
+                    if !matches!(model.attempt_timeout_secs, Some(secs) if secs > 0) {
+                        failures.push(format!(
+                            "{label}: {}/{} has attempt_timeout_secs {:?}",
+                            provider.name, model.alias, model.attempt_timeout_secs
+                        ));
+                    }
+                }
+            }
+            if let Err(e) = manifest.validate() {
+                failures.push(format!("{label}: llm_providers refused: {e}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("; "));
+    }
+
     /// Build a `NodeConfig` whose every credential field is set to a
     /// known sentinel string, then assert that `format!("{:?}", cfg)`
     /// does NOT contain the sentinel. This is the regression for
