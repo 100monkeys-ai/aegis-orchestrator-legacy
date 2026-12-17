@@ -1,4 +1,4 @@
--- Migration 091: a git repository binding's note.
+-- Migration 098: a git repository binding's note.
 --
 -- What a binding is for, in its owner's words; its label stays the
 -- directory it mounts at. Optional, so every existing binding is kept as

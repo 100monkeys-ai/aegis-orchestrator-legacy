@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! MCP clients connected to Zaru by OAuth through Keycloak (Zaru ADR-0088
 //! O5, O6, O7; migration 076), and the CLI's browser sign-ins among them
-//! (migration 092, security-audits/018).
+//! (migration 099, security-audits/018).
 //!
 //! Routes:
 //!   GET    /v1/mcp-connections               — the person's connections

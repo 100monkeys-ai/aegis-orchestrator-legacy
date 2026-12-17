@@ -15,7 +15,7 @@ use sqlx::{Executor, Row};
 use uuid::Uuid;
 
 const MIGRATION_076: &str = include_str!("../../../cli/migrations/076_mcp_connections.sql");
-const MIGRATION_092: &str = include_str!("../../../cli/migrations/092_connection_notes.sql");
+const MIGRATION_099: &str = include_str!("../../../cli/migrations/099_connection_notes.sql");
 
 async fn pool_in_fresh_schema(url: &str) -> PgPool {
     let schema = format!("connnotes_{}", Uuid::new_v4().simple());
@@ -81,8 +81,8 @@ async fn migration_092_notes_every_connection_and_keeps_cli_sessions_apart() {
     .await
     .expect("a connection made before 092");
 
-    pool.execute(MIGRATION_092).await.expect("092");
-    pool.execute(MIGRATION_092).await.expect("092 again");
+    pool.execute(MIGRATION_099).await.expect("099");
+    pool.execute(MIGRATION_099).await.expect("099 again");
 
     let row =
         sqlx::query("SELECT note, kind, workspace_tenant_id FROM mcp_connections WHERE id = $1")

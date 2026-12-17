@@ -1,4 +1,4 @@
--- Migration 092: every connected client says what it is for, and the CLI's sign-ins are
+-- Migration 099: every connected client says what it is for, and the CLI's sign-ins are
 -- among them (security-audits/018).
 --
 -- `note` is required. A connection made before this migration keeps its row

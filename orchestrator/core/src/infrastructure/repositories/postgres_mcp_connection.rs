@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 //! PostgreSQL repository for MCP clients connected to Zaru by OAuth (Zaru
 //! ADR-0088 O6; migration 076), and the CLI's browser sign-ins among them
-//! (migration 092, security-audits/018).
+//! (migration 099, security-audits/018).
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
