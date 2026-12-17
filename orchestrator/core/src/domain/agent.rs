@@ -622,8 +622,7 @@ pub struct ExecutionStrategy {
     /// The bound on one of this agent's model calls, in seconds. Unwritten,
     /// the call is bounded by its model alias's `attempt_timeout_secs`, read
     /// from the node's configuration when the call is made, never by a number
-    /// filled in here (AEGIS ADR-124, Update of 2026-12-17
-    /// `update-2026-12-17-bounds-per-alias`, clause 4).
+    /// filled in here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_timeout_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
