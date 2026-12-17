@@ -2686,6 +2686,7 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
             validation_service.clone(),
         )
         .with_workflow_repository(workflow_repo.clone())
+        .with_agent_repository(agent_repo.clone())
         .with_global_scope_audit(global_scope_audit.clone())
         .with_workflow_execution_repo(workflow_execution_repo.clone())
         .with_workflow_execution(start_workflow_execution_use_case.clone())

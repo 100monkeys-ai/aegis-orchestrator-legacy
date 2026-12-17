@@ -241,6 +241,10 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.agent.archive", "Archives one of your agents' versions: it leaves your lists and can no longer start, and nothing is deleted.").skip_judge(),
     BuiltinToolDefinition::new("aegis.agent.unarchive", "Unarchives one of your agents' archived versions, so it is listed and starts again.").skip_judge(),
     BuiltinToolDefinition::new("aegis.agent.versions", "Lists every version of an agent by name, each with its status (active or archived) and scope.").read_only().skip_judge(),
+    // AEGIS ADR-148, Update of 2026-12-16; security-audits/020: an agent's
+    // scope changes to or from global by an operator alone.
+    BuiltinToolDefinition::new("aegis.agent.promote", "Promotes one of your agents to global scope, where every tenant can run it. Only an operator may."),
+    BuiltinToolDefinition::new("aegis.agent.demote", "Demotes a global agent to tenant scope. Only an operator may."),
     BuiltinToolDefinition::new("aegis.workflow.create", "Performs strict deterministic and semantic workflow validation, then registers on pass.").skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.list", "Lists currently registered workflows and metadata.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.validate", "Validate a workflow manifest against the schema.").read_only().skip_judge(),
@@ -253,8 +257,8 @@ const BUILTIN_TOOL_DEFINITIONS: &[BuiltinToolDefinition] = &[
     BuiltinToolDefinition::new("aegis.workflow.cancel", "Cancel one running workflow execution by its id. The person's goal stays open, so you can start the corrected run next. To end the whole request, call aegis.goal.cancel.").skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.signal", "Send human input response to a paused workflow execution.").skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.remove", "Remove a workflow execution record.").skip_judge(),
-    BuiltinToolDefinition::new("aegis.workflow.promote", "Promote a workflow from user scope to tenant scope."),
-    BuiltinToolDefinition::new("aegis.workflow.demote", "Demote a workflow from tenant scope to user scope."),
+    BuiltinToolDefinition::new("aegis.workflow.promote", "Promotes one of your workflows to global scope, where every tenant can run it. Only an operator may."),
+    BuiltinToolDefinition::new("aegis.workflow.demote", "Demotes a global workflow to tenant scope. Only an operator may."),
     BuiltinToolDefinition::new("aegis.workflow.executions.list", "Lists workflow executions, optionally filtered.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.executions.get", "Returns details of a specific workflow execution.").read_only().skip_judge(),
     BuiltinToolDefinition::new("aegis.workflow.status", "Returns current status of a workflow execution.").read_only().skip_judge(),
@@ -528,6 +532,8 @@ impl ToolRouter {
             "aegis.agent.versions" => Self::schema_versions("agent"),
             "aegis.workflow.versions" => Self::schema_versions("workflow"),
             "aegis.workflow.demote" => Self::schema_aegis_workflow_demote(),
+            "aegis.agent.promote" => Self::schema_scope_change("agent", "promote", "global"),
+            "aegis.agent.demote" => Self::schema_scope_change("agent", "demote", "tenant"),
             "aegis.execute.intent" => Self::schema_aegis_execute_intent(),
             "aegis.execute.status" => Self::schema_aegis_execute_status(),
             "aegis.execute.wait" => Self::schema_aegis_execute_wait(),
@@ -2195,6 +2201,29 @@ impl ToolRouter {
         })
     }
 
+    /// JSON schema for `aegis.agent.promote` and `aegis.agent.demote`.
+    fn schema_scope_change(kind: &str, verb: &str, default_scope: &str) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": format!("The {kind}'s name or ID to {verb}.")
+                },
+                "target_scope": {
+                    "type": "string",
+                    "enum": ["tenant", "global"],
+                    "description": format!("Target scope (default: {default_scope}).")
+                },
+                "tenant_id": {
+                    "type": "string",
+                    "description": "Optional tenant identifier. Defaults to the local tenant."
+                }
+            },
+            "required": ["name"]
+        })
+    }
+
     /// JSON schema for the `aegis.workflow.promote` builtin tool.
     fn schema_aegis_workflow_promote() -> Value {
         json!({
@@ -2229,7 +2258,7 @@ impl ToolRouter {
                 },
                 "target_scope": {
                     "type": "string",
-                    "enum": ["tenant", "user"],
+                    "enum": ["tenant", "global"],
                     "description": "Target scope (default: tenant)."
                 },
                 "tenant_id": {

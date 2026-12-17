@@ -53,7 +53,7 @@ pub enum WorkflowCommand {
         #[arg(long, short = 'f')]
         force: bool,
 
-        /// Workflow visibility scope (user, tenant, global). Default: tenant.
+        /// Workflow visibility scope (tenant, global). Default: tenant.
         #[arg(long, value_name = "SCOPE")]
         scope: Option<String>,
     },
@@ -103,11 +103,11 @@ pub enum WorkflowCommand {
         #[arg(long = "label", value_name = "KEY=VALUE")]
         labels: Vec<String>,
 
-        /// Filter by scope (global, tenant, user)
+        /// Filter by scope (global, tenant)
         #[arg(long, value_name = "SCOPE")]
         scope: Option<String>,
 
-        /// Show all visible workflows (user + tenant + global)
+        /// Show all visible workflows (tenant + global)
         #[arg(long)]
         visible: bool,
     },
@@ -232,7 +232,7 @@ pub enum WorkflowCommand {
         #[arg(value_name = "NAME_OR_ID")]
         name_or_id: String,
 
-        /// Target scope to demote to (tenant, user)
+        /// Target scope to demote to (tenant)
         #[arg(long, value_name = "SCOPE")]
         to: String,
     },

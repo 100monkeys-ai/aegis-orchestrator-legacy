@@ -3988,6 +3988,16 @@ impl ToolInvocationService {
                 self.invoke_aegis_agent_versions_tool(args, tenant_scope)
                     .await,
             ),
+            "aegis.agent.promote" | "aegis.agent.demote" => Some(
+                self.invoke_aegis_agent_scope_tool(
+                    tool_name,
+                    args,
+                    caller_identity,
+                    security_context,
+                    tenant_scope,
+                )
+                .await,
+            ),
             "aegis.agent.generate" => Some(
                 self.invoke_aegis_agent_generate_tool(
                     args,

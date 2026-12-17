@@ -75,6 +75,29 @@ pub enum AgentCommand {
         version: Option<String>,
     },
 
+    /// Promote an agent to global scope, where every tenant can run it.
+    /// Only an operator may.
+    Promote {
+        /// Agent name or ID
+        #[arg(value_name = "AGENT")]
+        name: String,
+
+        /// Target scope
+        #[arg(long, value_name = "SCOPE", default_value = "global")]
+        to: String,
+    },
+
+    /// Demote a global agent to tenant scope. Only an operator may.
+    Demote {
+        /// Agent name or ID
+        #[arg(value_name = "AGENT")]
+        name: String,
+
+        /// Target scope
+        #[arg(long, value_name = "SCOPE", default_value = "tenant")]
+        to: String,
+    },
+
     /// List every version of an agent, with its status and scope
     Versions {
         /// Agent name
@@ -183,6 +206,9 @@ pub async fn handle_command(
             set_agent_status(name, version, "active", client, output_format).await
         }
         AgentCommand::Versions { name } => agent_versions(name, client, output_format).await,
+        AgentCommand::Promote { name, to } | AgentCommand::Demote { name, to } => {
+            change_agent_scope(name, to, client, output_format).await
+        }
         AgentCommand::Logs {
             agent_id,
             follow,
@@ -326,6 +352,28 @@ async fn set_agent_status(
         "unarchived"
     };
     println!("{}", format!("✓ Agent {name} {version} {verb}").green());
+    Ok(())
+}
+
+async fn change_agent_scope(
+    name: String,
+    to: String,
+    client: DaemonClient,
+    output_format: OutputFormat,
+) -> Result<()> {
+    let agent_id = if let Ok(uuid) = Uuid::parse_str(&name) {
+        uuid
+    } else {
+        match client.lookup_agent(&name).await? {
+            Some(id) => id,
+            None => anyhow::bail!("Agent '{name}' not found"),
+        }
+    };
+    let changed = client.change_agent_scope(agent_id, &to).await?;
+    if output_format.is_structured() {
+        return render_serialized(output_format, &changed);
+    }
+    println!("{}", format!("✓ Agent {name} is now {to}-scoped").green());
     Ok(())
 }
 

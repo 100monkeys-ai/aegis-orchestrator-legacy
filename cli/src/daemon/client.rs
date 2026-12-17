@@ -1311,6 +1311,30 @@ impl DaemonClient {
     }
 
     /// Change workflow scope (promote/demote).
+    /// Change an agent's scope to `target_scope` (`global` or `tenant`),
+    /// an operator's alone.
+    pub async fn change_agent_scope(
+        &self,
+        agent_id: Uuid,
+        target_scope: &str,
+    ) -> Result<serde_json::Value> {
+        let url = format!("{}/v1/agents/{agent_id}/scope", self.base_url);
+        let response = self
+            .request(reqwest::Method::POST, &url)
+            .json(&serde_json::json!({ "target_scope": target_scope }))
+            .send()
+            .await
+            .context("Failed to change agent scope")?;
+        if !response.status().is_success() {
+            let error_text = response.text().await.unwrap_or_default();
+            anyhow::bail!("Failed to change agent scope: {error_text}");
+        }
+        response
+            .json()
+            .await
+            .context("Failed to parse scope change response")
+    }
+
     pub async fn change_workflow_scope(
         &self,
         name_or_id: &str,
