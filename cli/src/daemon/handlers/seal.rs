@@ -1931,10 +1931,16 @@ pub(crate) async fn seal_jwks_handler(State(state): State<Arc<AppState>>) -> imp
 
 /// Red proof for workload sessions (ADR-164 P4). Attest on today's main
 /// accepts an `aegis_` key and does not accept an exchanged machine token.
+/// The source under test stops at this module: the needles below are named
+/// here, and a search of the whole file would match itself.
 #[cfg(test)]
 mod workload_session_red {
     fn attest_source() -> &'static str {
-        include_str!("seal.rs")
+        let src = include_str!("seal.rs");
+        let cut = src
+            .find("mod workload_session_red")
+            .expect("the red module names itself");
+        &src[..cut]
     }
 
     #[test]
