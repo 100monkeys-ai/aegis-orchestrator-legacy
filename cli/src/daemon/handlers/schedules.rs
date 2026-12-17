@@ -742,6 +742,27 @@ mod tests {
             .to_string()
     }
 
+    /// A schedule's answer names the workspace it belongs to and runs in,
+    /// so a page can show it whichever workspace the person stands in.
+    #[tokio::test]
+    async fn a_schedule_is_answered_with_the_workspace_it_belongs_to() {
+        let f = fixture().await;
+        let id = create(&f).await;
+        let (status, body) = send(
+            &f.base,
+            &Method::GET,
+            &format!("/v1/schedules/{id}"),
+            &None,
+            Some("owner"),
+        )
+        .await;
+        assert_eq!(
+            (status, body["schedule"]["tenant_id"].clone()),
+            (200, json!(owner_tenant())),
+            "a schedule was not answered with its workspace: {body}"
+        );
+    }
+
     /// N10: the owner makes, reads, pauses, resumes and deletes; each
     /// answer carries `next_run_at` and `last_run`.
     #[tokio::test]

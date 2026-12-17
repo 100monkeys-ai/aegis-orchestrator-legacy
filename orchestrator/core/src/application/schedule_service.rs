@@ -132,6 +132,12 @@ pub struct ScheduleService {
     /// outside its profiles (AEGIS ADR-140 D10, relaxed by the Updates,
     /// 2026-12-13). Unset on a node without profiles.
     profiles: std::sync::OnceLock<Arc<dyn crate::application::profile_service::RunProfiles>>,
+    /// The teams and their members, read when a schedule in a team's
+    /// workspace is about to act. Unset on a node without teams.
+    teams: std::sync::OnceLock<(
+        Arc<dyn crate::domain::team::TeamRepository>,
+        Arc<dyn crate::domain::team::MembershipRepository>,
+    )>,
 }
 
 fn engine_spec(schedule: &Schedule) -> TemporalScheduleSpec {
@@ -160,7 +166,18 @@ impl ScheduleService {
             runs,
             person_tiers: None,
             profiles: std::sync::OnceLock::new(),
+            teams: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Read the teams and their members, as a node wires them after the
+    /// schedule service is built; a second call keeps the first.
+    pub fn set_teams(
+        &self,
+        teams: Arc<dyn crate::domain::team::TeamRepository>,
+        memberships: Arc<dyn crate::domain::team::MembershipRepository>,
+    ) {
+        let _ = self.teams.set((teams, memberships));
     }
 
     /// Read the owner's profiles when a schedule names its own connections
