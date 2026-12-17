@@ -1316,6 +1316,42 @@ impl StandardExecutionService {
         Ok(workflow_execution.and_then(|w| w.initiating_user_sub))
     }
 
+    /// The kind of identity an agent execution acts as (AEGIS
+    /// security-audits/015): the caller's when the caller is a person; when
+    /// it is a service account starting an agent state of the workflow
+    /// execution named by `workflow_execution_id` in the same tenant, the
+    /// kind that workflow's starter was recorded as; a service account
+    /// naming no workflow is its own kind; no caller is none.
+    async fn acting_identity_kind(
+        &self,
+        identity: Option<&UserIdentity>,
+        tenant_id: &TenantId,
+        workflow_execution_id: Option<uuid::Uuid>,
+    ) -> Result<Option<crate::domain::iam::IdentityKind>> {
+        let Some(identity) = identity else {
+            return Ok(None);
+        };
+        if !matches!(
+            identity.identity_kind,
+            crate::domain::iam::IdentityKind::ServiceAccount { .. }
+        ) {
+            return Ok(Some(identity.identity_kind.clone()));
+        }
+        let (Some(workflow_execution_id), Some(workflow_executions)) =
+            (workflow_execution_id, &self.workflow_executions)
+        else {
+            return Ok(Some(identity.identity_kind.clone()));
+        };
+        let workflow_execution = workflow_executions
+            .find_by_id_for_tenant(
+                tenant_id,
+                crate::domain::execution::ExecutionId(workflow_execution_id),
+            )
+            .await
+            .context("reading the workflow execution an agent state runs in")?;
+        Ok(workflow_execution.and_then(|w| w.initiating_identity_kind))
+    }
+
     /// Read the workflow executions when a service account starts an agent
     /// state of a workflow, so the agent acts for the workflow's starter
     /// (AEGIS ADR-132's Update, G2).
@@ -9601,11 +9637,16 @@ impl StandardExecutionService {
         Self::refuse_unfilled_context(&agent, &input)?;
 
         // AEGIS security-audits/014: a manifest's aegis-tenant-* context runs
-        // only for a tenant user, whoever registered the agent.
+        // only for a tenant user, whoever registered the agent; a workflow's
+        // agent state, which the worker's service account starts, is judged
+        // by the workflow's starter (security-audits/015).
         if let Some(manifest_context) = agent.manifest.spec.security_context.as_deref() {
+            let acting_kind = self
+                .acting_identity_kind(identity, &tenant_id, input.workflow_execution_id)
+                .await?;
             crate::domain::security_context::refuse_tenant_context_unless_tenant_user(
                 manifest_context,
-                identity.map(|id| &id.identity_kind),
+                acting_kind.as_ref(),
             )
             .map_err(|refusal| anyhow!("Forbidden: {refusal}"))?;
         }

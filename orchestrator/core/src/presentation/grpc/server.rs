@@ -764,7 +764,12 @@ impl AegisRuntime for AegisRuntimeService {
                 DEFAULT_VALIDATION_TIMEOUT_SECS, // 300 second timeout
                 DEFAULT_VALIDATION_POLL_INTERVAL_MS, // 1000ms poll interval
                 &tenant_id,
-                &crate::application::validation_service::JudgeAttribution::workflow_step(None),
+                // The worker names the workflow execution as the judged
+                // execution; a judge started top-level acts for its starter
+                // (AEGIS security-audits/015, C).
+                &crate::application::validation_service::JudgeAttribution::workflow_step(Some(
+                    exec_id.0,
+                )),
             )
             .await
         {
@@ -1678,6 +1683,17 @@ impl AegisRuntime for AegisRuntimeService {
             )
         };
 
+        // The workflow execution the handler belongs to (aegis-proto #41), so
+        // a handler with no parent acts for its starter (AEGIS
+        // security-audits/015, D).
+        let workflow_execution_id = req
+            .workflow_execution_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(uuid::Uuid::parse_str)
+            .transpose()
+            .map_err(|e| Status::invalid_argument(format!("Invalid workflow_execution_id: {e}")))?;
+
         match svc
             .invoke(
                 &handler_config,
@@ -1685,7 +1701,7 @@ impl AegisRuntime for AegisRuntimeService {
                 parent_execution_id.as_ref(),
                 &tenant_id,
                 req.intent.as_deref(),
-                None,
+                workflow_execution_id,
             )
             .await
         {

@@ -220,9 +220,18 @@ pub(crate) async fn execute_temporal_workflow_handler(
 /// security-audits/015, G): the body's `security_context_name` is never
 /// trusted, and a run with no identity is answered 401.
 fn workflow_run_caller(
-    _identity: Option<&UserIdentity>,
-    _request: &mut StartWorkflowExecutionRequest,
+    identity: Option<&UserIdentity>,
+    request: &mut StartWorkflowExecutionRequest,
 ) -> Result<(), (axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    let identity = identity.ok_or_else(|| {
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::Json(
+                serde_json::json!({"error": "a workflow run needs an authenticated caller"}),
+            ),
+        )
+    })?;
+    request.security_context_name = Some(identity.to_security_context_name());
     Ok(())
 }
 

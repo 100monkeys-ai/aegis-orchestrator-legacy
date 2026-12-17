@@ -221,12 +221,22 @@ impl OutputHandlerService for StandardOutputHandlerService {
     }
 }
 
+/// The internal service a rootless output handler runs as (AEGIS
+/// security-audits/015, D); it acts for the workflow's starter when it names
+/// the workflow execution, and for no person otherwise.
+pub const OUTPUT_HANDLER_SERVICE: &str = "aegis-output-handler";
+
+/// The context a rootless output handler starts in, unless its agent's
+/// manifest names one: the agent runtime's, never the operator's.
+const OUTPUT_HANDLER_SECURITY_CONTEXT: &str = "aegis-system-agent-runtime";
+
 /// Spawn an execution for the named agent and poll until it completes.
 ///
 /// When `parent_execution_id` is `Some`, the execution is spawned as a child of
 /// that parent (preserving hierarchy). When `None` (e.g. output handler on a
 /// ContainerRun state that has no agent execution), a standalone root execution
-/// is created instead.
+/// is created instead, as [`OUTPUT_HANDLER_SERVICE`] in the workflow execution
+/// `workflow_execution_id` names, so it acts for that workflow's starter.
 #[allow(clippy::too_many_arguments)]
 async fn invoke_agent_handler(
     execution_service: &Arc<dyn ExecutionService>,
@@ -238,12 +248,12 @@ async fn invoke_agent_handler(
     timeout_seconds: Option<u64>,
     intent: Option<&str>,
     tenant_id: &TenantId,
-    _workflow_execution_id: Option<uuid::Uuid>,
+    workflow_execution_id: Option<uuid::Uuid>,
 ) -> anyhow::Result<Option<String>> {
-    // Resolve the agent by name or ID. Use the system tenant so global agents are always
-    // visible regardless of the execution's tenant context.
+    // Resolve the agent by name or ID among the agents the workflow's tenant
+    // sees: its own and every global one (AEGIS security-audits/015 §7).
     let agents = agent_lifecycle_service
-        .list_agents_visible_for_tenant(&TenantId::system())
+        .list_agents_visible_for_tenant(tenant_id)
         .await?;
 
     let agent = agents
@@ -285,7 +295,7 @@ async fn invoke_agent_handler(
         workspace_volume_id: None,
         workspace_volume_mount_path: None,
         workspace_remote_path: None,
-        workflow_execution_id: None,
+        workflow_execution_id,
         attachments: Vec::new(),
     };
 
@@ -298,8 +308,10 @@ async fn invoke_agent_handler(
             .start_execution(
                 agent.id,
                 exec_input,
-                "aegis-system-operator".to_string(),
-                None,
+                OUTPUT_HANDLER_SECURITY_CONTEXT.to_string(),
+                Some(&crate::domain::iam::UserIdentity::internal_service(
+                    OUTPUT_HANDLER_SERVICE,
+                )),
             )
             .await?
     };

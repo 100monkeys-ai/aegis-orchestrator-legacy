@@ -33,8 +33,10 @@ pub struct ForwardExecutionRequest {
 
 /// What a forward did.
 /// The forward's vouched caller (AEGIS security-audits/015, K).
-pub fn require_vouched_caller(_caller: Option<&UserIdentity>) -> Result<()> {
-    Ok(())
+pub fn require_vouched_caller(caller: Option<&UserIdentity>) -> Result<()> {
+    caller
+        .map(|_| ())
+        .ok_or_else(|| anyhow!("a forwarded execution names no caller"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

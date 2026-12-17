@@ -889,6 +889,11 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
         // states run act for this person (AEGIS ADR-132's Update, G2).
         workflow_execution.initiating_user_sub =
             crate::application::execution::person_sub(identity);
+        // And what kind of person (AEGIS security-audits/015), so a state's
+        // manifest naming the tenant users' context is judged by its starter.
+        workflow_execution.initiating_identity_kind = identity
+            .filter(|identity| crate::application::execution::person_sub(Some(identity)).is_some())
+            .map(|identity| identity.identity_kind.clone());
 
         // Step 3: Merge initial blackboard if provided
         if let Some(blackboard_map) = normalized_blackboard.clone() {

@@ -237,9 +237,14 @@ fn agent_write_refusal_status(error: &anyhow::Error) -> StatusCode {
 fn execute_security_context(
     identity: Option<&UserIdentity>,
 ) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
-    Ok(identity
+    identity
         .map(|identity| identity.to_security_context_name())
-        .unwrap_or_else(|| "aegis-system-operator".to_string()))
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({"error": "an execution needs an authenticated caller"})),
+            )
+        })
 }
 
 pub(crate) async fn execute_agent_handler(

@@ -129,7 +129,10 @@ impl UserIdentity {
     /// Derive the SEAL SecurityContext name from this identity (ADR-083).
     ///
     /// - Consumer users map to their Zaru tier context (`zaru-free`, `zaru-pro`, …).
-    /// - Operators and service accounts map to `aegis-system-operator`.
+    /// - Operators map to `aegis-system-operator`.
+    /// - Service accounts, such as the Temporal worker and the orchestrator's
+    ///   own services, map to `aegis-system-agent-runtime`, never the
+    ///   operator's (AEGIS security-audits/015).
     /// - Tenant users map to their own context, `aegis-tenant-user`, never
     ///   the operator's (AEGIS security-audits/014).
     pub fn to_security_context_name(&self) -> String {
@@ -137,9 +140,8 @@ impl UserIdentity {
             IdentityKind::ConsumerUser { zaru_tier, .. } => {
                 zaru_tier.to_security_context_name().to_string()
             }
-            IdentityKind::Operator { .. } | IdentityKind::ServiceAccount { .. } => {
-                "aegis-system-operator".to_string()
-            }
+            IdentityKind::Operator { .. } => "aegis-system-operator".to_string(),
+            IdentityKind::ServiceAccount { .. } => "aegis-system-agent-runtime".to_string(),
             IdentityKind::TenantUser { .. } => {
                 crate::domain::security_context::TENANT_USER_CONTEXT.to_string()
             }

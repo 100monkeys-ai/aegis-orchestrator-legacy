@@ -489,7 +489,7 @@ fn webhook_start_request(
         blackboard: None,
         version: None,
         tenant_id: Some(tenant_id.clone()),
-        security_context_name: None,
+        security_context_name: Some("aegis-system-agent-runtime".to_string()),
         intent: None,
     }
 }

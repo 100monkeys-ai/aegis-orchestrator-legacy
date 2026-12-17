@@ -117,7 +117,9 @@ impl JudgeAttribution {
     /// acts for the person who started that workflow, or for no person.
     pub fn workflow_step(workflow_execution_id: Option<uuid::Uuid>) -> Self {
         Self {
-            caller: crate::domain::iam::UserIdentity::internal_service(JUDGE_SERVICE),
+            caller: crate::domain::iam::UserIdentity::internal_service(
+                crate::application::validation_service::JUDGE_SERVICE,
+            ),
             workflow_execution_id,
         }
     }
@@ -317,7 +319,7 @@ impl ValidationService {
         poll_interval_ms: u64,
         event_bus: Arc<crate::infrastructure::event_bus::EventBus>,
         judge_context: Option<Arc<dyn JudgeContextSource>>,
-        _attribution: JudgeAttribution,
+        attribution: JudgeAttribution,
     ) -> Result<(AgentId, GradientResult)> {
         // Fetch the judge agent manifest to read its declared input_schema.
         // Use the system tenant so global judge agents (aegis-system scope) are always found.
@@ -345,7 +347,7 @@ impl ValidationService {
                 workspace_volume_id: None,
                 workspace_volume_mount_path: None,
                 workspace_remote_path: None,
-                workflow_execution_id: None,
+                workflow_execution_id: attribution.workflow_execution_id,
                 attachments: Vec::new(),
             }
         } else {
@@ -356,7 +358,7 @@ impl ValidationService {
                 workspace_volume_id: None,
                 workspace_volume_mount_path: None,
                 workspace_remote_path: None,
-                workflow_execution_id: None,
+                workflow_execution_id: attribution.workflow_execution_id,
                 attachments: Vec::new(),
             }
         };
@@ -371,6 +373,7 @@ impl ValidationService {
             input,
             bound: JudgeBound::of(judge_context.as_deref(), &judge_agent.manifest),
             parent_execution_id,
+            caller: &attribution.caller,
             timeout_seconds,
             poll_interval_ms,
             event_bus: Some(event_bus.as_ref()),
@@ -543,6 +546,9 @@ struct JudgeRun<'a> {
     /// The prompt the judge's model holds (U19).
     bound: JudgeBound,
     parent_execution_id: ExecutionId,
+    /// Who the judge is started as when it starts top-level (AEGIS
+    /// security-audits/015, C).
+    caller: &'a crate::domain::iam::UserIdentity,
     /// Bounds the judge's run and its one re-run together: the re-run is
     /// given what the first run left of it.
     timeout_seconds: u64,
@@ -694,8 +700,8 @@ fn judge_ended_error(judge_name: &str, exec: &Execution) -> String {
 /// Start the judge as a child of `run.parent_execution_id`; when that child
 /// is refused and the parent is stored nowhere (the unscoped lookup answers
 /// none), start it instead as a top-level execution in `run.tenant_id` under
-/// [`TOP_LEVEL_JUDGE_SECURITY_CONTEXT`], with the same input and the tenant
-/// written onto it. A refused child of a stored parent stays refused, with
+/// [`TOP_LEVEL_JUDGE_SECURITY_CONTEXT`], as `run.caller`, with the same input
+/// and the tenant written onto it. A refused child of a stored parent stays refused, with
 /// the child start's own error.
 async fn start_judge(run: &JudgeRun<'_>, input: ExecutionInput) -> Result<ExecutionId> {
     let child_refused = match run
@@ -720,7 +726,7 @@ async fn start_judge(run: &JudgeRun<'_>, input: ExecutionInput) -> Result<Execut
             run.judge_id,
             in_tenant(input, run.tenant_id),
             TOP_LEVEL_JUDGE_SECURITY_CONTEXT.to_string(),
-            None,
+            Some(run.caller),
         )
         .await
         .map_err(|e| judge_could_not_start(run.judge_name, e))
@@ -1191,6 +1197,9 @@ impl GradientValidator for SemanticAgentValidator {
             input,
             bound,
             parent_execution_id: self.parent_execution_id,
+            caller: &crate::domain::iam::UserIdentity::internal_service(
+                crate::application::validation_service::JUDGE_SERVICE,
+            ),
             timeout_seconds: self.timeout_seconds,
             poll_interval_ms: self.poll_interval_ms,
             event_bus: self.event_bus.as_deref(),
@@ -1329,6 +1338,9 @@ impl GradientValidator for MultiJudgeAgentValidator {
                     input: exec_input,
                     bound,
                     parent_execution_id: parent_id,
+                    caller: &crate::domain::iam::UserIdentity::internal_service(
+                        crate::application::validation_service::JUDGE_SERVICE,
+                    ),
                     timeout_seconds: timeout,
                     poll_interval_ms: poll_interval,
                     event_bus: Some(event_bus.as_ref()),
@@ -1838,6 +1850,9 @@ mod tests {
                 reserve_bytes: 0,
             },
             parent_execution_id: ExecutionId::new(),
+            caller: &crate::domain::iam::UserIdentity::internal_service(
+                crate::application::validation_service::JUDGE_SERVICE,
+            ),
             timeout_seconds: 5,
             poll_interval_ms: 100,
             event_bus: None,
