@@ -488,6 +488,7 @@ async fn a_workflow_definitions_profile_narrows_its_starters() {
                         tenant_id: Some(tenant.clone()),
                         security_context_name: None,
                         intent: None,
+                        workload_initiator: None,
                     },
                     Some(&identity),
                 )

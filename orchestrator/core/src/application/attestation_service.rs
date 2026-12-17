@@ -310,10 +310,7 @@ impl AttestationServiceImpl {
             // aud and iat: the issuer's, from spec.seal. exp too, unless a
             // machine token caps the session at the token (AEGIS ADR-164 W6).
             aud: None,
-            exp: request
-                .workload
-                .as_ref()
-                .map(|_| expires.timestamp()),
+            exp: request.workload.as_ref().map(|_| expires.timestamp()),
             iat: None,
             nbf: None,
             jti: Some(uuid::Uuid::new_v4().to_string()),
