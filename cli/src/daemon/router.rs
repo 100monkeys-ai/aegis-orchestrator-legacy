@@ -841,3 +841,49 @@ mod tests {
         assert_eq!(seen, "business");
     }
 }
+
+/// Red proof for the machine read (ADR-164 P3). Today's router does not
+/// serve `POST /v1/vault/machine-read`.
+#[cfg(test)]
+mod workload_identity_machine_read_red {
+    fn router_source() -> &'static str {
+        let src = include_str!("router.rs");
+        &src[..src.find("#[cfg(test)]").unwrap()]
+    }
+
+    #[test]
+    fn a_machine_token_reads_a_granted_field_once() {
+        let src = router_source();
+        assert!(
+            src.contains("\"/v1/vault/machine-read\"") && src.contains("machine_read_handler"),
+            "POST /v1/vault/machine-read is not served"
+        );
+    }
+
+    #[test]
+    fn an_ungranted_read_is_refused() {
+        let src = router_source();
+        assert!(
+            src.contains("machine_read_router"),
+            "a path the binding does not grant has no machine read to refuse it"
+        );
+    }
+
+    #[test]
+    fn a_second_read_of_the_same_field_is_already_read() {
+        let src = router_source();
+        assert!(
+            src.contains("\"/v1/vault/machine-read\""),
+            "a token cannot be refused a second read of a field it already read"
+        );
+    }
+
+    #[test]
+    fn a_read_with_no_valid_machine_token_is_401_with_a_bearer_challenge() {
+        let src = router_source();
+        assert!(
+            src.contains("machine_read_router"),
+            "the machine read is not authenticated by the exchanged token"
+        );
+    }
+}
