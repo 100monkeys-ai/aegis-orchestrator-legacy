@@ -36,6 +36,14 @@ use crate::domain::shared_kernel::TenantId;
 /// The `iss` of GitHub Actions' tokens: the only issuer of kind `github`.
 pub const GITHUB_ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
 
+/// GitLab.com's OIDC issuer. Kind `generic`; a binding matches `sub` exactly.
+pub const GITLAB_ISSUER: &str = "https://gitlab.com";
+
+/// Carbon Forge's OIDC issuer. Kind `generic`, ES256, tokens of at most 120
+/// seconds. A binding matches `sub` exactly. The subject is
+/// `carbon-forge:instance:<id>:workspace:<id>:...` (Carbon ADR-0217).
+pub const CARBON_FORGE_ISSUER: &str = "https://carbonforge.dev";
+
 /// The signing algorithms an issuer may name.
 pub const ALLOWED_ALGORITHMS: [&str; 2] = ["RS256", "ES256"];
 
@@ -1023,6 +1031,57 @@ mod tests {
             IssuerKind::Generic,
         )
         .expect("a sub match is accepted");
+    }
+
+    /// The registry holds GitHub Actions, GitLab and Carbon Forge together.
+    /// GitLab and Carbon Forge are kind `generic` and match `sub` exactly
+    /// (W1a). Carbon Forge signs ES256 tokens that live 120 seconds.
+    #[test]
+    fn github_gitlab_and_carbon_forge_issuers_are_all_accepted() {
+        validate_issuer(&github_issuer(), &tenant(), ORIGIN).expect("github");
+
+        let gitlab = IssuerSpec {
+            name: "gitlab".into(),
+            issuer: GITLAB_ISSUER.into(),
+            jwks_url: format!("{GITLAB_ISSUER}/oauth/discovery/keys"),
+            kind: IssuerKind::Generic,
+            audience: tenant_audience(ORIGIN, &tenant()),
+            algorithms: vec!["RS256".into()],
+            max_token_lifetime_seconds: 300,
+            run_url_template: Some(
+                "https://gitlab.com/{project_path}/-/pipelines/{pipeline_id}".into(),
+            ),
+            status: RegistryStatus::Active,
+        };
+        validate_issuer(&gitlab, &tenant(), ORIGIN).expect("gitlab");
+        validate_binding(
+            &binding(json!({
+                "sub": "project_path:example/app:ref_type:branch:ref:main"
+            })),
+            IssuerKind::Generic,
+        )
+        .expect("gitlab sub");
+
+        let carbon = IssuerSpec {
+            name: "carbon-forge".into(),
+            issuer: CARBON_FORGE_ISSUER.into(),
+            jwks_url: format!("{CARBON_FORGE_ISSUER}/.well-known/jwks.json"),
+            kind: IssuerKind::Generic,
+            audience: tenant_audience(ORIGIN, &tenant()),
+            algorithms: vec!["ES256".into()],
+            max_token_lifetime_seconds: 120,
+            run_url_template: None,
+            status: RegistryStatus::Active,
+        };
+        validate_issuer(&carbon, &tenant(), ORIGIN).expect("carbon forge");
+        let sub = "carbon-forge:instance:11111111-1111-1111-1111-111111111111:\
+                    workspace:22222222-2222-2222-2222-222222222222:\
+                    tree:33333333-3333-3333-3333-333333333333:lane:trunk:pipeline:docs";
+        validate_binding(
+            &binding(json!({ "sub": sub })),
+            IssuerKind::Generic,
+        )
+        .expect("carbon sub");
     }
 
     #[test]
