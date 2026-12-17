@@ -342,8 +342,15 @@ impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
             }
         }
 
-        // Step 2c: every judge reaches the worker as its agent id.
+        // Step 2c: every judge, and every pre-execution validator, which the
+        // worker also runs through ValidateWithJudges, reaches the worker as
+        // its agent id.
         for state in temporal_definition.states.values_mut() {
+            if let Some(validator) = state.pre_execution_validator.as_mut() {
+                if let Some(id) = judge_ids.get(validator.as_str()) {
+                    *validator = id.0.to_string();
+                }
+            }
             for judge in state
                 .judges
                 .iter_mut()
