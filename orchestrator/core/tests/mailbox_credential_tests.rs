@@ -1009,7 +1009,7 @@ fn actor(tenant: &TenantId) -> ToolCallActor<'_> {
 }
 
 #[tokio::test]
-async fn a_callback_granted_the_mail_scope_stores_googles_settings_after_both_servers_accept_xoauth2(
+async fn a_callback_granted_the_mail_scope_stores_googles_settings_after_imap_and_the_gmail_api_accept_the_token(
 ) {
     let mut server = mockito::Server::new_async().await;
     let c = google_connect(
@@ -1021,29 +1021,24 @@ async fn a_callback_granted_the_mail_scope_stores_googles_settings_after_both_se
     .await;
     assert_eq!(
         c.connector.admitted(),
-        vec![
-            MailTarget {
-                protocol: MailProtocol::Imap,
-                host: "imap.gmail.com".to_string(),
-                port: 993,
-                security: MailSecurity::Tls,
-            },
-            MailTarget {
-                protocol: MailProtocol::Smtp,
-                host: "smtp.gmail.com".to_string(),
-                port: 465,
-                security: MailSecurity::Tls,
-            },
-        ],
-        "the check did not reach Google's IMAP and SMTP endpoints"
+        vec![MailTarget {
+            protocol: MailProtocol::Imap,
+            host: "imap.gmail.com".to_string(),
+            port: 993,
+            security: MailSecurity::Tls,
+        }],
+        "the check did not reach Google's IMAP endpoint alone"
     );
     let sasl = xoauth2_string(GOOGLE_ADDRESS, GOOGLE_TOKEN);
     assert_eq!(
         c.imap.standin.sasl(),
-        vec![sasl.clone()],
+        vec![sasl],
         "IMAP did not see XOAUTH2"
     );
-    assert_eq!(c.smtp.sasl(), vec![sasl], "SMTP did not see XOAUTH2");
+    assert!(
+        c.profile.matched_async().await,
+        "the Gmail API's profile was not read with the token"
+    );
     let id = c
         .outcome
         .unwrap_or_else(|e| panic!("the connect did not complete: {e:#}"));
@@ -1060,7 +1055,7 @@ async fn a_callback_granted_the_mail_scope_stores_googles_settings_after_both_se
         c.imap.commands().iter().any(|l| l == "A2 SELECT INBOX"),
         "the check did not select the inbox"
     );
-    assert!(!smtp_submitted_a_message(&c.smtp.commands()));
+    assert_eq!(c.smtp.connections(), 0, "the check opened an SMTP session");
     assert!(token_written(&c.h, &id).await);
 }
 

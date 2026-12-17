@@ -19,8 +19,9 @@
 //!
 //! - The outbound tools (its Update of 2026-10-07 (3), clauses 13 to 15):
 //!   `mail.draft` appends to Drafts with `\Draft \Seen`; `mail.send`
-//!   submits over SMTP (`AUTH XOAUTH2` for an OAuth mailbox, else `AUTH
-//!   PLAIN`, or `AUTH LOGIN` when only LOGIN is offered) with a
+//!   submits over SMTP (`AUTH PLAIN`, or `AUTH LOGIN` when only LOGIN is
+//!   offered; an OAuth mailbox sends through the Gmail API instead, its
+//!   Update of 2026-12-17) with a
 //!   `Message-ID` the orchestrator minted, then appends to Sent unless the
 //!   Sent folder already holds it; `mail.reply` threads by `In-Reply-To`
 //!   and `References`; a refused recipient sends nothing; malformed
@@ -1054,62 +1055,6 @@ async fn mail_send_uses_auth_login_when_only_login_is_offered() {
     assert!(answer.is_ok(), "mail.send did not send: {answer:?}");
     assert_eq!(o.smtp.mechanisms(), vec!["LOGIN".to_string()]);
     assert_eq!(o.smtp.submitted().len(), 1);
-}
-
-#[tokio::test]
-async fn mail_send_on_an_oauth_mailbox_uses_xoauth2_and_no_token_reaches_the_result() {
-    let mailbox =
-        imap_xoauth2_standin_with_folders(OAUTH_ADDRESS, TOKEN, inbox(), sent_and_drafts()).await;
-    let smtp = smtp_submission_standin(
-        SubmitAuth::XOAuth2 {
-            user: OAUTH_ADDRESS.to_string(),
-            token: TOKEN.to_string(),
-        },
-        None,
-    )
-    .await;
-    let o = outbound_over(
-        mailbox,
-        smtp,
-        OAUTH_ADDRESS,
-        MailAuth::XOAuth2(SensitiveString::new(TOKEN)),
-    );
-    let answer = send(
-        &o,
-        "mail.send",
-        json!({"to": [ANN], "subject": "Hello", "body": "Hi."}),
-    )
-    .await;
-    let mut wrong = Vec::new();
-    let text = format!("{answer:?}");
-    match &answer {
-        Ok(answer)
-            if minted_for(
-                answer["message_id"].as_str().unwrap_or_default(),
-                OAUTH_ADDRESS,
-            ) => {}
-        other => wrong.push(format!("mail.send did not send over XOAUTH2: {other:?}")),
-    }
-    if o.smtp.mechanisms() != vec!["XOAUTH2".to_string()] {
-        wrong.push(format!(
-            "authenticated by {:?}, not AUTH XOAUTH2",
-            o.smtp.mechanisms()
-        ));
-    }
-    if o.smtp.standin.sasl() != vec![xoauth2_string(OAUTH_ADDRESS, TOKEN)] {
-        wrong.push(format!(
-            "the SMTP stand-in received {:?}",
-            o.smtp.standin.sasl()
-        ));
-    }
-    let base64_response = STANDARD.encode(xoauth2_string(OAUTH_ADDRESS, TOKEN));
-    if text.contains(TOKEN) || text.contains(&base64_response) {
-        wrong.push(format!("the token reached the result: {text}"));
-    }
-    if o.mailbox.folder_messages("Sent Items").len() != 1 {
-        wrong.push("the sent message was not appended to Sent".to_string());
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[tokio::test]
