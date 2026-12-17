@@ -96,6 +96,8 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-22.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     # A throwaway PostgreSQL for the tests that need a real database. The
     # major version is production's. Each such test makes its own database
     # on it and drops it at the end.
