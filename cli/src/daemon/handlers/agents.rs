@@ -135,10 +135,22 @@ fn manifest_refusing_spec_schedule(
     })
 }
 
+/// The tenant an agent request acts in, given the caller's `identity`, the
+/// tenant the tenant middleware admitted for the request (`workspace`), and
+/// the `X-Tenant-Id` delegation a service account sends.
+pub(crate) fn agent_request_tenant(
+    identity: Option<&UserIdentity>,
+    _workspace: Option<&TenantId>,
+    delegation: Option<&str>,
+) -> TenantId {
+    tenant_id_from_request(identity, delegation)
+}
+
 pub(crate) async fn deploy_agent_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
     identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
     headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<DeployAgentQuery>,
     Json(raw): Json<serde_json::Value>,
@@ -160,7 +172,11 @@ pub(crate) async fn deploy_agent_handler(
     let delegation = headers
         .get(TENANT_DELEGATION_HEADER)
         .and_then(|v| v.to_str().ok());
-    let tenant_id = tenant_id_from_request(identity.as_ref().map(|e| &e.0), delegation);
+    let tenant_id = agent_request_tenant(
+        identity.as_ref().map(|e| &e.0),
+        workspace.as_ref().map(|w| &w.0),
+        delegation,
+    );
 
     let agent_scope = deploy_scope(query.scope.as_deref(), identity.as_ref().map(|e| &e.0))?;
     let audited = (
@@ -1035,6 +1051,10 @@ pub(crate) async fn update_agent_scope_handler(
             .into_response()),
     }
 }
+
+#[cfg(test)]
+#[path = "agents_team_tests.rs"]
+mod agents_team_tests;
 
 #[cfg(test)]
 mod tests {
