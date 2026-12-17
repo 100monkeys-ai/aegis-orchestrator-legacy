@@ -544,7 +544,8 @@ pub(crate) async fn list_workflow_versions_handler(
 }
 
 /// The tenant's rows of `name` and, for a tenant other than the system's,
-/// the built-in's global rows, any status (AEGIS ADR-148). Newest first.
+/// the built-in's global rows, any status (AEGIS ADR-148). Each row once,
+/// newest first.
 pub(crate) async fn workflow_versions_for_tenant(
     repo: &dyn WorkflowRepository,
     tenant_id: &TenantId,
@@ -559,6 +560,11 @@ pub(crate) async fn workflow_versions_for_tenant(
                 .filter(|w| w.scope == WorkflowScope::Global),
         );
     }
+    // A repository's read for a tenant may already hold the system's global
+    // rows, so the second read can answer a row the first did: each row is
+    // kept once, by its id, as `version_ids_visible` keeps them.
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|w| seen.insert(w.id.0));
     rows.sort_by_key(|w| std::cmp::Reverse(w.created_at));
     Ok(rows)
 }
