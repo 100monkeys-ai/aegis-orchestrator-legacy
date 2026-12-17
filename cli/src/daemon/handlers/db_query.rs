@@ -420,7 +420,7 @@ pub(crate) async fn db_query_handler(
             return refusal.into_response();
         }
     };
-    let Some(team) = workspace.filter(|t| t.is_team()) else {
+    let Some(team) = workspace.as_ref().filter(|t| t.is_team()).cloned() else {
         let refusal = QueryRefusal::NotATeam;
         audit(&state, &identity.sub, workspace.as_ref(), refusal.code()).await;
         return refusal.into_response();
