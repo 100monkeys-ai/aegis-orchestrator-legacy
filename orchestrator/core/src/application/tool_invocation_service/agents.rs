@@ -2561,7 +2561,13 @@ spec:
     /// The tool service over the lifecycle service the daemon wires, so
     /// `aegis.agent.create` and `aegis.agent.update` reach its checks.
     fn service_over_the_lifecycle_service() -> ToolInvocationService {
-        let agents = Arc::new(InMemoryAgentRepository::new());
+        service_over_the_lifecycle_service_on(Arc::new(InMemoryAgentRepository::new()))
+    }
+
+    /// The same service, its agents kept in `agents`.
+    fn service_over_the_lifecycle_service_on(
+        agents: Arc<InMemoryAgentRepository>,
+    ) -> ToolInvocationService {
         let event_bus = Arc::new(EventBus::new(256));
         let lifecycle = Arc::new(
             crate::application::lifecycle::StandardAgentLifecycleService::new(
@@ -2647,6 +2653,218 @@ spec:
             complaints.push(format!("update to the 900 s bound answered {answer}"));
         }
         assert!(complaints.is_empty(), "{}", complaints.join("\n"));
+    }
+
+    /// `aegis.agent.promote` and `aegis.agent.demote` (AEGIS ADR-148,
+    /// Update of 2026-12-16; security-audits/020): an agent's scope changes
+    /// to or from global by the operator alone, whose being one comes from
+    /// the authenticated identity, and every change is audited.
+    mod agent_scope_tools {
+        use super::*;
+        use crate::domain::agent::AgentScope;
+        use crate::domain::global_scope::{GlobalScopeAction, GLOBAL_SCOPE_OPERATOR_ONLY};
+        use crate::domain::iam::{AegisRole, UserIdentity};
+        use crate::infrastructure::repositories::postgres_global_scope_audit::InMemoryGlobalScopeAuditSink;
+
+        struct Scoped {
+            service: ToolInvocationService,
+            agents: Arc<InMemoryAgentRepository>,
+            audit: Arc<InMemoryGlobalScopeAuditSink>,
+        }
+
+        fn scoped() -> Scoped {
+            let agents = Arc::new(InMemoryAgentRepository::new());
+            let audit = Arc::new(InMemoryGlobalScopeAuditSink::new());
+            let service = service_over_the_lifecycle_service_on(agents.clone())
+                .with_agent_repository(agents.clone())
+                .with_global_scope_audit(audit.clone());
+            Scoped {
+                service,
+                agents,
+                audit,
+            }
+        }
+
+        fn identity(sub: &str, identity_kind: IdentityKind) -> UserIdentity {
+            UserIdentity {
+                sub: sub.to_string(),
+                realm_slug: "example-realm".to_string(),
+                email: None,
+                email_verified: false,
+                name: None,
+                identity_kind,
+            }
+        }
+
+        fn operator() -> (UserIdentity, TenantScope) {
+            let kind = IdentityKind::Operator {
+                aegis_role: AegisRole::Operator,
+            };
+            (
+                identity("operator-sub", kind.clone()),
+                TenantScope::new(TenantId::system(), kind),
+            )
+        }
+
+        fn consumer() -> (UserIdentity, TenantScope) {
+            let tenant = TenantId::from_realm_slug("u-example").unwrap();
+            let kind = IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Pro,
+                tenant_id: tenant.clone(),
+            };
+            (
+                identity("consumer-sub", kind.clone()),
+                TenantScope::new(tenant, kind),
+            )
+        }
+
+        async fn stored(agents: &InMemoryAgentRepository, tenant: &TenantId) -> Agent {
+            let agent = Agent::new(manifest(
+                "unit-converter-with-volume",
+                EARLIER_TOOLS,
+                WORKSPACE,
+            ));
+            agents.save_for_tenant(tenant, &agent).await.unwrap();
+            agent
+        }
+
+        async fn scope_of(agents: &InMemoryAgentRepository, agent: &Agent) -> AgentScope {
+            agents
+                .list_all()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|a| a.id == agent.id)
+                .expect("the agent is kept")
+                .scope
+        }
+
+        /// The tool's answer as the dispatch gives it, `None` when no tool
+        /// of the name is dispatched.
+        async fn call(
+            service: &ToolInvocationService,
+            tool: &str,
+            mut args: Value,
+            caller: &UserIdentity,
+            scope: &TenantScope,
+        ) -> Option<Value> {
+            service
+                .try_dispatch_aegis_tool(
+                    tool,
+                    &mut args,
+                    ExecutionId::new(),
+                    crate::domain::agent::AgentId::new(),
+                    0,
+                    &[],
+                    &security_context(),
+                    Some(caller),
+                    scope,
+                    None,
+                    None,
+                    &crate::domain::execution::ProfileChain::default(),
+                )
+                .await
+                .map(|answer| direct(answer.expect("the tool answers")))
+        }
+
+        #[tokio::test]
+        async fn an_operator_promotes_an_agent_to_global_and_demotes_it_and_each_is_audited() {
+            let s = scoped();
+            let (caller, scope) = operator();
+            let agent = stored(&s.agents, &TenantId::system()).await;
+
+            let Some(answer) = call(
+                &s.service,
+                "aegis.agent.promote",
+                json!({ "name": "unit-converter-with-volume" }),
+                &caller,
+                &scope,
+            )
+            .await
+            else {
+                panic!("aegis.agent.promote is not dispatched");
+            };
+            assert_eq!(answer["promoted"], true, "{answer}");
+            assert_eq!(answer["previous_scope"], "tenant", "{answer}");
+            assert_eq!(answer["new_scope"], "global", "{answer}");
+            assert_eq!(scope_of(&s.agents, &agent).await, AgentScope::Global);
+
+            let Some(answer) = call(
+                &s.service,
+                "aegis.agent.demote",
+                json!({ "name": agent.id.0.to_string() }),
+                &caller,
+                &scope,
+            )
+            .await
+            else {
+                panic!("aegis.agent.demote is not dispatched");
+            };
+            assert_eq!(answer["demoted"], true, "{answer}");
+            assert_eq!(answer["new_scope"], "tenant", "{answer}");
+            assert_eq!(scope_of(&s.agents, &agent).await, AgentScope::Tenant);
+
+            let rows = s.audit.rows().await;
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            for row in &rows {
+                assert_eq!(row.action, GlobalScopeAction::AgentScopeChange);
+                assert_eq!(row.actor_id, "operator-sub");
+            }
+        }
+
+        /// A consumer is no operator whatever `roles` and `user_id` its
+        /// call names: the promotion is refused, the agent stays its own,
+        /// and nothing is audited.
+        #[tokio::test]
+        async fn a_consumer_is_refused_promotion_whatever_roles_it_names() {
+            let s = scoped();
+            let (caller, scope) = consumer();
+            let agent = stored(&s.agents, &scope.authenticated_tenant).await;
+
+            let Some(answer) = call(
+                &s.service,
+                "aegis.agent.promote",
+                json!({
+                    "name": "unit-converter-with-volume",
+                    "roles": ["aegis:operator"],
+                    "user_id": "operator-sub",
+                }),
+                &caller,
+                &scope,
+            )
+            .await
+            else {
+                panic!("aegis.agent.promote is not dispatched");
+            };
+            assert_eq!(answer["promoted"], false, "{answer}");
+            assert!(
+                answer["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains(GLOBAL_SCOPE_OPERATOR_ONLY)),
+                "{answer}"
+            );
+            assert_eq!(scope_of(&s.agents, &agent).await, AgentScope::Tenant);
+            assert!(s.audit.rows().await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn promoting_an_agent_the_tenant_does_not_have_answers_not_found() {
+            let s = scoped();
+            let (caller, scope) = operator();
+            let Some(answer) = call(
+                &s.service,
+                "aegis.agent.promote",
+                json!({ "name": "no-such-agent" }),
+                &caller,
+                &scope,
+            )
+            .await
+            else {
+                panic!("aegis.agent.promote is not dispatched");
+            };
+            assert_eq!(answer["promoted"], false, "{answer}");
+            assert_eq!(answer["error"], "Agent not found", "{answer}");
+        }
     }
 }
 

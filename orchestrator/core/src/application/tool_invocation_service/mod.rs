@@ -139,6 +139,9 @@ pub struct ToolInvocationService {
     validation_service: Option<Arc<ValidationService>>,
     /// Optional workflow repository for managing workflows.
     workflow_repository: Option<Arc<dyn repository::WorkflowRepository>>,
+    /// The agents `aegis.agent.promote` and `demote` change the scope of;
+    /// `None` answers both that no agent repository is configured.
+    agent_repository: Option<Arc<dyn repository::AgentRepository>>,
     /// Where `aegis.workflow.promote` and `demote` record a change to or
     /// from global (AEGIS security-audits/020); `None` records nothing.
     global_scope_audit: Option<Arc<dyn crate::domain::global_scope::GlobalScopeAuditSink>>,

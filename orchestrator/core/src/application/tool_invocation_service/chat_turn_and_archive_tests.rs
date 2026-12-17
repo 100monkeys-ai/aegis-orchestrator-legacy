@@ -45,7 +45,7 @@ fn catalogue() -> Vec<String> {
 }
 
 #[test]
-fn the_catalogue_holds_no_delete_and_holds_archive_unarchive_and_versions() {
+fn the_catalogue_holds_no_delete_and_holds_archive_unarchive_versions_and_promotion() {
     let names = catalogue();
     for gone in ["aegis.agent.delete", "aegis.workflow.delete"] {
         assert!(!names.iter().any(|n| n == gone), "{gone} is still a tool");
@@ -57,6 +57,8 @@ fn the_catalogue_holds_no_delete_and_holds_archive_unarchive_and_versions() {
         "aegis.workflow.archive",
         "aegis.workflow.unarchive",
         "aegis.workflow.versions",
+        "aegis.agent.promote",
+        "aegis.agent.demote",
         "aegis.workflow.promote",
         "aegis.workflow.demote",
     ] {

@@ -275,6 +275,7 @@ impl ToolInvocationService {
             register_workflow_use_case: None,
             validation_service: None,
             workflow_repository: None,
+            agent_repository: None,
             global_scope_audit: None,
             workflow_execution_repo: None,
             start_workflow_execution_use_case: None,
@@ -811,6 +812,15 @@ impl ToolInvocationService {
         workflow_repository: Arc<dyn crate::domain::repository::WorkflowRepository>,
     ) -> Self {
         self.workflow_repository = Some(workflow_repository);
+        self
+    }
+
+    /// The agents `aegis.agent.promote` and `demote` change the scope of.
+    pub fn with_agent_repository(
+        mut self,
+        agent_repository: Arc<dyn crate::domain::repository::AgentRepository>,
+    ) -> Self {
+        self.agent_repository = Some(agent_repository);
         self
     }
 
@@ -3847,7 +3857,7 @@ impl ToolInvocationService {
             .map_err(|e| record_failed(e.to_string()))
     }
 
-    async fn try_dispatch_aegis_tool(
+    pub(super) async fn try_dispatch_aegis_tool(
         &self,
         tool_name: &str,
         args: &mut Value,

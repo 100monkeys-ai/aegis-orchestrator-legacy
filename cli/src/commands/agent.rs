@@ -757,4 +757,21 @@ mod archive_tests {
             "agent remove still parses"
         );
     }
+
+    /// An agent's scope changes as a workflow's does (AEGIS ADR-148, Update
+    /// of 2026-12-16): `promote` to global, `demote` back to the tenant,
+    /// each an operator's alone.
+    #[test]
+    fn an_agent_is_promoted_and_demoted() {
+        for args in [
+            vec!["agent", "promote", "triage"],
+            vec!["agent", "promote", "triage", "--to", "global"],
+            vec!["agent", "demote", "triage"],
+            vec!["agent", "demote", "triage", "--to", "tenant"],
+        ] {
+            if let Err(e) = AgentTestCli::try_parse_from(&args) {
+                panic!("{args:?} does not parse: {e}");
+            }
+        }
+    }
 }
