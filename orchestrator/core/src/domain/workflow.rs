@@ -796,6 +796,15 @@ pub enum ExecutionLanguage {
     Bash,
 }
 
+/// Python 3.11 on Debian slim, from our mirror (never an upstream
+/// registry: scripts/ci/base-images.sh), the runtime registry's python "3.11" and
+/// bash "5".
+const PYTHON_IMAGE: &str = "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34";
+
+/// Node.js 20 on Alpine, from our mirror, the runtime registry's
+/// javascript "20".
+const JAVASCRIPT_IMAGE: &str = "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293";
+
 impl ExecutionLanguage {
     /// The image the pipeline's EXECUTE_CODE runs the code in: the image the
     /// runtime registry gives the runtime of this language's executor agent
@@ -803,9 +812,8 @@ impl ExecutionLanguage {
     /// tested it. A test holds the two equal.
     pub fn container_image(&self) -> &'static str {
         match self {
-            Self::Python => "python:3.11-slim",
-            Self::JavaScript => "node:20-alpine",
-            Self::Bash => "python:3.11-slim",
+            Self::Python | Self::Bash => PYTHON_IMAGE,
+            Self::JavaScript => JAVASCRIPT_IMAGE,
         }
     }
     pub fn runner_command(&self) -> &'static str {
@@ -1295,6 +1303,10 @@ pub enum ActionName {
     /// run's person, through `aegis.agent.create`'s own path; waits at the
     /// approval gate as that tool (AEGIS ADR-142, Update of 2026-12-16).
     AgentCreate,
+    /// Judges the workflow manifest of `request`, `aegis.workflow.create`'s
+    /// arguments as one JSON object, and registers it in the run's tenant
+    /// when its judges pass it: the step of the run that tool starts.
+    WorkflowCreate,
 }
 
 /// Where `image_generate` writes its files when a state names no `path`.
@@ -1338,7 +1350,7 @@ pub enum ActionNeed {
 
 impl ActionName {
     /// Every action, in the order the refusal lists them.
-    pub const ALL: [ActionName; 22] = [
+    pub const ALL: [ActionName; 23] = [
         ActionName::UpdateBlackboard,
         ActionName::RepositoryDiff,
         ActionName::RepositoryCommit,
@@ -1361,6 +1373,7 @@ impl ActionName {
         ActionName::ProviderStatePlan,
         ActionName::ProviderStateApply,
         ActionName::AgentCreate,
+        ActionName::WorkflowCreate,
     ];
 
     /// The literal a manifest writes.
@@ -1388,6 +1401,7 @@ impl ActionName {
             ActionName::ProviderStatePlan => "provider_state_plan",
             ActionName::ProviderStateApply => "provider_state_apply",
             ActionName::AgentCreate => "agent_create",
+            ActionName::WorkflowCreate => "workflow_create",
         }
     }
 
@@ -1463,6 +1477,7 @@ impl ActionName {
                 ActionArguments::Required(&["name"])
             }
             ActionName::AgentCreate => ActionArguments::Required(&["manifest"]),
+            ActionName::WorkflowCreate => ActionArguments::Required(&["request"]),
         }
     }
 
@@ -1490,7 +1505,8 @@ impl ActionName {
             | ActionName::ToolCall
             | ActionName::ProviderStatePlan
             | ActionName::ProviderStateApply
-            | ActionName::AgentCreate => ActionNeed::Nothing,
+            | ActionName::AgentCreate
+            | ActionName::WorkflowCreate => ActionNeed::Nothing,
         }
     }
 
@@ -1939,6 +1955,15 @@ pub struct WorkflowExecution {
     /// row written before migration 041.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initiating_user_sub: Option<String>,
+
+    /// What kind of identity started this workflow execution, when a person
+    /// did: a tenant user, a consumer or an operator, never a service
+    /// account (AEGIS security-audits/015). An agent state the worker starts
+    /// is judged as this kind, so a manifest's `aegis-tenant-*` context runs
+    /// only for a workflow a tenant user started. `None` for a
+    /// system-started workflow and for a row written before migration 097.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiating_identity_kind: Option<crate::domain::iam::IdentityKind>,
 }
 
 impl WorkflowExecution {
@@ -1959,6 +1984,7 @@ impl WorkflowExecution {
             started_at: now,
             last_transition_at: now,
             initiating_user_sub: None,
+            initiating_identity_kind: None,
         }
     }
 
