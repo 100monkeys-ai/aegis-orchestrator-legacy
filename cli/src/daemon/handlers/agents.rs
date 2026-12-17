@@ -272,8 +272,9 @@ fn execute_security_context(
 pub(crate) async fn execute_agent_handler(
     State(state): State<Arc<AppState>>,
     scope_guard: ScopeGuard,
-    identity: Option<Extension<UserIdentity>>,
-    workspace: Option<Extension<TenantId>>,
+    // The caller and the team workspace the tenant middleware admitted, as
+    // one extractor so the handler stays within seven arguments.
+    (identity, workspace): (Option<Extension<UserIdentity>>, Option<Extension<TenantId>>),
     headers: HeaderMap,
     Path(agent_id): Path<Uuid>,
     Query(query): Query<ExecuteAgentQuery>,
