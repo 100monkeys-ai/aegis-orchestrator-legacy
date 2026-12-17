@@ -1080,6 +1080,7 @@ async fn validate_with_judges_is_bounded_by_the_alias_table_it_is_given() {
             5,
             20,
             &tenant(),
+            &aegis_orchestrator_core::application::validation_service::JudgeAttribution::workflow_step(None),
         )
         .await
         .unwrap_or_else(|e| panic!("100,000 characters fit production's judge: {e:#}"));
@@ -1104,6 +1105,7 @@ async fn validate_with_judges_is_bounded_by_the_alias_table_it_is_given() {
             5,
             20,
             &tenant(),
+            &aegis_orchestrator_core::application::validation_service::JudgeAttribution::workflow_step(None),
         )
         .await
         .expect_err("above the limit");

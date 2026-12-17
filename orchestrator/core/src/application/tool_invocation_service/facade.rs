@@ -4104,6 +4104,7 @@ impl ToolInvocationService {
                     agent_id,
                     iteration_number,
                     tool_audit_history,
+                    caller_identity,
                     tenant_scope,
                 )
                 .await,

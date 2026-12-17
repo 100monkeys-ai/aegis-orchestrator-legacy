@@ -367,7 +367,14 @@ async fn container_output_handler_returns_not_yet_implemented_instead_of_panicki
     // Invoke the Container dispatch path. Before the fix this would `todo!()`
     // and unwind the task. After the fix it returns a structured error.
     let result = service
-        .invoke(&container_config(), "final output", None, &tenant_id, None)
+        .invoke(
+            &container_config(),
+            "final output",
+            None,
+            &tenant_id,
+            None,
+            None,
+        )
         .await;
 
     match result {
@@ -394,7 +401,14 @@ async fn mcp_tool_output_handler_returns_not_yet_implemented_instead_of_panickin
     let tenant_id = TenantId::consumer();
 
     let result = service
-        .invoke(&mcp_tool_config(), "final output", None, &tenant_id, None)
+        .invoke(
+            &mcp_tool_config(),
+            "final output",
+            None,
+            &tenant_id,
+            None,
+            None,
+        )
         .await;
 
     match result {
@@ -429,7 +443,14 @@ async fn deferred_variants_never_panic_on_dispatch() {
         let service = build_service();
         let tenant_id = TenantId::consumer();
         service
-            .invoke(&container_config(), "final output", None, &tenant_id, None)
+            .invoke(
+                &container_config(),
+                "final output",
+                None,
+                &tenant_id,
+                None,
+                None,
+            )
             .await
     })
     .await;
@@ -443,7 +464,14 @@ async fn deferred_variants_never_panic_on_dispatch() {
         let service = build_service();
         let tenant_id = TenantId::consumer();
         service
-            .invoke(&mcp_tool_config(), "final output", None, &tenant_id, None)
+            .invoke(
+                &mcp_tool_config(),
+                "final output",
+                None,
+                &tenant_id,
+                None,
+                None,
+            )
             .await
     })
     .await;
