@@ -15,7 +15,7 @@ use super::*;
 use crate::domain::secrets::{DomainDynamicSecret, SecretsError, SensitiveString};
 use crate::domain::workload_identity::{
     tenant_audience, BindingSpec, InMemoryWorkloadIdentityRepository, IssuerKind, IssuerSpec,
-    GITHUB_ACTIONS_ISSUER,
+    GITHUB_ACTIONS_ISSUER, GITLAB_ISSUER,
 };
 use crate::domain::workload_identity_exchange::{
     InMemoryExchangeAuditLog, InMemorySubjectJtiStore, GRANT_TYPE_TOKEN_EXCHANGE, TOKEN_TYPE_JWT,
@@ -28,6 +28,8 @@ const OTHER_TENANT: &str = "t-00000000-0000-4000-8000-000000000001";
 const FORGE: &str = "https://carbonforge.dev";
 const GH_JWKS: &str = "https://token.actions.githubusercontent.com/.well-known/jwks";
 const FORGE_JWKS: &str = "https://carbonforge.dev/.well-known/jwks.json";
+const GITLAB_JWKS: &str = "https://gitlab.com/oauth/discovery/keys";
+const GITLAB_SUB: &str = "project_path:example/app:ref_type:branch:ref:main";
 const CARBON_SUB: &str = "carbon-forge:instance:11111111-1111-1111-1111-111111111111:workspace:22222222-2222-2222-2222-222222222222:tree:33333333-3333-3333-3333-333333333333:lane:trunk:pipeline:docs";
 const CLIENT: &str = "198.51.100.7";
 
@@ -130,6 +132,7 @@ struct Fixture {
     audit: Arc<InMemoryExchangeAuditLog>,
     gh: Issuer,
     forge: Issuer,
+    gitlab: Issuer,
     ec_pem: String,
 }
 
@@ -185,10 +188,32 @@ async fn fixture() -> Fixture {
                 issuer: FORGE.into(),
                 jwks_url: FORGE_JWKS.into(),
                 kind: IssuerKind::Generic,
-                audience,
+                audience: audience.clone(),
                 algorithms: vec!["ES256".into()],
                 max_token_lifetime_seconds: 120,
                 run_url_template: None,
+                status: RegistryStatus::Active,
+            },
+            "owner",
+        )
+        .await
+        .unwrap()
+        .after
+        .unwrap();
+    let gitlab = registry
+        .put_issuer(
+            &tenant(),
+            &IssuerSpec {
+                name: "gitlab".into(),
+                issuer: GITLAB_ISSUER.into(),
+                jwks_url: GITLAB_JWKS.into(),
+                kind: IssuerKind::Generic,
+                audience,
+                algorithms: vec!["RS256".into()],
+                max_token_lifetime_seconds: 300,
+                run_url_template: Some(
+                    "https://gitlab.com/{project_path}/-/pipelines/{pipeline_id}".into(),
+                ),
                 status: RegistryStatus::Active,
             },
             "owner",
@@ -219,6 +244,15 @@ async fn fixture() -> Fixture {
         )
         .await
         .unwrap();
+    registry
+        .put_binding(
+            &tenant(),
+            gitlab.id,
+            &binding_spec("gitlab-ci", json!({ "sub": GITLAB_SUB })),
+            "owner",
+        )
+        .await
+        .unwrap();
 
     let ec = rcgen::KeyPair::generate().expect("a P-256 key");
     let raw = ec.public_key_raw();
@@ -236,6 +270,10 @@ async fn fixture() -> Fixture {
         .docs
         .lock()
         .insert(FORGE_JWKS.into(), json!({ "keys": [ec_jwk] }));
+    issuers
+        .docs
+        .lock()
+        .insert(GITLAB_JWKS.into(), json!({ "keys": [rsa_jwk("gl-1")] }));
 
     let audit = Arc::new(InMemoryExchangeAuditLog::new());
     let transit: Arc<dyn SecretStore> = Arc::new(FakeTransit);
@@ -257,6 +295,7 @@ async fn fixture() -> Fixture {
         audit,
         gh,
         forge,
+        gitlab,
         ec_pem: ec.serialize_pem(),
     }
 }
@@ -280,6 +319,23 @@ fn github_claims() -> Value {
         "sha": "0123456789abcdef0123456789abcdef01234567",
         "run_id": "987",
         "event_name": "push",
+        "iat": now(),
+        "nbf": now(),
+        "exp": now() + 300,
+        "jti": Uuid::new_v4().to_string(),
+    })
+}
+
+fn gitlab_claims() -> Value {
+    json!({
+        "iss": GITLAB_ISSUER,
+        "aud": tenant_audience(ORIGIN, &tenant()),
+        "sub": GITLAB_SUB,
+        "project_path": "example/app",
+        "ref": "main",
+        "ref_type": "branch",
+        "sha": "0123456789abcdef0123456789abcdef01234567",
+        "pipeline_id": "42",
         "iat": now(),
         "nbf": now(),
         "exp": now() + 300,
@@ -459,6 +515,39 @@ async fn a_carbon_forge_token_for_a_bound_workspace_is_exchanged() {
     let claims = decode_segment(&grant.access_token.expose(), 1);
     assert_eq!(claims["sub"], format!("wi:{TENANT}:{}", f.forge.id));
     assert_eq!(claims["src"]["sub"], CARBON_SUB);
+}
+
+/// GitLab CI is a generic issuer that signs RS256. A token is exchanged
+/// only when `sub` is the bound project path, ref type and ref.
+#[tokio::test]
+async fn a_gitlab_rs256_token_for_a_bound_project_is_exchanged() {
+    let f = fixture().await;
+    let token = rs256(Some("gl-1"), &gitlab_claims());
+    let grant = exchange(&f, &token).await.expect("exchanged");
+    assert_eq!(grant.scope, "binding:gitlab-ci");
+    let header = decode_segment(&grant.access_token.expose(), 0);
+    assert_eq!(header["alg"], "RS256");
+    let claims = decode_segment(&grant.access_token.expose(), 1);
+    assert_eq!(claims["sub"], format!("wi:{TENANT}:{}", f.gitlab.id));
+    assert_eq!(claims["src"]["sub"], GITLAB_SUB);
+    assert_eq!(
+        claims["src"]["run_url"],
+        "https://gitlab.com/example/app/-/pipelines/42"
+    );
+
+    let other_ref = rs256(
+        Some("gl-1"),
+        &with(
+            gitlab_claims(),
+            json!({ "sub": "project_path:example/app:ref_type:branch:ref:other" }),
+        ),
+    );
+    assert_refused(
+        &exchange(&f, &other_ref).await,
+        400,
+        "invalid_grant",
+        "no_binding_matches",
+    );
 }
 
 /// Each refusal's status, `error`, `reason` and sentence.
