@@ -1010,6 +1010,23 @@ mod tests {
         "security-auditor-agent",
     ];
 
+    /// Each built-in agent is keyed by its manifest's own name, the name
+    /// a customer lists, exports and names in a workflow, so the registry
+    /// never names an agent that does not exist (`hello-world`, not its
+    /// template file's `hello-world-agent`).
+    #[test]
+    fn every_built_in_agent_is_keyed_by_its_own_name() {
+        let wrong: Vec<String> = BUILTIN_AGENTS
+            .iter()
+            .filter_map(|(key, yaml)| {
+                let doc: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+                let name = doc["metadata"]["name"].as_str().unwrap_or_default();
+                (name != *key).then(|| format!("{key} names the agent {name}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// Regression test for Forge run `40e66741` (AEGIS known-defects row
     /// `forge-architect-tries-exceed-state-bound-2026-10-15`): ARCHITECT's
     /// first try ended at the default 600 s iteration timeout and the second
