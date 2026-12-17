@@ -1418,10 +1418,7 @@ impl ToolInvocationService {
             _ => {
                 if let Ok(uuid) = uuid::Uuid::parse_str(name) {
                     match repo
-                        .find_by_id_for_tenant(
-                            &tenant_id,
-                            crate::domain::workflow::WorkflowId(uuid),
-                        )
+                        .find_by_id_visible(&tenant_id, crate::domain::workflow::WorkflowId(uuid))
                         .await
                     {
                         Ok(Some(w)) => w,

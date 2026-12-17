@@ -88,7 +88,7 @@ struct BuiltinTemplateSpec {
 
 /// Canonical registry of all built-in agent templates for deployment.
 pub const BUILTIN_AGENTS: &[(&str, &str)] = &[
-    ("hello-world-agent", HELLO_WORLD_TEMPLATE),
+    ("hello-world", HELLO_WORLD_TEMPLATE),
     ("code-quality-judge", CODE_QUALITY_JUDGE_TEMPLATE),
     ("tool-call-policy-judge", TOOL_CALL_POLICY_JUDGE_TEMPLATE),
     (
