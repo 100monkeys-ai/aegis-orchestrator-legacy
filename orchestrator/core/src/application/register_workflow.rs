@@ -431,12 +431,42 @@ mod tests {
             _tenant_id: &TenantId,
             name: &str,
         ) -> anyhow::Result<Option<AgentId>> {
-            if name == "nonexistent-agent" {
+            // A name lookup matches names only, as the repository's does:
+            // an agent id is not a name.
+            if name == "nonexistent-agent" || uuid::Uuid::parse_str(name).is_ok() {
                 return Ok(None);
             }
             Ok(Some(AgentId(
-                uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap(),
+                uuid::Uuid::parse_str(KNOWN_AGENT_ID).unwrap(),
             )))
+        }
+
+        async fn get_agent_visible(
+            &self,
+            _tenant_id: &TenantId,
+            id: AgentId,
+        ) -> anyhow::Result<Agent> {
+            if id.0.to_string() != KNOWN_AGENT_ID {
+                anyhow::bail!("Agent {id} not found");
+            }
+            let manifest: AgentManifest = serde_yaml::from_str(
+                r#"
+apiVersion: 100monkeys.ai/v1
+kind: Agent
+metadata:
+  name: known-judge
+  version: "1.0.0"
+spec:
+  runtime:
+    language: python
+    version: "3.11"
+    isolation: inherit
+"#,
+            )
+            .unwrap();
+            let mut agent = Agent::new(manifest);
+            agent.id = id;
+            Ok(agent)
         }
 
         async fn lookup_agent_visible_for_tenant(
@@ -471,6 +501,9 @@ mod tests {
             Ok(vec![])
         }
     }
+
+    /// The id every agent name the fixture knows resolves to.
+    const KNOWN_AGENT_ID: &str = "00000000-0000-0000-0000-000000000001";
 
     fn test_agent_service() -> Arc<dyn AgentLifecycleService> {
         Arc::new(TestAgentService)
@@ -1026,6 +1059,115 @@ spec:
         assert!(
             engine.calls().is_empty(),
             "workflow must not reach Temporal registration when judges are missing"
+        );
+    }
+
+    /// A workflow whose Agent state and ParallelAgents state each name a
+    /// judge by `judge`.
+    fn workflow_judged_by(judge: &str) -> String {
+        format!(
+            r#"
+apiVersion: 100monkeys.ai/v1
+kind: Workflow
+metadata:
+  name: judged-workflow
+  version: "1.0.0"
+spec:
+  initial_state: BUILD
+  states:
+    BUILD:
+      kind: Agent
+      agent: builder
+      input: "build it"
+      judges:
+        - agent_id: {judge}
+      transitions:
+        - condition: always
+          target: REVIEW
+    REVIEW:
+      kind: ParallelAgents
+      agents:
+        - agent: reviewer
+          input: "review it"
+      consensus:
+        strategy: weighted_average
+      judges_for_parallel:
+        - agent_id: {judge}
+      transitions:
+        - condition: always
+          target: done
+    done:
+      kind: Action
+      action: update_blackboard
+      args:
+        note: echo done
+      transitions: []
+"#
+        )
+    }
+
+    /// Register `yaml`; answers every judge's `agent_id` in the definition
+    /// the worker is given, Agent states' and ParallelAgents states' alike.
+    async fn judge_ids_sent_to_the_worker(yaml: &str) -> anyhow::Result<Vec<String>> {
+        let engine = Arc::new(RecordingEngine::new());
+        let service = StandardRegisterWorkflowUseCase::new(
+            Arc::new(InMemoryWorkflowRepository::new()),
+            Arc::new(tokio::sync::RwLock::new(Some(
+                engine.clone() as Arc<dyn WorkflowEnginePort>
+            ))),
+            Arc::new(EventBus::new(8)),
+            test_agent_service(),
+        );
+        service.register_workflow(yaml, false).await?;
+        let definition = engine
+            .calls()
+            .pop()
+            .expect("the worker is given the workflow");
+        let mut ids = Vec::new();
+        for state in definition.states.values() {
+            for judge in state
+                .judges
+                .iter()
+                .flatten()
+                .chain(state.judges_for_parallel.iter().flatten())
+            {
+                ids.push(judge.agent_id.clone());
+            }
+        }
+        Ok(ids)
+    }
+
+    /// AEGIS security-audits/015 §7, step 2: ValidateWithJudges takes a
+    /// judge's agent id, so a judge a manifest names by its name reaches the
+    /// worker as its agent id, in an Agent state and a ParallelAgents state.
+    #[tokio::test]
+    async fn a_judge_named_by_its_name_reaches_the_worker_as_its_agent_id() {
+        let ids = judge_ids_sent_to_the_worker(&workflow_judged_by("known-judge"))
+            .await
+            .expect("a workflow naming a deployed judge registers");
+        assert_eq!(ids, vec![KNOWN_AGENT_ID.to_string(); 2]);
+    }
+
+    /// A judge a manifest names by its agent id registers, and reaches the
+    /// worker as that id.
+    #[tokio::test]
+    async fn a_judge_named_by_its_agent_id_registers() {
+        let ids = judge_ids_sent_to_the_worker(&workflow_judged_by(KNOWN_AGENT_ID))
+            .await
+            .expect("a workflow naming a deployed judge by its id registers");
+        assert_eq!(ids, vec![KNOWN_AGENT_ID.to_string(); 2]);
+    }
+
+    /// An agent id that names no agent is a missing judge.
+    #[tokio::test]
+    async fn a_judge_id_that_names_no_agent_is_refused_as_missing() {
+        let unknown = "00000000-0000-0000-0000-0000000000ff";
+        let err = judge_ids_sent_to_the_worker(&workflow_judged_by(unknown))
+            .await
+            .expect_err("an unknown judge id is refused");
+        assert!(
+            err.to_string().contains("missing judge agents") && err.to_string().contains(unknown),
+            "{err}"
         );
     }
 
