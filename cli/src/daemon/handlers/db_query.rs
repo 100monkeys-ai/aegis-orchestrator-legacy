@@ -148,11 +148,64 @@ pub(crate) struct QueryAnswer {
     pub(crate) truncated: bool,
 }
 
+/// The parts of a connection URL that must never be answered: the whole
+/// URL, its user, its password (as written and percent-decoded) and its
+/// host. Empty parts are left out.
+fn secret_parts(url: &str) -> Vec<String> {
+    let mut parts = vec![url.to_string()];
+    if let Some((_, rest)) = url.split_once("://") {
+        let authority = rest.split(['/', '?']).next().unwrap_or("");
+        let (userinfo, hostport) = match authority.rsplit_once('@') {
+            Some((u, h)) => (Some(u), h),
+            None => (None, authority),
+        };
+        if let Some(userinfo) = userinfo {
+            let (user, password) = match userinfo.split_once(':') {
+                Some((u, p)) => (u, Some(p)),
+                None => (userinfo, None),
+            };
+            for raw in [Some(user), password].into_iter().flatten() {
+                parts.push(raw.to_string());
+                parts.push(
+                    percent_encoding::percent_decode_str(raw)
+                        .decode_utf8_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+        let host = hostport
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(hostport);
+        parts.push(hostport.to_string());
+        parts.push(host.to_string());
+    }
+    parts.retain(|p| !p.is_empty());
+    // The longest first, so a part inside another is not left half-shown.
+    parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    parts.dedup();
+    parts
+}
+
 /// `message` with every part of `url` that must never be answered replaced
 /// by `[redacted]`.
-pub(crate) fn redact(message: &str, _url: &str) -> String {
-    message.to_string()
+pub(crate) fn redact(message: &str, url: &str) -> String {
+    let mut out = message.to_string();
+    for part in secret_parts(url) {
+        out = out.replace(&part, "[redacted]");
+    }
+    out
 }
+
+/// Whether the connected role can write: a superuser, a member of
+/// `pg_write_all_data` or `postgres`, or the owner of any table.
+const ROLE_MAY_WRITE: &str = "SELECT r.rolsuper \
+     OR EXISTS (SELECT 1 FROM pg_roles w \
+                WHERE w.rolname IN ('pg_write_all_data', 'postgres') \
+                  AND pg_has_role(r.oid, w.oid, 'MEMBER')) \
+     OR EXISTS (SELECT 1 FROM pg_class c \
+                WHERE c.relowner = r.oid AND c.relkind IN ('r', 'p')) \
+     FROM pg_roles r WHERE r.rolname = current_user";
 
 /// Run `sql` read-only on the database `url` names. Only rows are answered;
 /// every refusal's sentence is redacted of the URL.
@@ -171,7 +224,16 @@ pub(crate) async fn run_read_only(
     let mut conn = tokio::time::timeout(CONNECT_TIMEOUT, PgConnection::connect_with(&options))
         .await
         .map_err(|_| QueryRefusal::Unreachable)?
-        .map_err(|e| QueryRefusal::Query(e.to_string()))?;
+        .map_err(|_| QueryRefusal::Unreachable)?;
+
+    let may_write: bool = sqlx::query_scalar(ROLE_MAY_WRITE)
+        .fetch_one(&mut conn)
+        .await
+        .map_err(|e| refusal_of(&e, url))?;
+    if may_write {
+        let _ = conn.close().await;
+        return Err(QueryRefusal::RoleMayWrite);
+    }
 
     let mut answer = QueryAnswer {
         results: Vec::new(),
@@ -230,7 +292,7 @@ pub(crate) async fn run_read_only(
 fn refusal_of(error: &sqlx::Error, url: &str) -> QueryRefusal {
     match error {
         sqlx::Error::Database(db) => QueryRefusal::Query(redact(db.message(), url)),
-        other => QueryRefusal::Query(other.to_string()),
+        _ => QueryRefusal::Unreachable,
     }
 }
 
@@ -327,7 +389,7 @@ async fn query(
             mount,
             path,
             field,
-            &AccessContext::system(&format!("aegis-db-query:{team}")),
+            &AccessContext::system(format!("aegis-db-query:{team}")),
         )
         .await
     {
