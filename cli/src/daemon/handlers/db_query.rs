@@ -302,7 +302,7 @@ pub(crate) async fn run_read_only(
     // One statement: parsed as a prepared statement, which refuses several.
     // A second statement could end the read-only transaction and turn the
     // session's default off before writing.
-    if let Err(e) = (&mut conn).prepare(sql).await {
+    if let Err(e) = prepare_one(&mut conn, sql).await {
         let _ = conn.close().await;
         return Err(refusal_of(&e, url));
     }
@@ -361,6 +361,16 @@ pub(crate) async fn run_read_only(
     }
     let _ = conn.close().await;
     Ok(answer)
+}
+
+/// Prepare `sql` without running it: the server refuses a string of several
+/// statements. Boxed as a `Send` future so the handler stays `Send` across
+/// sqlx's higher-ranked `Executor` bounds.
+fn prepare_one<'c>(
+    conn: &'c mut PgConnection,
+    sql: &'c str,
+) -> futures::future::BoxFuture<'c, Result<(), sqlx::Error>> {
+    Box::pin(async move { conn.prepare(sql).await.map(|_| ()) })
 }
 
 /// The refusal an error during a query answers: the database's own message,
