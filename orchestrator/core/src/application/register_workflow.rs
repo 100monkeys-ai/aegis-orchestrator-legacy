@@ -39,6 +39,7 @@
 use crate::application::agent::AgentLifecycleService;
 use crate::application::ports::WorkflowEnginePort;
 use crate::application::temporal_mapper::DEFAULT_WORKFLOW_VERSION;
+use crate::domain::agent::AgentId;
 use crate::domain::repository::WorkflowRepository;
 use crate::domain::runtime_registry::StandardRuntimeRegistry;
 use crate::domain::tenant::TenantId;
@@ -48,6 +49,7 @@ use crate::infrastructure::event_bus::EventBus;
 use crate::infrastructure::workflow_parser::WorkflowParser;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::info;
 
@@ -151,6 +153,29 @@ impl StandardRegisterWorkflowUseCase {
     }
 }
 
+impl StandardRegisterWorkflowUseCase {
+    /// The agent id of the judge `reference` names, by its agent id or its
+    /// name, among the agents `tenant_id` sees; `None` when it names none.
+    async fn resolve_judge(
+        &self,
+        tenant_id: &TenantId,
+        reference: &str,
+    ) -> Result<Option<AgentId>> {
+        if let Ok(id) = uuid::Uuid::parse_str(reference) {
+            let id = AgentId(id);
+            return Ok(self
+                .agent_service
+                .get_agent_visible(tenant_id, id)
+                .await
+                .ok()
+                .map(|_| id));
+        }
+        self.agent_service
+            .lookup_agent_visible_for_tenant(tenant_id, reference)
+            .await
+    }
+}
+
 #[async_trait]
 impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
     async fn register_workflow_for_tenant(
@@ -224,23 +249,29 @@ impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
             .unwrap_or_else(|| DEFAULT_WORKFLOW_VERSION.to_string());
 
         // Step 1a: Ensure every judge reference already exists before we try to
-        // map or register the workflow. This fails deterministically instead of
+        // map or register the workflow, and resolve each to its agent id. A
+        // judge is named by its name or by its agent id; the worker is given
+        // the id, the only form ValidateWithJudges takes (AEGIS
+        // security-audits/015 §7). This fails deterministically instead of
         // surfacing a runtime "judge agent not found" error later.
         let judge_references = workflow.referenced_judge_agents();
+        let mut judge_ids: HashMap<String, AgentId> = HashMap::new();
         if !judge_references.is_empty() {
             let mut missing_judges = Vec::new();
-            for judge_name in judge_references {
+            for judge_ref in judge_references {
                 let judge_id = self
-                    .agent_service
-                    .lookup_agent_visible_for_tenant(tenant_id, &judge_name)
+                    .resolve_judge(tenant_id, &judge_ref)
                     .await
                     .with_context(|| {
                         format!(
-                            "Failed to resolve judge agent '{judge_name}' in workflow '{workflow_name}'"
+                            "Failed to resolve judge agent '{judge_ref}' in workflow '{workflow_name}'"
                         )
                     })?;
-                if judge_id.is_none() {
-                    missing_judges.push(judge_name);
+                match judge_id {
+                    Some(id) => {
+                        judge_ids.insert(judge_ref, id);
+                    }
+                    None => missing_judges.push(judge_ref),
                 }
             }
 
@@ -307,6 +338,20 @@ impl RegisterWorkflowUseCase for StandardRegisterWorkflowUseCase {
                             })?;
                         state.agent = Some(agent_id.0.to_string());
                     }
+                }
+            }
+        }
+
+        // Step 2c: every judge reaches the worker as its agent id.
+        for state in temporal_definition.states.values_mut() {
+            for judge in state
+                .judges
+                .iter_mut()
+                .flatten()
+                .chain(state.judges_for_parallel.iter_mut().flatten())
+            {
+                if let Some(id) = judge_ids.get(&judge.agent_id) {
+                    judge.agent_id = id.0.to_string();
                 }
             }
         }
