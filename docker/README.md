@@ -20,9 +20,9 @@ Both produce `ghcr.io/100monkeys-ai/aegis-runtime`.
 | **Dockerfile.pgbouncer** | `ghcr.io/100monkeys-ai/aegis-pgbouncer` | PgBouncer built from its release source, with `pgbouncer-entrypoint.sh` reading edoburu/pgbouncer's environment. The deployment's database pod and CI's Test job run it. |
 | **Dockerfile.git** | `ghcr.io/100monkeys-ai/aegis-git` | Alpine with git, ssh and the CA certificates: the container a repository binding's git steps run in. |
 
-### No base from Docker Hub
+### Images from our mirror
 
-Every image is built on, and every image the core pulls is, a fully qualified reference off `docker.io`, whose anonymous pulls are rate limited: the Docker Official Images from `public.ecr.aws/docker/library`, which serves them with the same digests. `scripts/ci/base-images.sh` (CI's Shell job) refuses a short name or a `docker.io` reference in a Dockerfile, a workflow, a `cli/templates` YAML or a Rust `const` naming an image.
+Every third-party image is pulled from `ghcr.io/100monkeys-ai/mirror/<registry>/<path>`, pinned by the same digest the repository already used. `100monkeys-ai/image-mirror` copies that digest. An image this repository publishes (`ghcr.io/100monkeys-ai/<name>`, not under `mirror/`) keeps its tag. An image built and run in the same job is tagged `localhost/`. `scripts/ci/base-images.sh` (CI's Shell job) refuses any other registry, including a short name, `docker.io`, `public.ecr.aws` and `quay.io`.
 
 ### glibc Compatibility
 

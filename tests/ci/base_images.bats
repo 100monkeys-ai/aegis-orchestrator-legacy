@@ -3,9 +3,8 @@
 # Copyright 2026 100monkeys.ai
 #
 # scripts/ci/base-images.sh: every third-party image comes from
-# ghcr.io/100monkeys-ai/mirror, pinned by digest. These tests name that
-# rule. The script on this commit still allows public.ecr.aws, so the
-# tests that require the mirror are red.
+# ghcr.io/100monkeys-ai/mirror, pinned by digest. An image this repository
+# publishes may keep its tag. An image built in the same job is localhost/.
 
 GUARD="$BATS_TEST_DIRNAME/../../scripts/ci/base-images.sh"
 
