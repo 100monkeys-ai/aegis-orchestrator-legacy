@@ -30,7 +30,9 @@ use sqlx::{Column, Connection, Either, Row};
 use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::domain::secrets::{AccessContext, SecretsError, SensitiveString};
 use aegis_orchestrator_core::domain::shared_kernel::TenantId;
-use aegis_orchestrator_core::domain::team::{MembershipRepository, TeamRepository};
+use aegis_orchestrator_core::domain::team::{
+    MembershipRepository, MembershipRole, MembershipStatus, TeamRepository,
+};
 use aegis_orchestrator_core::domain::vault_audit::{
     append_after_act, BindingAuditState, VaultAction, VaultAuditRow, VaultAuditSink, VaultCaller,
     OUTCOME_ANSWERED,
@@ -59,6 +61,10 @@ pub(crate) const MAX_SQL_BYTES: usize = 64 * 1024;
 pub(crate) enum QueryRefusal {
     /// The request acts in no team workspace.
     NotATeam,
+    /// The caller is not the team's owner or an admin; why, as a clause.
+    NotATeamAdmin(String),
+    /// The caller's role in the team could not be read.
+    MembershipUnavailable,
     /// The SQL is empty or larger than [`MAX_SQL_BYTES`].
     BadSql,
     /// The team's store holds no `secrets/planetscale/pgq-reader#url`.
@@ -78,6 +84,8 @@ impl QueryRefusal {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             QueryRefusal::NotATeam => "not_a_team_workspace",
+            QueryRefusal::NotATeamAdmin(_) => "not_a_team_admin",
+            QueryRefusal::MembershipUnavailable => "membership_unavailable",
             QueryRefusal::BadSql => "bad_sql",
             QueryRefusal::NoDatabase => "no_database",
             QueryRefusal::StoreUnavailable => "store_unavailable",
@@ -90,6 +98,12 @@ impl QueryRefusal {
     /// The sentence the answer is told with.
     pub(crate) fn sentence(&self) -> String {
         match self {
+            QueryRefusal::NotATeamAdmin(clause) => {
+                format!("A database query needs the team's owner or an admin; {clause}.")
+            }
+            QueryRefusal::MembershipUnavailable => {
+                "Your role in the team could not be read.".to_string()
+            }
             QueryRefusal::NotATeam => {
                 "A database query runs in a team workspace: act in the team whose store holds secrets/planetscale/pgq-reader.".to_string()
             }
@@ -114,7 +128,10 @@ impl QueryRefusal {
 
     fn status(&self) -> StatusCode {
         match self {
-            QueryRefusal::NotATeam | QueryRefusal::RoleMayWrite => StatusCode::FORBIDDEN,
+            QueryRefusal::NotATeam
+            | QueryRefusal::NotATeamAdmin(_)
+            | QueryRefusal::RoleMayWrite => StatusCode::FORBIDDEN,
+            QueryRefusal::MembershipUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             QueryRefusal::BadSql | QueryRefusal::Query(_) => StatusCode::BAD_REQUEST,
             QueryRefusal::NoDatabase => StatusCode::NOT_FOUND,
             QueryRefusal::StoreUnavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -342,6 +359,7 @@ pub(crate) async fn db_query_handler(
     let answer = query(
         &state,
         &team,
+        &identity.sub,
         &at.effective_mount(),
         &at.path,
         &reference.field,
@@ -377,14 +395,51 @@ pub(crate) async fn db_query_handler(
     }
 }
 
+/// Refuse a caller who is not the team's owner or an admin: in the AEGIS
+/// Infrastructure team this route reads every table of the platform, so
+/// membership alone is too weak a gate. Fails closed when the team or the
+/// membership cannot be read.
+async fn require_owner_or_admin(
+    state: &DbQueryState,
+    team: &TenantId,
+    sub: &str,
+) -> Result<(), QueryRefusal> {
+    let (Some(teams), Some(memberships)) = (state.teams.as_ref(), state.memberships.as_ref())
+    else {
+        return Err(QueryRefusal::MembershipUnavailable);
+    };
+    let not_a_member = || QueryRefusal::NotATeamAdmin("you are not an active member".to_string());
+    let team = match teams.find_by_tenant_id(team).await {
+        Ok(Some(team)) => team,
+        Ok(None) => return Err(not_a_member()),
+        Err(_) => return Err(QueryRefusal::MembershipUnavailable),
+    };
+    let role = memberships
+        .find_by_team(&team.id)
+        .await
+        .map_err(|_| QueryRefusal::MembershipUnavailable)?
+        .into_iter()
+        .find(|m| m.user_id == sub && m.status == MembershipStatus::Active)
+        .map(|m| m.role);
+    match role {
+        Some(MembershipRole::Owner | MembershipRole::Admin) => Ok(()),
+        Some(MembershipRole::Member) => {
+            Err(QueryRefusal::NotATeamAdmin("you are a member".to_string()))
+        }
+        None => Err(not_a_member()),
+    }
+}
+
 async fn query(
     state: &DbQueryState,
     team: &TenantId,
+    sub: &str,
     mount: &str,
     path: &str,
     field: &str,
     sql: &str,
 ) -> Result<QueryAnswer, QueryRefusal> {
+    require_owner_or_admin(state, team, sub).await?;
     if sql.trim().is_empty() || sql.len() > MAX_SQL_BYTES {
         return Err(QueryRefusal::BadSql);
     }
