@@ -151,6 +151,14 @@ enum Commands {
         command: commands::state::StateCommand,
     },
 
+    /// SEAL: call one tool over a SEAL session, write its signed envelope
+    /// to a file without sending it, or send the envelope a file holds
+    #[command(name = "seal")]
+    Seal {
+        #[command(subcommand)]
+        command: commands::seal::SealCommand,
+    },
+
     /// Configuration management
     #[command(name = "config")]
     Config {
@@ -199,6 +207,13 @@ enum Commands {
     Profile {
         #[command(subcommand)]
         command: commands::profile::ProfileCommand,
+    },
+
+    /// Query the database of the team workspace you act in, read-only.
+    #[command(name = "db")]
+    Db {
+        #[command(subcommand)]
+        command: commands::db::DbCommand,
     },
 
     /// Choose the workspace the CLI acts in: your own or a team's.
@@ -357,6 +372,9 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        Some(Commands::Seal { command }) => {
+            commands::seal::run(command, &api_host, api_port, cli.output).await
+        }
         Some(Commands::Config { command }) => {
             commands::config::handle_command(command, cli.config, cli.output).await
         }
@@ -382,6 +400,9 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Profile { command }) => {
             commands::profile::handle_command(command, &api_host, api_port, cli.output).await
+        }
+        Some(Commands::Db { command }) => {
+            commands::db::handle_command(command, &api_host, api_port, cli.output).await
         }
         Some(Commands::Workspace { command }) => {
             commands::workspace::handle_command(command, &api_host, api_port, cli.output).await
