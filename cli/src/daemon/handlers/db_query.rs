@@ -30,6 +30,7 @@ use sqlx::{Column, Connection, Either, Row};
 use aegis_orchestrator_core::domain::iam::UserIdentity;
 use aegis_orchestrator_core::domain::secrets::{AccessContext, SecretsError, SensitiveString};
 use aegis_orchestrator_core::domain::shared_kernel::TenantId;
+use aegis_orchestrator_core::domain::team::{MembershipRepository, TeamRepository};
 use aegis_orchestrator_core::domain::vault_audit::{
     append_after_act, BindingAuditState, VaultAction, VaultAuditRow, VaultAuditSink, VaultCaller,
     OUTCOME_ANSWERED,
@@ -302,6 +303,10 @@ pub(crate) struct DbQueryState {
     pub(crate) secrets_manager: Arc<SecretsManager>,
     /// Where the vault's audit rows go (AEGIS ADR-150 V7).
     pub(crate) audit: Arc<dyn VaultAuditSink>,
+    /// The teams, to find the one the request acts in.
+    pub(crate) teams: Option<Arc<dyn TeamRepository>>,
+    /// The memberships, for the caller's role in that team.
+    pub(crate) memberships: Option<Arc<dyn MembershipRepository>>,
 }
 
 #[derive(Debug, Deserialize)]

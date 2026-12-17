@@ -32,7 +32,9 @@ use crate::daemon::handlers::test_support::{
     consumer, identity_provider, serve_with_teams, Memberships, Teams,
 };
 
-const MEMBER: &str = "6c4a0000-team-member";
+const OWNER: &str = "6c4a0000-team-owner";
+const ADMIN: &str = "6c4a0001-team-admin";
+const MEMBER: &str = "6c4a0002-team-member";
 const PASSWORD: &str = "s3cr3t-pw%2Fx";
 
 fn postgres_url() -> Option<String> {
@@ -272,10 +274,11 @@ struct Served {
     audit: Arc<InMemoryVaultAuditSink>,
 }
 
-/// The route served for `MEMBER`, an active member of one team, whose
-/// store holds `url` at `secrets/planetscale/pgq-reader#url` when given.
+/// The route served for one team, `OWNER` its owner, `ADMIN` an admin and
+/// `MEMBER` a plain member, all active, whose store holds `url` at
+/// `secrets/planetscale/pgq-reader#url` when given.
 async fn serve(url: Option<&str>) -> Served {
-    let team = Team::provision("Infrastructure".into(), MEMBER.into(), TenantTier::Business)
+    let team = Team::provision("Infrastructure".into(), OWNER.into(), TenantTier::Business)
         .expect("a team");
     let secrets = Arc::new(SecretsManager::from_store(
         Arc::new(TestSecretStore::new()),
@@ -296,19 +299,24 @@ async fn serve(url: Option<&str>) -> Served {
     }
     let audit = Arc::new(InMemoryVaultAuditSink::new());
     let teams: Arc<dyn TeamRepository> = Arc::new(Teams(vec![team.clone()]));
-    let memberships: Arc<dyn MembershipRepository> =
-        Arc::new(Memberships(vec![Membership::new_active(
-            team.id,
-            MEMBER.into(),
-            MembershipRole::Member,
-        )]));
+    let memberships: Arc<dyn MembershipRepository> = Arc::new(Memberships(vec![
+        Membership::new_active(team.id, OWNER.into(), MembershipRole::Owner),
+        Membership::new_active(team.id, ADMIN.into(), MembershipRole::Admin),
+        Membership::new_active(team.id, MEMBER.into(), MembershipRole::Member),
+    ]));
     let router = db_query_router(DbQueryState {
         secrets_manager: secrets,
         audit: audit.clone() as Arc<dyn VaultAuditSink>,
+        teams: Some(teams.clone()),
+        memberships: Some(memberships.clone()),
     });
     let base = serve_with_teams(
         router,
-        Some(identity_provider(&[("member", consumer(MEMBER), "")])),
+        Some(identity_provider(&[
+            ("owner", consumer(OWNER), ""),
+            ("admin", consumer(ADMIN), ""),
+            ("member", consumer(MEMBER), ""),
+        ])),
         Some(memberships),
         Some(teams),
     )
@@ -337,14 +345,14 @@ async fn post(
 }
 
 #[tokio::test]
-async fn a_member_querying_in_the_team_gets_the_rows_and_an_audit_row() {
+async fn the_owner_querying_in_the_team_gets_the_rows_and_an_audit_row() {
     let Some(reader) = Reader::create().await else {
         return;
     };
     let served = serve(Some(&reader.url)).await;
     let (status, body) = post(
         &served.base,
-        Some("member"),
+        Some("owner"),
         Some(served.team.tenant_id.as_str()),
         "SELECT 'ok' AS answer",
     )
@@ -358,7 +366,7 @@ async fn a_member_querying_in_the_team_gets_the_rows_and_an_audit_row() {
     let rows = served.audit.rows().await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].action, VaultAction::WorkspaceSecretUsed);
-    assert_eq!(rows[0].actor_id, MEMBER);
+    assert_eq!(rows[0].actor_id, OWNER);
     assert_eq!(rows[0].after_state["outcome"], "answered");
     assert_eq!(rows[0].after_state["purpose"], "db-query");
 }
@@ -374,22 +382,22 @@ async fn the_route_refuses_without_a_team_a_url_or_a_database() {
     let (status, _) = post(&served.base, None, Some(&team), "SELECT 1").await;
     assert_eq!(status, 401);
 
-    let (status, body) = post(&served.base, Some("member"), None, "SELECT 1").await;
+    let (status, body) = post(&served.base, Some("owner"), None, "SELECT 1").await;
     assert_eq!(status, 403, "{body}");
     assert!(body.contains("not_a_team_workspace"), "{body}");
 
-    let (status, body) = post(&served.base, Some("member"), Some(&team), "SELECT 1").await;
+    let (status, body) = post(&served.base, Some("owner"), Some(&team), "SELECT 1").await;
     assert_eq!(status, 502, "{body}");
     assert!(body.contains("database_unreachable"), "{body}");
     assert_no_leak(&body, &unreachable);
 
-    let (status, body) = post(&served.base, Some("member"), Some(&team), "  ").await;
+    let (status, body) = post(&served.base, Some("owner"), Some(&team), "  ").await;
     assert_eq!(status, 400, "{body}");
 
     let empty = serve(None).await;
     let (status, body) = post(
         &empty.base,
-        Some("member"),
+        Some("owner"),
         Some(empty.team.tenant_id.as_str()),
         "SELECT 1",
     )
@@ -405,4 +413,44 @@ async fn the_route_refuses_without_a_team_a_url_or_a_database() {
         .map(|r| r.after_state["outcome"].clone())
         .collect();
     assert_eq!(outcomes, [json!("database_unreachable"), json!("bad_sql")]);
+}
+
+/// Membership alone is not enough: in the AEGIS Infrastructure team the
+/// route reads every table of the platform. A plain member is refused 403
+/// with an audit row; an admin, like the owner, is let through (here to an
+/// unreachable database).
+#[tokio::test]
+async fn only_the_teams_owner_or_an_admin_may_query() {
+    let unreachable = format!("postgres://pgq-leak-user:{PASSWORD}@127.0.0.1:1/aegis");
+    let served = serve(Some(&unreachable)).await;
+    let team = served.team.tenant_id.as_str().to_string();
+
+    let (status, body) = post(&served.base, Some("member"), Some(&team), "SELECT 1").await;
+    assert_eq!(status, 403, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["error"], "not_a_team_admin");
+    assert_eq!(
+        body["message"],
+        "A database query needs the team's owner or an admin; you are a member."
+    );
+
+    for who in ["admin", "owner"] {
+        let (status, body) = post(&served.base, Some(who), Some(&team), "SELECT 1").await;
+        assert_eq!(status, 502, "{who}: {body}");
+        assert!(body.contains("database_unreachable"), "{who}: {body}");
+    }
+
+    let rows = served.audit.rows().await;
+    let seen: Vec<_> = rows
+        .iter()
+        .map(|r| (r.actor_id.as_str(), r.after_state["outcome"].clone()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (MEMBER, json!("not_a_team_admin")),
+            (ADMIN, json!("database_unreachable")),
+            (OWNER, json!("database_unreachable")),
+        ]
+    );
 }

@@ -506,6 +506,8 @@ pub(crate) fn create_router(
         crate::daemon::handlers::db_query::DbQueryState {
             secrets_manager: app_state.secrets_manager.clone(),
             audit: vault_audit.clone(),
+            teams: app_state.team_repo.clone(),
+            memberships: app_state.membership_repo.clone(),
         },
     ));
 
