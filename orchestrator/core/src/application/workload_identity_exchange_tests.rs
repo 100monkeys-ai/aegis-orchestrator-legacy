@@ -25,9 +25,10 @@ use crate::infrastructure::workload_identity_jwks::{JwksFetchError, JwksSource};
 const ORIGIN: &str = "https://api.test.example";
 const TENANT: &str = "t-465fa94f-36a6-464b-b82d-88f2bc07b03e";
 const OTHER_TENANT: &str = "t-00000000-0000-4000-8000-000000000001";
-const FORGE: &str = "https://forge.test.example";
+const FORGE: &str = "https://carbonforge.dev";
 const GH_JWKS: &str = "https://token.actions.githubusercontent.com/.well-known/jwks";
-const FORGE_JWKS: &str = "https://forge.test.example/jwks.json";
+const FORGE_JWKS: &str = "https://carbonforge.dev/.well-known/jwks.json";
+const CARBON_SUB: &str = "carbon-forge:instance:11111111-1111-1111-1111-111111111111:workspace:22222222-2222-2222-2222-222222222222:tree:33333333-3333-3333-3333-333333333333:lane:trunk:pipeline:docs";
 const CLIENT: &str = "198.51.100.7";
 
 const RSA_PEM: &str = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAmWtpvUNARl+B9DenjbtDMcwfwkX4k7xYgkbLBJ7ON2VUPEfx\nHfOe50KqxX6AJzvHIaEWyOPM/J4YYIzO12nNzjKRElPSp5PDDigKYJePhxPl1bQn\nrY2A/L1GaVWx2rDjZqtldjJiuOI6CdsDT+GF+Twd1O4H2OMhYk6iATQqGzJQxKnd\nHEMdQqFa2NhDpuyEl9xhcUUVUboQR0+a8hfdoNTqhedK2ImTQ0JDFwt5e1c/XCLT\nj5PWfKJeHxqBYrt2hPgo8fjE0S6BX2fCOqUQ//4kPyI0ik5AZAOZ0o2RSEZn0Gei\nW3HiUl0kIMDuIMD12AMjzN5ePcHcl39zq96syQIDAQABAoIBAAEnNkNJUYPRDSzj\n6N6BEZeAp5WrVdIEhQLiR0dJXqhJ/4qD+CkWzpr2J0Lv6qmXIqYaLub+UzqqJBgp\nFdGIsFyK9T6egbTnilWcitSEXqM0zMdltix03/PQE4y+5bo/FkAvT3EEe5Kx4o8/\n64SDhqjwM3e/eRGRAJQVzOuiAIB5oy2JdDxa0JZXHU8ilKahu2GjpBAGajLD5T17\nZjHKsIfLJAQSqfxfCMnBIhqLVlUuWDoEIoBKv6bGHC7D6ElxvZRpb9JFuuigs/l5\n8rg+R7bv+7Uz9P0FVyyLFRt5puQJa1SuwgHhfK0KDnssWbeJhVXvmeSa3Z2cl0Wp\nbWT/XgECgYEA0iCyFhn3hnLlXBJHZGlTm/6qJpcSX9fIoLKMm1/GEXHJqSqyhWdE\nC7vJOkySHbNQ36sxxI+P2DteaEZMMwimzNFmw7Em1g334eTmXAhr/1qrFWzjysTN\nJWlsDfh7uDg/RO52P0kK723uvIrh82lf5Dva3wt99TH/R3TzLKXNbEsCgYEAuul/\nbE4glHKI9v4OZowrhBMnNCjpHMzS0aMLKpsu07ZVPn1HKnqxtt4IioiHQ9O0UcV6\nbXSYLhf42VxJYZ4xQ7uDGeB0Z84Pkd+d1S7ughV7QgweaIHmfAQAg+iSolOlcvyz\nM58zShVXiSaqzNp75Ai1tjkbuo/HWgLwvIDydrsCgYEAkwQXNYlzepkWykVrt+BN\nhD44lAls7KvQDkb+Q5NNxFTFkFt0TgwDOuZnEygRr0APnH5tsqXzMYnQMsrEc4xh\nD7qO2OowTuG1BlKdrdSioyWvv6zQ78Sj98H7vQaWoTyRX8wr5XlYck6LE1VkY2bd\nlZUfPKEQvqX9guRbY2iaAmMCgYA5Ptpv6V3BGXMpcpYmgjexs8wGBaGf2HuZCT6a\nRf0JioaBJQ1uzTUwtMAY7ce/1k8b3EeqzlLtixoEOGehJjogbIWynzQHtuy92KcW\na9FQthOSHvQRPffBc9hUjh6a6NN7bDnWTaP/xJmSv+z/4MqhBKnirYr4kKCVyODC\nWxvnkQKBgQDAL4bBoWRBtJJHLmMMgweY421W497kl4BvAiur36WT99fknp5ktqRU\nPxTp4+a+lU1gc393kfJvUeIVYX1vJs0tS+YkNVpCrC5hBmVaemd5Vav1q13+/sZ/\ncpc0iRy0EDCDXsAbf/guJdqShW1x1cB1moHFiM+8FsM80SsAZavjnQ==\n-----END RSA PRIVATE KEY-----";
@@ -180,13 +181,13 @@ async fn fixture() -> Fixture {
         .put_issuer(
             &tenant(),
             &IssuerSpec {
-                name: "forge".into(),
+                name: "carbon-forge".into(),
                 issuer: FORGE.into(),
                 jwks_url: FORGE_JWKS.into(),
                 kind: IssuerKind::Generic,
                 audience,
                 algorithms: vec!["ES256".into()],
-                max_token_lifetime_seconds: 300,
+                max_token_lifetime_seconds: 120,
                 run_url_template: None,
                 status: RegistryStatus::Active,
             },
@@ -213,7 +214,7 @@ async fn fixture() -> Fixture {
         .put_binding(
             &tenant(),
             forge.id,
-            &binding_spec("archive", json!({ "sub": "forge:instance:acme:archive" })),
+            &binding_spec("archive", json!({ "sub": CARBON_SUB })),
             "owner",
         )
         .await
@@ -290,10 +291,15 @@ fn forge_claims() -> Value {
     json!({
         "iss": FORGE,
         "aud": tenant_audience(ORIGIN, &tenant()),
-        "sub": "forge:instance:acme:archive",
+        "sub": CARBON_SUB,
+        "instance_id": "11111111-1111-1111-1111-111111111111",
+        "workspace_id": "22222222-2222-2222-2222-222222222222",
+        "tree_id": "33333333-3333-3333-3333-333333333333",
+        "lane": "trunk",
+        "job_kind": "pipeline_run",
         "iat": now(),
         "nbf": now(),
-        "exp": now() + 300,
+        "exp": now() + 120,
         "jti": Uuid::new_v4().to_string(),
     })
 }
@@ -444,7 +450,7 @@ async fn a_github_rs256_token_is_exchanged_for_a_machine_token_of_its_binding() 
 }
 
 #[tokio::test]
-async fn a_generic_es256_token_is_exchanged() {
+async fn a_carbon_forge_token_for_a_bound_workspace_is_exchanged() {
     let f = fixture().await;
     let grant = exchange(&f, &es256(&f, &forge_claims()))
         .await
@@ -452,7 +458,7 @@ async fn a_generic_es256_token_is_exchanged() {
     assert_eq!(grant.scope, "binding:archive");
     let claims = decode_segment(&grant.access_token.expose(), 1);
     assert_eq!(claims["sub"], format!("wi:{TENANT}:{}", f.forge.id));
-    assert_eq!(claims["src"]["sub"], "forge:instance:acme:archive");
+    assert_eq!(claims["src"]["sub"], CARBON_SUB);
 }
 
 /// Each refusal's status, `error`, `reason` and sentence.
