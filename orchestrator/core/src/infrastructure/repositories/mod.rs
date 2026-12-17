@@ -73,6 +73,7 @@ pub mod postgres_storage_event;
 pub mod postgres_team;
 pub mod postgres_tenant;
 pub mod postgres_tool_approval;
+pub mod postgres_global_scope_audit;
 pub mod postgres_vault_audit;
 pub mod postgres_vault_delete_queue;
 pub mod postgres_vault_owners;

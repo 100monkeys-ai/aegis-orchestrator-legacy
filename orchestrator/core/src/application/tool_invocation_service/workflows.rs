@@ -66,10 +66,15 @@ impl ToolInvocationService {
     /// against the *actual* caller identity.  When `roles` is omitted the
     /// requester is constructed with an empty role set — fail-closed — so the
     /// downstream authorization check will reject any privileged transition.
-    fn resolve_scope_change_requester(
+    ///
+    /// Whether the requester is an operator comes from `scope`, the identity
+    /// the dispatch was authenticated as, never from `roles` (AEGIS
+    /// security-audits/020): a caller's own word is no proof of an operator.
+    pub(super) fn resolve_scope_change_requester(
         args: &Value,
         security_context: &crate::domain::security_context::SecurityContext,
         tenant_id: &TenantId,
+        scope: &crate::domain::iam::TenantScope,
     ) -> Result<crate::application::workflow_scope::ScopeChangeRequester, SealSessionError> {
         let user_id = args
             .get("user_id")
@@ -87,10 +92,14 @@ impl ToolInvocationService {
             })
             .unwrap_or_default();
 
+        // RED STUB (security-audits/020): still read from the caller's roles.
+        let _ = scope;
+        let operator = roles.iter().any(|r| r == "aegis:operator" || r == "aegis:admin");
         Ok(crate::application::workflow_scope::ScopeChangeRequester {
             user_id,
             roles,
             tenant_id: tenant_id.clone(),
+            operator,
         })
     }
 
@@ -1273,7 +1282,7 @@ impl ToolInvocationService {
             }
         };
 
-        let requester = Self::resolve_scope_change_requester(args, security_context, &tenant_id)?;
+        let requester = Self::resolve_scope_change_requester(args, security_context, &tenant_id, _scope)?;
 
         let scope_service = crate::application::workflow_scope::WorkflowScopeService::new(
             repo.clone(),
@@ -1364,7 +1373,7 @@ impl ToolInvocationService {
             }
         };
 
-        let requester = Self::resolve_scope_change_requester(args, security_context, &tenant_id)?;
+        let requester = Self::resolve_scope_change_requester(args, security_context, &tenant_id, _scope)?;
 
         let scope_service = crate::application::workflow_scope::WorkflowScopeService::new(
             repo.clone(),
@@ -2741,5 +2750,108 @@ mod workflow_run_tests {
         );
         assert!(answer.get("execution_id").is_none(), "{answer}");
         assert_eq!(h.created(), 0, "an execution was created for a refused run");
+    }
+}
+
+/// AEGIS security-audits/020: `aegis.workflow.promote` and `.demote` take
+/// whether their caller is an operator from the identity the dispatch was
+/// authenticated as, never from the `roles` the caller passes.
+#[cfg(test)]
+mod scope_requester_tests {
+    use super::*;
+    use crate::domain::iam::tenant_scope::EscalationScope;
+    use crate::domain::iam::{AegisRole, IdentityKind, TenantScope, ZaruTier};
+    use crate::domain::security_context::SecurityContext;
+
+    fn security_context() -> SecurityContext {
+        SecurityContext {
+            name: "zaru-free".to_string(),
+            description: String::new(),
+            capabilities: vec![],
+            deny_list: vec![],
+            metadata: crate::domain::security_context::SecurityContextMetadata {
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+                version: 1,
+            },
+        }
+    }
+
+    fn consumer() -> (TenantId, TenantScope) {
+        let tenant = TenantId::from_realm_slug("u-1").unwrap();
+        let scope = TenantScope::new(
+            tenant.clone(),
+            IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Free,
+                tenant_id: tenant.clone(),
+            },
+        );
+        (tenant, scope)
+    }
+
+    #[test]
+    fn a_consumer_claiming_operator_roles_is_no_operator() {
+        let (tenant, scope) = consumer();
+        let args = serde_json::json!({"name": "wf", "roles": ["aegis:operator", "aegis:admin"]});
+        let requester = ToolInvocationService::resolve_scope_change_requester(
+            &args,
+            &security_context(),
+            &tenant,
+            &scope,
+        )
+        .unwrap();
+        assert!(!requester.operator);
+        assert!(!requester.is_operator_or_admin());
+    }
+
+    #[test]
+    fn an_operator_identity_is_an_operator_with_no_roles_passed() {
+        let tenant = TenantId::system();
+        let scope = TenantScope::new(
+            tenant.clone(),
+            IdentityKind::Operator {
+                aegis_role: AegisRole::Operator,
+            },
+        );
+        let requester = ToolInvocationService::resolve_scope_change_requester(
+            &serde_json::json!({"name": "wf"}),
+            &security_context(),
+            &tenant,
+            &scope,
+        )
+        .unwrap();
+        assert!(requester.operator);
+        assert!(requester.is_operator_or_admin());
+    }
+
+    #[test]
+    fn only_an_operator_or_an_escalated_key_is_an_operator_scope() {
+        let (tenant, consumer) = consumer();
+        assert!(!consumer.is_operator());
+        assert!(!TenantScope::new(
+            tenant.clone(),
+            IdentityKind::ServiceAccount {
+                client_id: "zaru-backend".to_string()
+            }
+        )
+        .is_operator());
+        assert!(!TenantScope::new(
+            tenant.clone(),
+            IdentityKind::TenantUser {
+                tenant_slug: "acme".to_string()
+            }
+        )
+        .is_operator());
+        let mut escalated = TenantScope::new(
+            tenant,
+            IdentityKind::ConsumerUser {
+                zaru_tier: ZaruTier::Pro,
+                tenant_id: TenantId::from_realm_slug("u-2").unwrap(),
+            },
+        );
+        escalated.operator_escalation = Some(EscalationScope {
+            aegis_role: AegisRole::Admin,
+        });
+        assert!(escalated.is_operator());
     }
 }

@@ -11,6 +11,7 @@ use crate::domain::agent::{AgentId, AgentScope};
 use crate::domain::events::AgentLifecycleEvent;
 use crate::domain::repository::{AgentRepository, RepositoryError};
 use crate::domain::tenant::TenantId;
+use crate::domain::global_scope::GlobalScopeAuditSink;
 use crate::infrastructure::event_bus::EventBus;
 use chrono::Utc;
 use std::sync::Arc;
@@ -37,6 +38,9 @@ pub enum AgentScopeChangeError {
 pub struct AgentScopeService {
     agent_repo: Arc<dyn AgentRepository>,
     event_bus: Arc<EventBus>,
+    /// Where a change to or from global is recorded (AEGIS
+    /// security-audits/020); `None` records nothing.
+    audit: Option<Arc<dyn GlobalScopeAuditSink>>,
 }
 
 impl AgentScopeService {
@@ -44,7 +48,14 @@ impl AgentScopeService {
         Self {
             agent_repo,
             event_bus,
+            audit: None,
         }
+    }
+
+    /// Record every change to or from global in `sink`.
+    pub fn with_audit(mut self, sink: Arc<dyn GlobalScopeAuditSink>) -> Self {
+        self.audit = Some(sink);
+        self
     }
 
     /// Change the scope of an agent with full authorization and collision checks.
@@ -173,6 +184,7 @@ mod tests {
             user_id: "operator-user".to_string(),
             roles: vec!["aegis:operator".to_string()],
             tenant_id: tenant_id.clone(),
+            operator: true,
         }
     }
 
@@ -181,6 +193,7 @@ mod tests {
             user_id: "regular-user".to_string(),
             roles: vec!["user".to_string()],
             tenant_id: tenant_id.clone(),
+            operator: false,
         }
     }
 
@@ -329,5 +342,77 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(events.try_recv(), Err(EventBusError::Empty)));
+    }
+
+    /// AEGIS security-audits/020: a role string is no proof of an operator.
+    #[tokio::test]
+    async fn roles_claiming_operator_do_not_change_a_scope_to_global() {
+        let tenant_id = TenantId::from_realm_slug("test-tenant").unwrap();
+        let repo = Arc::new(InMemoryAgentRepository::new());
+        let agent = make_test_agent("claimed-agent", AgentScope::Tenant, &tenant_id);
+        let agent_id = agent.id;
+        repo.save_for_tenant(&tenant_id, &agent).await.unwrap();
+        let service = AgentScopeService::new(repo, test_event_bus());
+        let requester = ScopeChangeRequester {
+            user_id: "claimant".to_string(),
+            roles: vec!["aegis:operator".to_string(), "aegis:admin".to_string()],
+            tenant_id: tenant_id.clone(),
+            operator: false,
+        };
+        let refused = service
+            .change_scope(agent_id, AgentScope::Global, &requester)
+            .await
+            .expect_err("a claimed role is not an operator");
+        assert!(
+            matches!(refused, AgentScopeChangeError::Unauthorized { .. }),
+            "{refused}"
+        );
+    }
+
+    /// An operator identity changes a scope to global with no role string.
+    #[tokio::test]
+    async fn an_operator_identity_changes_a_scope_to_global_with_no_role_string() {
+        let tenant_id = TenantId::from_realm_slug("test-tenant").unwrap();
+        let repo = Arc::new(InMemoryAgentRepository::new());
+        let agent = make_test_agent("op-agent", AgentScope::Tenant, &tenant_id);
+        let agent_id = agent.id;
+        repo.save_for_tenant(&tenant_id, &agent).await.unwrap();
+        let service = AgentScopeService::new(repo, test_event_bus());
+        let requester = ScopeChangeRequester {
+            user_id: "op".to_string(),
+            roles: vec![],
+            tenant_id: tenant_id.clone(),
+            operator: true,
+        };
+        service
+            .change_scope(agent_id, AgentScope::Global, &requester)
+            .await
+            .expect("an operator promotes");
+    }
+
+    /// A change to global is recorded: who, which agent, its version, from
+    /// and to.
+    #[tokio::test]
+    async fn a_change_to_global_appends_an_audit_row() {
+        use crate::domain::global_scope::GlobalScopeAction;
+        use crate::infrastructure::repositories::postgres_global_scope_audit::InMemoryGlobalScopeAuditSink;
+        let tenant_id = TenantId::from_realm_slug("test-tenant").unwrap();
+        let repo = Arc::new(InMemoryAgentRepository::new());
+        let agent = make_test_agent("audited-agent", AgentScope::Tenant, &tenant_id);
+        let agent_id = agent.id;
+        repo.save_for_tenant(&tenant_id, &agent).await.unwrap();
+        let sink = Arc::new(InMemoryGlobalScopeAuditSink::new());
+        let service = AgentScopeService::new(repo, test_event_bus()).with_audit(sink.clone());
+        service
+            .change_scope(agent_id, AgentScope::Global, &operator_requester(&tenant_id))
+            .await
+            .unwrap();
+        let rows = sink.rows().await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].actor_id, "operator-user");
+        assert_eq!(rows[0].action, GlobalScopeAction::AgentScopeChange);
+        assert_eq!(rows[0].target_resource, "agent:audited-agent@1.0.0");
+        assert_eq!(rows[0].after_state["from"], "tenant");
+        assert_eq!(rows[0].after_state["to"], "global");
     }
 }

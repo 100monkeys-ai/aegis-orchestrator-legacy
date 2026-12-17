@@ -12,6 +12,11 @@ pub struct ScopeChangeRequester {
     pub user_id: String,
     pub roles: Vec<String>,
     pub tenant_id: TenantId,
+    /// Whether the authenticated identity is an operator (AEGIS
+    /// security-audits/020). Set only from the identity the request was
+    /// authenticated as, never from a role string a caller supplies: a scope
+    /// change to or from global is an operator's alone.
+    pub operator: bool,
 }
 
 impl ScopeChangeRequester {

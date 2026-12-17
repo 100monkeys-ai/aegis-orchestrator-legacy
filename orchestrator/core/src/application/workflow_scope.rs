@@ -10,6 +10,7 @@ use crate::domain::events::WorkflowEvent;
 use crate::domain::repository::{RepositoryError, WorkflowRepository};
 use crate::domain::tenant::TenantId;
 use crate::domain::workflow::{WorkflowId, WorkflowScope};
+use crate::domain::global_scope::GlobalScopeAuditSink;
 use crate::infrastructure::event_bus::EventBus;
 use chrono::Utc;
 use std::sync::Arc;
@@ -40,6 +41,9 @@ pub enum ScopeChangeError {
 pub struct WorkflowScopeService {
     workflow_repo: Arc<dyn WorkflowRepository>,
     event_bus: Arc<EventBus>,
+    /// Where a change to or from global is recorded (AEGIS
+    /// security-audits/020); `None` records nothing.
+    audit: Option<Arc<dyn GlobalScopeAuditSink>>,
 }
 
 impl WorkflowScopeService {
@@ -47,7 +51,14 @@ impl WorkflowScopeService {
         Self {
             workflow_repo,
             event_bus,
+            audit: None,
         }
+    }
+
+    /// Record every change to or from global in `sink`.
+    pub fn with_audit(mut self, sink: Arc<dyn GlobalScopeAuditSink>) -> Self {
+        self.audit = Some(sink);
+        self
     }
 
     /// Change the scope of a workflow with full authorization and collision checks.
@@ -184,6 +195,7 @@ mod tests {
             user_id: "operator-user".to_string(),
             roles: vec!["aegis:operator".to_string()],
             tenant_id: tenant_id.clone(),
+            operator: true,
         }
     }
 
@@ -192,6 +204,7 @@ mod tests {
             user_id: "tenant-admin-user".to_string(),
             roles: vec!["tenant:admin".to_string()],
             tenant_id: tenant_id.clone(),
+            operator: false,
         }
     }
 
@@ -200,6 +213,7 @@ mod tests {
             user_id: "regular-user".to_string(),
             roles: vec!["user".to_string()],
             tenant_id: tenant_id.clone(),
+            operator: false,
         }
     }
 
@@ -369,5 +383,79 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(events.try_recv(), Err(EventBusError::Empty)));
+    }
+
+    /// AEGIS security-audits/020: a role string is no proof of an operator.
+    /// The MCP tools built the requester from roles their caller supplied, so
+    /// `"roles": ["aegis:operator"]` promoted any workflow to global.
+    #[tokio::test]
+    async fn roles_claiming_operator_do_not_change_a_scope_to_global() {
+        let tenant_id = TenantId::from_realm_slug("test-tenant").unwrap();
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let workflow = make_test_workflow("claimed-wf", WorkflowScope::Tenant, &tenant_id);
+        let wf_id = workflow.id;
+        repo.save_for_tenant(&tenant_id, &workflow).await.unwrap();
+        let service = WorkflowScopeService::new(repo, test_event_bus());
+        let requester = ScopeChangeRequester {
+            user_id: "claimant".to_string(),
+            roles: vec!["aegis:operator".to_string(), "aegis:admin".to_string()],
+            tenant_id: tenant_id.clone(),
+            operator: false,
+        };
+        let refused = service
+            .change_scope(wf_id, WorkflowScope::Global, &requester)
+            .await
+            .expect_err("a claimed role is not an operator");
+        assert!(
+            matches!(refused, ScopeChangeError::Unauthorized { .. }),
+            "{refused}"
+        );
+    }
+
+    /// An operator identity changes a scope to global with no role string.
+    #[tokio::test]
+    async fn an_operator_identity_changes_a_scope_to_global_with_no_role_string() {
+        let tenant_id = TenantId::from_realm_slug("test-tenant").unwrap();
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let workflow = make_test_workflow("op-wf", WorkflowScope::Tenant, &tenant_id);
+        let wf_id = workflow.id;
+        repo.save_for_tenant(&tenant_id, &workflow).await.unwrap();
+        let service = WorkflowScopeService::new(repo, test_event_bus());
+        let requester = ScopeChangeRequester {
+            user_id: "op".to_string(),
+            roles: vec![],
+            tenant_id: tenant_id.clone(),
+            operator: true,
+        };
+        service
+            .change_scope(wf_id, WorkflowScope::Global, &requester)
+            .await
+            .expect("an operator promotes");
+    }
+
+    /// A change to global is recorded: who, which workflow, its version,
+    /// from and to.
+    #[tokio::test]
+    async fn a_change_to_global_appends_an_audit_row() {
+        use crate::domain::global_scope::GlobalScopeAction;
+        use crate::infrastructure::repositories::postgres_global_scope_audit::InMemoryGlobalScopeAuditSink;
+        let tenant_id = TenantId::from_realm_slug("test-tenant").unwrap();
+        let repo = Arc::new(InMemoryWorkflowRepository::new());
+        let workflow = make_test_workflow("audited-wf", WorkflowScope::Tenant, &tenant_id);
+        let wf_id = workflow.id;
+        repo.save_for_tenant(&tenant_id, &workflow).await.unwrap();
+        let sink = Arc::new(InMemoryGlobalScopeAuditSink::new());
+        let service = WorkflowScopeService::new(repo, test_event_bus()).with_audit(sink.clone());
+        service
+            .change_scope(wf_id, WorkflowScope::Global, &operator_requester(&tenant_id))
+            .await
+            .unwrap();
+        let rows = sink.rows().await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].actor_id, "operator-user");
+        assert_eq!(rows[0].action, GlobalScopeAction::WorkflowScopeChange);
+        assert_eq!(rows[0].target_resource, "workflow:audited-wf@1.0.0");
+        assert_eq!(rows[0].after_state["from"], "tenant");
+        assert_eq!(rows[0].after_state["to"], "global");
     }
 }
