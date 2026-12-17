@@ -72,7 +72,11 @@ use crate::daemon::handlers::git_repo::{
     push_git_repo, refresh_git_repo, webhook_git_repo,
 };
 use crate::daemon::handlers::health::{health_handler, readiness_handler};
+use crate::daemon::handlers::identity::{
+    identity_router, token_exchange_router, ExchangeState, IdentityState,
+};
 use crate::daemon::handlers::llm::{llm_aliases_router, with_api_key_lookup, LlmAliasesState};
+use crate::daemon::handlers::machine_read::{machine_read_router, MachineReadState};
 use crate::daemon::handlers::observability::{
     dashboard_summary_handler, get_stimulus_handler, list_security_incidents_handler,
     list_stimuli_handler, list_storage_violations_handler,
@@ -475,6 +479,24 @@ pub(crate) fn create_router(
     // state.
     let router = router.merge(profiles_router(ProfilesState {
         service: app_state.profile_service.clone(),
+    }));
+
+    // Workload identities (AEGIS ADR-164 W2): a workspace's members list
+    // its trusted issuers and their bindings. Read only: every change is an
+    // approval-gated `aegis.identity.*` tool.
+    let router = router.merge(identity_router(IdentityState {
+        service: app_state.tool_invocation_service.workload_identity(),
+    }));
+    // The token exchange (AEGIS ADR-164 W3): exempt from the Keycloak
+    // middleware, authenticated by the subject token it is given.
+    let router = router.merge(token_exchange_router(ExchangeState {
+        service: app_state.token_exchange.clone(),
+        trusted_proxies: app_state.trusted_proxies.clone(),
+    }));
+    // The machine read (AEGIS ADR-164 W7): exempt from the Keycloak
+    // middleware, authenticated by the machine token the exchange issued.
+    let router = router.merge(machine_read_router(MachineReadState {
+        service: app_state.machine_read.clone(),
     }));
 
     // Credential bindings by id (ADR-078; security audit 003 F-1), over

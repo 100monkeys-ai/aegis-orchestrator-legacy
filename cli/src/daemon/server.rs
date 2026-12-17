@@ -3095,6 +3095,137 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
     tool_invocation_service_builder = tool_invocation_service_builder
         .with_tool_approvals(tool_approval_service)
         .with_secret_writes(secret_writes);
+    // AEGIS ADR-164 W1, W2: the workspace's workload identity registry, in
+    // PostgreSQL; a node without a database has none. A trusted issuer's
+    // audience names the deployment's API origin, `spec.workload_identity`.
+    // W3, W5: with an API origin, the token exchange over that registry,
+    // its replay guard shared in PostgreSQL and its machine tokens signed
+    // through the Transit key `workload-identity`.
+    let mut token_exchange: Option<
+        Arc<aegis_orchestrator_core::application::workload_identity_exchange::TokenExchangeService>,
+    > = None;
+    // W7: the machine read, over the same registry, verifying the tokens
+    // the exchange issues and reading the tenant's `secrets/` store.
+    let mut machine_read: Option<
+        Arc<aegis_orchestrator_core::application::machine_read_service::MachineReadService>,
+    > = None;
+    let trusted_proxies = Arc::new(
+        aegis_orchestrator_core::domain::client_address::parse_trusted_proxies(
+            &config.spec.workload_identity.trusted_proxies,
+        )
+        .map_err(|e| anyhow::anyhow!("spec.workload_identity.{e}"))?,
+    );
+    if let Some(pool) = db_pool.as_ref() {
+        let api_origin = match config.spec.workload_identity.api_origin.as_deref() {
+            Some(raw) => {
+                let origin = resolve_env_value(raw)
+                    .context("spec.workload_identity.api_origin could not be resolved")?;
+                aegis_orchestrator_core::domain::workload_identity::validate_api_origin(&origin)
+                    .map_err(|e| anyhow::anyhow!("spec.workload_identity.api_origin: {e}"))?;
+                Some(origin)
+            }
+            None => {
+                tracing::warn!(
+                    "spec.workload_identity.api_origin is not set: no workspace can trust an OIDC issuer"
+                );
+                None
+            }
+        };
+        let registry: Arc<
+            dyn aegis_orchestrator_core::domain::workload_identity::WorkloadIdentityRepository,
+        > = Arc::new(
+            aegis_orchestrator_core::infrastructure::repositories::postgres_workload_identity::PostgresWorkloadIdentityRepository::new(pool.clone()),
+        );
+        if let Some(origin) = api_origin.as_ref() {
+            use aegis_orchestrator_core::infrastructure::repositories::postgres_workload_identity_exchange::{
+                PostgresMachineTokenReadStore, PostgresSubjectJtiStore, PostgresWorkloadAuditLog,
+            };
+            token_exchange = Some(Arc::new(
+                aegis_orchestrator_core::application::workload_identity_exchange::TokenExchangeService::new(
+                    registry.clone(),
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::workload_identity_jwks::IssuerKeyCache::new(
+                            Arc::new(
+                                aegis_orchestrator_core::infrastructure::workload_identity_jwks::GuardedJwksFetcher::new(),
+                            ),
+                        ),
+                    ),
+                    Arc::new(PostgresSubjectJtiStore::new(pool.clone())),
+                    Arc::new(PostgresWorkloadAuditLog::new(pool.clone())),
+                    secrets_manager.secret_store(),
+                    origin.clone(),
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::rate_limit::exchange_limits::ExchangeRateLimits::new(),
+                    ),
+                ),
+            ));
+            machine_read = Some(Arc::new(
+                aegis_orchestrator_core::application::machine_read_service::MachineReadService::new(
+                    Arc::new(
+                        aegis_orchestrator_core::application::workload_identity_exchange::MachineTokenVerifier::new(
+                            secrets_manager.secret_store(),
+                            origin.clone(),
+                            registry.clone(),
+                        ),
+                    ),
+                    Arc::new(PostgresMachineTokenReadStore::new(pool.clone())),
+                    Arc::new(PostgresWorkloadAuditLog::new(pool.clone())),
+                    secrets_manager.secret_store(),
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::rate_limit::exchange_limits::MachineCallLimits::new(),
+                    ),
+                ),
+            ));
+            // The workload-identity-jti-gc cluster duty: the exchange's
+            // replay guard rows and the machine read's once-per-token rows
+            // both leave a minute after their token expired. Idempotent, so
+            // no fence.
+            let jtis = Arc::new(PostgresSubjectJtiStore::new(pool.clone()));
+            let reads = Arc::new(PostgresMachineTokenReadStore::new(pool.clone()));
+            duty_runner.register(
+                aegis_orchestrator_core::domain::cluster_membership::ClusterDutyName::WORKLOAD_IDENTITY_JTI_GC,
+                aegis_orchestrator_core::application::cluster::DutySchedule::every(
+                    std::time::Duration::from_secs(300),
+                ),
+                move |_fence| {
+                    let jtis = jtis.clone();
+                    let reads = reads.clone();
+                    async move {
+                        use aegis_orchestrator_core::domain::machine_read::MachineTokenReadStore;
+                        use aegis_orchestrator_core::domain::workload_identity_exchange::SubjectJtiStore;
+                        let now = chrono::Utc::now();
+                        if let Err(e) = jtis.delete_expired(now).await {
+                            tracing::warn!(error = %e, "the token exchange's replay guard cleanup failed");
+                        }
+                        if let Err(e) = reads.delete_expired(now).await {
+                            tracing::warn!(error = %e, "the machine read's once-per-token guard cleanup failed");
+                        }
+                    }
+                },
+            );
+        }
+        tool_invocation_service_builder = tool_invocation_service_builder.with_workload_identity(
+            Arc::new(
+                aegis_orchestrator_core::application::workload_identity_service::WorkloadIdentityService::new(
+                    registry,
+                    Arc::new(
+                        aegis_orchestrator_core::infrastructure::repositories::postgres_profile::PostgresProfileRepository::new(pool.clone()),
+                    ),
+                    Arc::new(
+                        aegis_orchestrator_core::application::workload_identity_service::MembershipTeamManagers {
+                            teams: Arc::new(
+                                aegis_orchestrator_core::infrastructure::repositories::PgTeamRepository::new(pool.clone()),
+                            ),
+                            memberships: Arc::new(
+                                aegis_orchestrator_core::infrastructure::repositories::PgMembershipRepository::new(pool.clone()),
+                            ),
+                        },
+                    ),
+                    api_origin,
+                ),
+            ),
+        );
+    }
 
     // Keycloak Admin client — shared between TenantProvisioningService, the
     // colony handlers and the operator escalation's role lookup. Built before
@@ -3849,6 +3980,9 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
         crate::daemon::handlers::health::DATABASE_PROBE_TTL,
     ));
     let app_state = AppState {
+        token_exchange,
+        machine_read,
+        trusted_proxies,
         stimulus_router,
         seal_jwks,
         request_tiers,
@@ -5243,10 +5377,15 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
 
     info!(address = %addr, "Daemon listening");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("HTTP server failed")?;
+    // Each request carries its socket peer (`ConnectInfo`): the token
+    // exchange keys its refusals on the address core can trust.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("HTTP server failed")?;
 
     info!("Daemon shutting down");
     // ADR-152 D5.9: a cluster node drains. The HTTP listener is closed, so

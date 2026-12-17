@@ -151,6 +151,15 @@ impl SecretStore for PolicyEnforcingStore {
         self.require(&["read"], engine, path)?;
         self.inner.read(engine, path).await
     }
+    /// The versioned read is the same request: `engine/data/path`.
+    async fn read_versioned(
+        &self,
+        engine: &str,
+        path: &str,
+    ) -> Result<crate::domain::secrets::VersionedSecret, SecretsError> {
+        self.require(&["read"], engine, path)?;
+        self.inner.read_versioned(engine, path).await
+    }
     async fn write(
         &self,
         engine: &str,
@@ -550,6 +559,35 @@ async fn the_policy_admits_the_tool_approval_and_webhook_transit_keys_and_no_oth
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// The deployed policy admits signing and verifying machine tokens under
+/// their own Transit key, `workload-identity` (AEGIS ADR-164 W5), and
+/// nothing more of it: the deployment's bootstrap creates the RSA key, so
+/// core never creates, reads or rotates it.
+#[test]
+fn the_policy_admits_signing_and_verifying_machine_tokens_under_their_own_key_only() {
+    let rules = rules(&policy_text());
+    let granted = |api: &str, cap: &str| {
+        rules
+            .iter()
+            .any(|(rule, have)| matches(rule, api) && have.iter().any(|h| h == cap))
+    };
+    let key = crate::domain::workload_identity_exchange::MACHINE_TOKEN_TRANSIT_KEY;
+    for api in [
+        format!("transit/sign/{key}"),
+        format!("transit/verify/{key}"),
+    ] {
+        assert!(granted(&api, "update"), "{api} is not admitted");
+    }
+    for (api, cap) in [
+        (format!("transit/keys/{key}"), "create"),
+        (format!("transit/keys/{key}"), "read"),
+        (format!("transit/keys/{key}/rotate"), "update"),
+        (format!("transit/sign/{key}-other"), "update"),
+    ] {
+        assert!(!granted(&api, cap), "{cap} on {api} is admitted");
+    }
+}
+
 const CLIENTS_DATA_RULE: &str = "tenant-zaru-consumer/kv/data/clients/*";
 
 /// A declared client's session and revocation secrets are kept in the
@@ -619,6 +657,35 @@ async fn secrets_policy_admits_a_teams_secrets_in_the_realm_mount() {
         }
         if let Err(e) = store.delete(&engine, &p.path).await {
             failures.push(format!("delete {rel} refused: {e}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The machine read (AEGIS ADR-164 W7) reads a workspace secret, a person's
+/// or a team's, where `aegis.secret.write` wrote it, with the KV v2 data
+/// read the platform already makes: the deployed policy admits it, so the
+/// read needs no rule of its own.
+#[tokio::test]
+async fn the_policy_admits_the_machine_read_of_a_workspace_secret() {
+    use crate::application::secret_write_service::SecretStoreKind;
+    let store = PolicyEnforcingStore::new();
+    let mut failures = Vec::new();
+    for tenant in ["t-0b6c2f4e", "u-0b6c2f4e1a2b4c3d"] {
+        let tenant = TenantId::new(tenant).unwrap();
+        let at = SecretStoreKind::Workspace
+            .location(&tenant, "deploy/cloudflare")
+            .unwrap();
+        let engine = at.effective_mount();
+        let mut secret = HashMap::new();
+        secret.insert("token".to_string(), SensitiveString::new("v"));
+        if let Err(e) = store.write(&engine, &at.path, secret).await {
+            failures.push(format!("write {}: {e}", tenant.as_str()));
+        }
+        match store.read_versioned(&engine, &at.path).await {
+            Ok(read) if read.version == 1 => {}
+            Ok(read) => failures.push(format!("{} read version {}", tenant.as_str(), read.version)),
+            Err(e) => failures.push(format!("read {}: {e}", tenant.as_str())),
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
