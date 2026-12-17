@@ -156,6 +156,7 @@ impl StandardRegisterWorkflowUseCase {
 impl StandardRegisterWorkflowUseCase {
     /// The agent id of the judge `reference` names, by its agent id or its
     /// name, among the agents `tenant_id` sees; `None` when it names none.
+    /// A read that fails is an error, never `None`: the judge may be there.
     async fn resolve_judge(
         &self,
         tenant_id: &TenantId,
@@ -165,9 +166,8 @@ impl StandardRegisterWorkflowUseCase {
             let id = AgentId(id);
             return Ok(self
                 .agent_service
-                .get_agent_visible(tenant_id, id)
-                .await
-                .ok()
+                .find_agent_visible(tenant_id, id)
+                .await?
                 .map(|_| id));
         }
         self.agent_service
@@ -527,6 +527,17 @@ spec:
             let mut agent = Agent::new(manifest);
             agent.id = id;
             Ok(agent)
+        }
+
+        async fn find_agent_visible(
+            &self,
+            tenant_id: &TenantId,
+            id: AgentId,
+        ) -> anyhow::Result<Option<Agent>> {
+            if self.store_down {
+                anyhow::bail!("Repository error: the store cannot be reached");
+            }
+            Ok(self.get_agent_visible(tenant_id, id).await.ok())
         }
 
         async fn lookup_agent_visible_for_tenant(
