@@ -873,6 +873,13 @@ async fn attest_workload(
                 aegis_orchestrator_core::application::workload_session::BINDING_WITHDRAWN,
             );
         }
+        Err(WorkloadAttestRefusal::TierExceeded(sentence)) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": sentence })),
+            )
+                .into_response();
+        }
         Err(WorkloadAttestRefusal::Unavailable(e)) => {
             tracing::warn!(target: "aegis::seal::attest", error = %e, "a machine token could not be checked");
             return (

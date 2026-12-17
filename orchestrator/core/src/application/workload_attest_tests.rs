@@ -375,3 +375,67 @@ async fn the_attest_audit_row_carries_the_commit() {
         .await
         .is_err());
 }
+
+/// Each person's tier, settable; a person absent from it cannot be read.
+#[derive(Default)]
+struct Tiers(std::sync::Mutex<HashMap<String, crate::domain::iam::ZaruTier>>);
+
+#[async_trait]
+impl crate::application::person_tier::PersonTiers for Tiers {
+    async fn tier_of(
+        &self,
+        user_id: &str,
+    ) -> Result<crate::domain::iam::ZaruTier, crate::application::person_tier::PersonTierError>
+    {
+        self.0.lock().unwrap().get(user_id).cloned().ok_or_else(|| {
+            crate::application::person_tier::PersonTierError::Repository("down".into())
+        })
+    }
+}
+
+/// ADR-164 W1, Update of 2026-12-17: the binding's zaru-pro context is
+/// held to its owner's tier at every attestation. A Pro owner's workload
+/// attests; once the owner is Free it attests nothing; an unreadable tier
+/// is unavailable, not admitted.
+#[tokio::test]
+async fn a_binding_above_its_owners_tier_now_attests_nothing() {
+    let f = fixture().await;
+    let tiers = Arc::new(Tiers::default());
+    let attestor = WorkloadAttestor::new(
+        Arc::new(MachineTokenVerifier::new(
+            f.transit.clone(),
+            ORIGIN.to_string(),
+            f.registry.clone(),
+        )),
+        Arc::new(RegistryWorkloadSessions::new(
+            f.registry.clone(),
+            f.profiles.clone(),
+        )),
+        f.audit.clone(),
+    )
+    .with_person_tiers(tiers.clone());
+    assert!(matches!(
+        attestor.admit(&mint(&f).await).await,
+        Err(WorkloadAttestRefusal::Unavailable(_))
+    ));
+    tiers
+        .0
+        .lock()
+        .unwrap()
+        .insert("owner".into(), crate::domain::iam::ZaruTier::Pro);
+    attestor
+        .admit(&mint(&f).await)
+        .await
+        .expect("a Pro owner's zaru-pro binding attests");
+    tiers
+        .0
+        .lock()
+        .unwrap()
+        .insert("owner".into(), crate::domain::iam::ZaruTier::Free);
+    match attestor.admit(&mint(&f).await).await {
+        Err(WorkloadAttestRefusal::TierExceeded(sentence)) => {
+            assert!(sentence.contains("zaru-pro"), "{sentence}")
+        }
+        other => panic!("a Free owner's zaru-pro binding: {other:?}"),
+    }
+}

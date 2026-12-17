@@ -17,13 +17,14 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
+use crate::application::person_tier::PersonTiers;
 use crate::application::workload_identity_exchange::{MachineTokenRefusal, MachineTokenVerifier};
 use crate::application::workload_session::{WorkloadSessions, WorkloadStanding};
 use crate::domain::iam::{RealmKind, UserIdentity, ZaruTier};
 use crate::domain::repository::RepositoryError;
 use crate::domain::seal_session::AttestingCredential;
 use crate::domain::shared_kernel::TenantId;
-use crate::domain::workload_identity::{binding_target, Binding};
+use crate::domain::workload_identity::{binding_target, context_within_tier, Binding};
 use crate::domain::workload_identity_exchange::{
     MachineTokenClaims, WorkloadAuditAction, WorkloadAuditLog, WorkloadAuditRow, WorkloadInitiator,
     MACHINE_TOKEN_TYP,
@@ -61,6 +62,10 @@ pub enum WorkloadAttestRefusal {
     Withdrawn,
     /// The registry, the profiles or Transit could not be read.
     Unavailable(String),
+    /// The binding's context carries a Zaru tier above its owner's tier as
+    /// it stands now (ADR-164 W1, Update of 2026-12-17): the owner moved to
+    /// a lower tier after putting it. The sentence says so.
+    TierExceeded(String),
 }
 
 /// A verified machine token whose binding stands: what its session is.
@@ -138,6 +143,10 @@ pub struct WorkloadAttestor {
     verifier: Arc<MachineTokenVerifier>,
     sessions: Arc<dyn WorkloadSessions>,
     audit: Arc<dyn WorkloadAuditLog>,
+    /// Each person's tier, read at every attestation: the binding's context
+    /// is capped at its owner's tier now (ADR-164 W1, Update of 2026-12-17).
+    /// The daemon always sets it; `None` caps nothing.
+    tiers: Option<Arc<dyn PersonTiers>>,
 }
 
 impl WorkloadAttestor {
@@ -150,7 +159,29 @@ impl WorkloadAttestor {
             verifier,
             sessions,
             audit,
+            tiers: None,
         }
+    }
+
+    /// Read each binding owner's tier from `tiers` at every attestation.
+    pub fn with_person_tiers(mut self, tiers: Arc<dyn PersonTiers>) -> Self {
+        self.tiers = Some(tiers);
+        self
+    }
+
+    /// Refuse `binding` when its context carries a Zaru tier above its
+    /// owner's (`created_by`) tier as it stands now. A tier that cannot be
+    /// read refuses the attestation rather than guess.
+    async fn within_owners_tier(&self, binding: &Binding) -> Result<(), WorkloadAttestRefusal> {
+        let Some(tiers) = self.tiers.as_ref() else {
+            return Ok(());
+        };
+        let tier = tiers
+            .tier_of(&binding.created_by)
+            .await
+            .map_err(|e| WorkloadAttestRefusal::Unavailable(e.to_string()))?;
+        context_within_tier(&binding.spec.security_context, &tier)
+            .map_err(WorkloadAttestRefusal::TierExceeded)
     }
 
     /// Verify `token` and read its binding as it stands now.
@@ -162,12 +193,15 @@ impl WorkloadAttestor {
         })?;
         let initiator = WorkloadInitiator::of_token(&verified.claims, verified.binding.issuer_id);
         match self.sessions.standing(&verified.tenant, &initiator).await {
-            WorkloadStanding::Stands => Ok(AdmittedWorkload {
-                claims: verified.claims,
-                tenant: verified.tenant,
-                binding: verified.binding,
-                initiator,
-            }),
+            WorkloadStanding::Stands => {
+                self.within_owners_tier(&verified.binding).await?;
+                Ok(AdmittedWorkload {
+                    claims: verified.claims,
+                    tenant: verified.tenant,
+                    binding: verified.binding,
+                    initiator,
+                })
+            }
             WorkloadStanding::Withdrawn => Err(WorkloadAttestRefusal::Withdrawn),
             WorkloadStanding::Unavailable(e) => Err(WorkloadAttestRefusal::Unavailable(e)),
         }

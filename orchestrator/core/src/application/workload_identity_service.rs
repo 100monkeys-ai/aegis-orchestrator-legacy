@@ -19,12 +19,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 
+use crate::application::person_tier::PersonTiers;
 use crate::domain::profile::{ProfileId, ProfileRepository};
 use crate::domain::shared_kernel::TenantId;
 use crate::domain::team::{MembershipRepository, MembershipStatus, TeamRepository};
 use crate::domain::workload_identity::{
-    validate_binding, validate_issuer, Binding, BindingSpec, Issuer, IssuerSpec,
-    WorkloadIdentityRepository,
+    context_within_tier, validate_binding, validate_issuer, Binding, BindingSpec, Issuer,
+    IssuerSpec, WorkloadIdentityRepository,
 };
 
 /// The argument a change's stored call carries the record as it stood when
@@ -130,6 +131,10 @@ pub struct WorkloadIdentityService {
     /// The deployment's public API origin, e.g. `https://api.myzaru.com`;
     /// `None` refuses every issuer put.
     api_origin: Option<String>,
+    /// Each person's tier, read when a binding is put: its context is
+    /// capped at the tier of the person putting it (ADR-164 W1, Update of
+    /// 2026-12-17). The daemon always sets it; `None` caps nothing.
+    tiers: Option<Arc<dyn PersonTiers>>,
 }
 
 fn arg_str<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -165,7 +170,29 @@ impl WorkloadIdentityService {
             profiles,
             managers,
             api_origin: api_origin.map(|o| o.trim_end_matches('/').to_string()),
+            tiers: None,
         }
+    }
+
+    /// Read each person's tier from `tiers`, to cap the context of a binding
+    /// they put at their own tier (ADR-164 W1, Update of 2026-12-17).
+    pub fn with_person_tiers(mut self, tiers: Arc<dyn PersonTiers>) -> Self {
+        self.tiers = Some(tiers);
+        self
+    }
+
+    /// Refuse a binding whose context carries a Zaru tier above the tier of
+    /// `user_sub`, the person putting it, read now. A tier that cannot be
+    /// read refuses the change rather than guess.
+    async fn within_owners_tier(&self, spec: &BindingSpec, user_sub: &str) -> Result<(), String> {
+        let Some(tiers) = self.tiers.as_ref() else {
+            return Ok(());
+        };
+        let tier = tiers.tier_of(user_sub).await.map_err(|e| {
+            tracing::warn!(error = %e, "a binding's owner's tier could not be read");
+            "Your tier could not be read; nothing was changed.".to_string()
+        })?;
+        context_within_tier(&spec.security_context, &tier)
     }
 
     /// Whether `user_sub` may change `tenant`'s registry: the person of
@@ -246,6 +273,7 @@ impl WorkloadIdentityService {
             }
             RegistryChangeKind::BindingPut => {
                 let (issuer, spec) = self.parse_binding(tenant, args).await?;
+                self.within_owners_tier(&spec, user_sub).await?;
                 self.repo
                     .find_binding(tenant, issuer.id, &spec.name)
                     .await
@@ -318,6 +346,7 @@ impl WorkloadIdentityService {
             }
             RegistryChangeKind::BindingPut => {
                 let (issuer, spec) = self.parse_binding(tenant, args).await?;
+                self.within_owners_tier(&spec, user_sub).await?;
                 let change = self
                     .repo
                     .put_binding(tenant, issuer.id, &spec, user_sub)
@@ -350,3 +379,7 @@ impl WorkloadIdentityService {
         self.repo.list_bindings(tenant).await.map_err(store_failed)
     }
 }
+
+#[cfg(test)]
+#[path = "workload_identity_service_tests.rs"]
+mod tests;

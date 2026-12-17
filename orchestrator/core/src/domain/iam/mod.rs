@@ -239,6 +239,17 @@ impl ZaruTier {
         }
     }
 
+    /// The tier's place in Free < Pro < Business < Enterprise, as
+    /// [`crate::domain::tenancy::TenantTier::rank`] orders the same tiers.
+    pub fn rank(&self) -> u8 {
+        match self {
+            ZaruTier::Free => 0,
+            ZaruTier::Pro => 1,
+            ZaruTier::Business => 2,
+            ZaruTier::Enterprise => 3,
+        }
+    }
+
     /// Derive from a SEAL SecurityContext name.
     ///
     /// Returns `None` for non-Zaru contexts (e.g. `aegis-system-operator`).

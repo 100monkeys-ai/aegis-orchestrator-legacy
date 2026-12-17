@@ -3197,7 +3197,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                     ),
                     workload_sessions(registry.clone(), pool),
                     Arc::new(PostgresWorkloadAuditLog::new(pool.clone())),
-                ),
+                )
+                // ADR-164 W1, Update of 2026-12-17: the binding's context
+                // is capped at its owner's tier at every attestation.
+                .with_person_tiers(daemon_person_tiers(pool)),
             ));
             // The workload-identity-jti-gc cluster duty: the exchange's
             // replay guard rows and the machine read's once-per-token rows
@@ -3249,7 +3252,10 @@ pub async fn start_daemon(config_path: Option<PathBuf>, port: u16) -> Result<()>
                         },
                     ),
                     api_origin,
-                ),
+                )
+                // ADR-164 W1, Update of 2026-12-17: a binding's context is
+                // capped at the tier of the person putting it.
+                .with_person_tiers(daemon_person_tiers(pool)),
             ),
         );
     }
