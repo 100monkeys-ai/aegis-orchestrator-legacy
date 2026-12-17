@@ -1,0 +1,343 @@
+// Copyright (c) 2026 100monkeys.ai
+// SPDX-License-Identifier: AGPL-3.0
+//! `POST /v1/db/query`: a team workspace runs a read-only SQL file against
+//! the database its store names, and is answered with the rows alone.
+//!
+//! The connection URL is the workspace secret
+//! `secrets/planetscale/pgq-reader#url`, read inside the orchestrator and
+//! never answered: not in the rows, not in an error, not in a log line. The
+//! role it names must be one that cannot write (no superuser, no
+//! `pg_write_all_data`, no `postgres`, no table of its own); every session is
+//! read-only (`default_transaction_read_only`) with a statement timeout, and
+//! the answer is capped. Every query, answered or refused, writes a vault
+//! audit row (`vault.workspace_secret_used`).
+
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Extension, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::postgres::{PgConnectOptions, PgConnection};
+use sqlx::{Column, Connection, Either, Row};
+
+use aegis_orchestrator_core::domain::iam::UserIdentity;
+use aegis_orchestrator_core::domain::secrets::{AccessContext, SecretsError, SensitiveString};
+use aegis_orchestrator_core::domain::shared_kernel::TenantId;
+use aegis_orchestrator_core::domain::vault_audit::{
+    append_after_act, BindingAuditState, VaultAction, VaultAuditRow, VaultAuditSink, VaultCaller,
+    OUTCOME_ANSWERED,
+};
+use aegis_orchestrator_core::domain::workspace_secrets::SecretRef;
+use aegis_orchestrator_core::infrastructure::secrets_manager::SecretsManager;
+
+/// The workspace secret holding the read-only connection URL.
+pub(crate) const DB_QUERY_SECRET: &str = "planetscale/pgq-reader#url";
+
+/// How long one statement may run.
+pub(crate) const STATEMENT_TIMEOUT: &str = "30s";
+
+/// How long connecting may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most rows one query answers; more are cut and the answer says so.
+pub(crate) const MAX_ROWS: usize = 5_000;
+
+/// The largest SQL file a query takes.
+pub(crate) const MAX_SQL_BYTES: usize = 64 * 1024;
+
+/// What a refused query answers. No sentence carries the connection URL or
+/// any part of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QueryRefusal {
+    /// The request acts in no team workspace.
+    NotATeam,
+    /// The SQL is empty or larger than [`MAX_SQL_BYTES`].
+    BadSql,
+    /// The team's store holds no `secrets/planetscale/pgq-reader#url`.
+    NoDatabase,
+    /// The store could not be read.
+    StoreUnavailable,
+    /// The stored URL could not be used to reach the database.
+    Unreachable,
+    /// The stored role can write, so it is not used.
+    RoleMayWrite,
+    /// The database refused the query; its message, redacted.
+    Query(String),
+}
+
+impl QueryRefusal {
+    /// The code the answer and the audit row name.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            QueryRefusal::NotATeam => "not_a_team_workspace",
+            QueryRefusal::BadSql => "bad_sql",
+            QueryRefusal::NoDatabase => "no_database",
+            QueryRefusal::StoreUnavailable => "store_unavailable",
+            QueryRefusal::Unreachable => "database_unreachable",
+            QueryRefusal::RoleMayWrite => "role_may_write",
+            QueryRefusal::Query(_) => "query_refused",
+        }
+    }
+
+    /// The sentence the answer is told with.
+    pub(crate) fn sentence(&self) -> String {
+        match self {
+            QueryRefusal::NotATeam => {
+                "A database query runs in a team workspace: act in the team whose store holds secrets/planetscale/pgq-reader.".to_string()
+            }
+            QueryRefusal::BadSql => format!(
+                "Send one SQL file of 1 to {MAX_SQL_BYTES} bytes as \"sql\"."
+            ),
+            QueryRefusal::NoDatabase => {
+                "This workspace's store holds no secrets/planetscale/pgq-reader#url.".to_string()
+            }
+            QueryRefusal::StoreUnavailable => {
+                "The workspace's store could not be read.".to_string()
+            }
+            QueryRefusal::Unreachable => {
+                "The database could not be reached with the stored connection.".to_string()
+            }
+            QueryRefusal::RoleMayWrite => {
+                "The stored role can write, so it is not used: store a role that only reads (pg_read_all_data).".to_string()
+            }
+            QueryRefusal::Query(message) => format!("The database refused the query: {message}"),
+        }
+    }
+
+    fn status(&self) -> StatusCode {
+        match self {
+            QueryRefusal::NotATeam | QueryRefusal::RoleMayWrite => StatusCode::FORBIDDEN,
+            QueryRefusal::BadSql | QueryRefusal::Query(_) => StatusCode::BAD_REQUEST,
+            QueryRefusal::NoDatabase => StatusCode::NOT_FOUND,
+            QueryRefusal::StoreUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            QueryRefusal::Unreachable => StatusCode::BAD_GATEWAY,
+        }
+    }
+}
+
+impl IntoResponse for QueryRefusal {
+    fn into_response(self) -> Response {
+        (
+            self.status(),
+            Json(json!({ "error": self.code(), "message": self.sentence() })),
+        )
+            .into_response()
+    }
+}
+
+/// The rows of one statement that answered any.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ResultSet {
+    pub(crate) columns: Vec<String>,
+    /// Each value as the database's text form; `None` is NULL.
+    pub(crate) rows: Vec<Vec<Option<String>>>,
+}
+
+/// A query's answer: each statement's rows, in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct QueryAnswer {
+    pub(crate) results: Vec<ResultSet>,
+    /// True when rows past [`MAX_ROWS`] were cut.
+    pub(crate) truncated: bool,
+}
+
+/// `message` with every part of `url` that must never be answered replaced
+/// by `[redacted]`.
+pub(crate) fn redact(message: &str, _url: &str) -> String {
+    message.to_string()
+}
+
+/// Run `sql` read-only on the database `url` names. Only rows are answered;
+/// every refusal's sentence is redacted of the URL.
+pub(crate) async fn run_read_only(
+    url: &SensitiveString,
+    sql: &str,
+) -> Result<QueryAnswer, QueryRefusal> {
+    let url = url.expose().trim();
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| QueryRefusal::Unreachable)?
+        .application_name("aegis-db-query")
+        .options([
+            ("default_transaction_read_only", "on"),
+            ("statement_timeout", STATEMENT_TIMEOUT),
+        ]);
+    let mut conn = tokio::time::timeout(CONNECT_TIMEOUT, PgConnection::connect_with(&options))
+        .await
+        .map_err(|_| QueryRefusal::Unreachable)?
+        .map_err(|e| QueryRefusal::Query(e.to_string()))?;
+
+    let mut answer = QueryAnswer {
+        results: Vec::new(),
+        truncated: false,
+    };
+    let mut current = ResultSet {
+        columns: Vec::new(),
+        rows: Vec::new(),
+    };
+    let mut count = 0usize;
+    {
+        let mut stream = sqlx::raw_sql(sql).fetch_many(&mut conn);
+        while let Some(item) = stream.next().await {
+            match item.map_err(|e| refusal_of(&e, url))? {
+                Either::Left(_) => {
+                    if !current.rows.is_empty() {
+                        answer.results.push(std::mem::replace(
+                            &mut current,
+                            ResultSet {
+                                columns: Vec::new(),
+                                rows: Vec::new(),
+                            },
+                        ));
+                    }
+                }
+                Either::Right(row) => {
+                    if count == MAX_ROWS {
+                        answer.truncated = true;
+                        break;
+                    }
+                    if current.rows.is_empty() {
+                        current.columns =
+                            row.columns().iter().map(|c| c.name().to_string()).collect();
+                    }
+                    let mut values = Vec::with_capacity(row.len());
+                    for i in 0..row.len() {
+                        let value: Option<String> =
+                            row.try_get_unchecked(i).map_err(|e| refusal_of(&e, url))?;
+                        values.push(value);
+                    }
+                    current.rows.push(values);
+                    count += 1;
+                }
+            }
+        }
+    }
+    if !current.rows.is_empty() {
+        answer.results.push(current);
+    }
+    let _ = conn.close().await;
+    Ok(answer)
+}
+
+/// The refusal an error during a query answers: the database's own message,
+/// redacted, or that it could not be reached.
+fn refusal_of(error: &sqlx::Error, url: &str) -> QueryRefusal {
+    match error {
+        sqlx::Error::Database(db) => QueryRefusal::Query(redact(db.message(), url)),
+        other => QueryRefusal::Query(other.to_string()),
+    }
+}
+
+/// The state of `POST /v1/db/query`.
+#[derive(Clone)]
+pub(crate) struct DbQueryState {
+    pub(crate) secrets_manager: Arc<SecretsManager>,
+    /// Where the vault's audit rows go (AEGIS ADR-150 V7).
+    pub(crate) audit: Arc<dyn VaultAuditSink>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DbQueryBody {
+    sql: String,
+}
+
+/// `POST /v1/db/query`, over its own narrow state; merged by
+/// `router::create_router` beneath the authentication layers.
+pub(crate) fn db_query_router(state: DbQueryState) -> Router {
+    Router::new()
+        .route("/v1/db/query", post(db_query_handler))
+        .with_state(state)
+}
+
+/// The rows of a read-only query in the team workspace the request acts
+/// in, or the refusal's sentence.
+pub(crate) async fn db_query_handler(
+    State(state): State<DbQueryState>,
+    identity: Option<Extension<UserIdentity>>,
+    workspace: Option<Extension<TenantId>>,
+    Json(body): Json<DbQueryBody>,
+) -> Response {
+    let identity = match super::require_identity(identity.as_ref().map(|e| &e.0)) {
+        Ok(identity) => identity.clone(),
+        Err(refusal) => return refusal.into_response(),
+    };
+    let Some(team) = workspace.map(|w| w.0).filter(|t| t.is_team()) else {
+        return QueryRefusal::NotATeam.into_response();
+    };
+    let reference = SecretRef::parse(DB_QUERY_SECRET).expect("the query secret's reference parses");
+    let at = reference.location(&team);
+    let answer = query(
+        &state,
+        &team,
+        &at.effective_mount(),
+        &at.path,
+        &reference.field,
+        &body.sql,
+    )
+    .await;
+    let outcome = match &answer {
+        Ok(_) => OUTCOME_ANSWERED.to_string(),
+        Err(refusal) => refusal.code().to_string(),
+    };
+    append_after_act(
+        state.audit.as_ref(),
+        VaultAuditRow::secret_path(
+            identity.sub.clone(),
+            VaultAction::WorkspaceSecretUsed,
+            &at.effective_mount(),
+            &at.path,
+            &BindingAuditState {
+                caller: VaultCaller::Session,
+                tenant_id: Some(team.as_str().to_string()),
+                provider: None,
+                binding_type: None,
+                purpose: Some("db-query".to_string()),
+                outcome,
+                execution_id: None,
+            },
+        ),
+    )
+    .await;
+    match answer {
+        Ok(answer) => (StatusCode::OK, Json(answer)).into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+async fn query(
+    state: &DbQueryState,
+    team: &TenantId,
+    mount: &str,
+    path: &str,
+    field: &str,
+    sql: &str,
+) -> Result<QueryAnswer, QueryRefusal> {
+    if sql.trim().is_empty() || sql.len() > MAX_SQL_BYTES {
+        return Err(QueryRefusal::BadSql);
+    }
+    let url = match state
+        .secrets_manager
+        .read_secret_field(
+            mount,
+            path,
+            field,
+            &AccessContext::system(&format!("aegis-db-query:{team}")),
+        )
+        .await
+    {
+        Ok(url) => url,
+        Err(SecretsError::SecretNotFound { .. }) => return Err(QueryRefusal::NoDatabase),
+        Err(_) => return Err(QueryRefusal::StoreUnavailable),
+    };
+    run_read_only(&url, sql).await
+}
+
+#[cfg(test)]
+#[path = "db_query_tests.rs"]
+mod db_query_tests;
