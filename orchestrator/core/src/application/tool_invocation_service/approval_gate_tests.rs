@@ -2561,3 +2561,157 @@ async fn a_staged_value_is_outside_every_store_a_tenant_lists_or_reads() {
         }
     }
 }
+
+// Red proof for the workload identity registry (ADR-164 P1). These tests
+// are the phase's new ones, against today's main, where the four identity
+// tools are not each-call tools and a put is not held for approval.
+const ISSUER_PUT: &str = "aegis.identity.issuer.put";
+const BINDING_PUT: &str = "aegis.identity.binding.put";
+
+fn issuer_args(tenant: &TenantId) -> Value {
+    json!({
+        "issuer": "https://token.actions.githubusercontent.com",
+        "name": "github",
+        "jwks_url": "https://token.actions.githubusercontent.com/.well-known/jwks",
+        "kind": "github",
+        "audience": format!("https://api.test.example/tenants/{}", tenant.as_str()),
+        "algorithms": ["RS256"],
+    })
+}
+
+async fn identity_answer(h: &Harness, tool: &str, args: Value) -> Result<Value, SealSessionError> {
+    let token = h.session_for(ExecutionId::new()).await;
+    h.route_tool(&token, tool, args, None).await
+}
+
+#[tokio::test]
+async fn an_identity_put_is_held_and_applied_only_on_approval() {
+    let h = harness().await;
+    let value = identity_answer(&h, ISSUER_PUT, issuer_args(&h.tenant))
+        .await
+        .expect("the change answers");
+    assert_eq!(value["status"], "approval_pending", "{value}");
+    assert!(
+        h.rows()
+            .await
+            .iter()
+            .any(|row| row.summary.contains("githubusercontent")),
+        "the card does not show the issuer"
+    );
+}
+
+#[tokio::test]
+async fn an_identity_change_takes_no_always_and_no_standing_allow_lets_one_through() {
+    for tool in [
+        ISSUER_PUT,
+        "aegis.identity.issuer.delete",
+        BINDING_PUT,
+        "aegis.identity.binding.delete",
+    ] {
+        assert!(
+            !crate::domain::tool_approval::admits_standing_allow(tool),
+            "{tool} admits a standing allow"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_non_manager_of_a_team_is_refused_an_identity_change() {
+    let h = harness().await;
+    let team = TenantId::new("t-465fa94f-36a6-464b-b82d-88f2bc07b03e").unwrap();
+    let refused = identity_answer(&h, ISSUER_PUT, issuer_args(&team)).await;
+    let text = format!("{refused:?}");
+    assert!(
+        text.contains("manager"),
+        "a non-manager was not refused: {text}"
+    );
+}
+
+#[tokio::test]
+async fn an_identity_change_breaking_a_rule_never_reaches_a_person() {
+    let h = harness().await;
+    let mut other_host = issuer_args(&h.tenant);
+    other_host["jwks_url"] = json!("https://keys.evil.example/jwks.json");
+    let refused = identity_answer(&h, ISSUER_PUT, other_host).await;
+    let text = format!("{refused:?}");
+    assert!(
+        text.contains("jwks_url"),
+        "a jwks_url on another host reached a person: {text}"
+    );
+    assert!(h.rows().await.is_empty(), "a refused change opened a card");
+}
+
+#[tokio::test]
+async fn a_github_binding_without_the_numeric_ids_is_refused() {
+    let h = harness().await;
+    let args = json!({
+        "issuer": "https://token.actions.githubusercontent.com",
+        "name": "deploy",
+        "claim_matches": { "repository": "acme/app", "ref": "refs/heads/main" },
+        "profile": "00000000-0000-4000-8000-000000000001",
+        "security_context": "zaru-pro",
+        "vault_paths": ["deploy/cloudflare#token"],
+    });
+    let refused = identity_answer(&h, BINDING_PUT, args).await;
+    let text = format!("{refused:?}");
+    assert!(
+        text.contains("repository_id"),
+        "a github binding matched by name was not refused: {text}"
+    );
+}
+
+#[tokio::test]
+async fn a_generic_binding_with_no_sub_match_is_refused() {
+    let h = harness().await;
+    let mut args = issuer_args(&h.tenant);
+    args["kind"] = json!("generic");
+    args["issuer"] = json!("https://gitlab.com");
+    args["jwks_url"] = json!("https://gitlab.com/oauth/discovery/keys");
+    let _ = identity_answer(&h, ISSUER_PUT, args).await;
+    let binding = json!({
+        "issuer": "https://gitlab.com",
+        "name": "ci",
+        "claim_matches": { "project_path": "example/app" },
+        "profile": "00000000-0000-4000-8000-000000000001",
+        "security_context": "zaru-pro",
+        "vault_paths": [],
+    });
+    let refused = identity_answer(&h, BINDING_PUT, binding).await;
+    let text = format!("{refused:?}");
+    assert!(
+        text.contains("`sub`") || text.contains("sub"),
+        "a generic binding with no sub match was not refused: {text}"
+    );
+}
+
+#[tokio::test]
+async fn an_audience_that_does_not_name_the_tenant_is_refused() {
+    let h = harness().await;
+    let mut args = issuer_args(&h.tenant);
+    args["audience"] = json!("https://github.com/acme");
+    let refused = identity_answer(&h, ISSUER_PUT, args).await;
+    let text = format!("{refused:?}");
+    assert!(
+        text.contains("audience"),
+        "GitHub's default audience was not refused: {text}"
+    );
+}
+
+#[tokio::test]
+async fn an_absolute_climbing_or_out_of_store_vault_path_is_refused() {
+    let h = harness().await;
+    let args = json!({
+        "issuer": "https://gitlab.com",
+        "name": "ci",
+        "claim_matches": { "sub": "project_path:example/app:ref_type:branch:ref:main" },
+        "profile": "00000000-0000-4000-8000-000000000001",
+        "security_context": "zaru-pro",
+        "vault_paths": ["/etc/passwd#token"],
+    });
+    let refused = identity_answer(&h, BINDING_PUT, args).await;
+    let text = format!("{refused:?}");
+    assert!(
+        text.contains("vault") || text.contains("path"),
+        "an absolute vault path was not refused: {text}"
+    );
+}
