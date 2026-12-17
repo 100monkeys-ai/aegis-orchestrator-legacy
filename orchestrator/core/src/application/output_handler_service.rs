@@ -139,7 +139,7 @@ impl OutputHandlerService for StandardOutputHandlerService {
         let correlation_id = workflow_execution_id
             .map(ExecutionId)
             .or_else(|| parent_execution_id.copied())
-            .unwrap_or_else(ExecutionId::new);
+            .unwrap_or_default();
 
         self.event_bus
             .publish_execution_event(ExecutionEvent::OutputHandlerStarted {
