@@ -174,14 +174,16 @@ fn row(
     )
 }
 
-/// The secret at `path`, `Ok(None)` when there is none.
+/// The secret at `path` as the store holds it now, `Ok(None)` when there is
+/// none. Read live: another core may have written or deleted it since this
+/// one last read it, and the secrets manager's read cache is per process.
 async fn read_stored(
     sm: &SecretsManager,
     path: &str,
     sub: &str,
 ) -> Result<Option<HashMap<String, SensitiveString>>, SecretsError> {
     match sm
-        .read_secret(CLIENT_SECRETS_ENGINE, path, &AccessContext::system(sub))
+        .read_secret_live(CLIENT_SECRETS_ENGINE, path, &AccessContext::system(sub))
         .await
     {
         Ok(stored) => Ok(Some(stored)),
