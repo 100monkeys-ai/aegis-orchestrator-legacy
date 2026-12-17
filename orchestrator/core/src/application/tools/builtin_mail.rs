@@ -121,6 +121,7 @@ use crate::domain::iam::ZaruTier;
 use crate::domain::seal_session::{CallerAnswer, InternalFailure, SealSessionError};
 use crate::domain::tenant::TenantId;
 use crate::domain::volume::VolumeId;
+use crate::infrastructure::mail::gmail_api::GmailApi;
 use crate::infrastructure::mail::message::{
     is_address, mint_message_id, OutgoingAttachment, OutgoingMessage,
 };
@@ -344,6 +345,8 @@ pub struct MailTools {
     mailboxes: Arc<dyn ToolMailboxSource>,
     connector: Arc<dyn MailConnector>,
     files: Option<MailFiles>,
+    #[allow(dead_code)] // red: not sent through yet
+    gmail: GmailApi,
 }
 
 impl MailTools {
@@ -362,7 +365,15 @@ impl MailTools {
             mailboxes,
             connector,
             files: None,
+            gmail: GmailApi::new(),
         }
+    }
+
+    /// The tools sending an OAuth mailbox's messages through `gmail` (tests
+    /// use a loopback stand-in of the Gmail API).
+    pub fn with_gmail_api(mut self, gmail: GmailApi) -> Self {
+        self.gmail = gmail;
+        self
     }
 
     /// The tools with the file services `mail.attachment` saves through;

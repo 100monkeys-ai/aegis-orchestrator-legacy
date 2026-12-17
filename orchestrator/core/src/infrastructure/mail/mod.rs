@@ -43,6 +43,7 @@
 //! are admitted before either session opens, so a refusal opens no
 //! connection.
 
+pub mod gmail_api;
 pub mod guard;
 pub mod imap;
 pub mod message;
@@ -215,6 +216,9 @@ pub trait MailDialer: Send + Sync {
 pub enum MailProtocol {
     Imap,
     Smtp,
+    /// The Gmail API over HTTPS, by which an OAuth mailbox sends
+    /// ([`gmail_api`]).
+    GmailApi,
 }
 
 impl std::fmt::Display for MailProtocol {
@@ -222,6 +226,7 @@ impl std::fmt::Display for MailProtocol {
         match self {
             MailProtocol::Imap => write!(f, "imap"),
             MailProtocol::Smtp => write!(f, "smtp"),
+            MailProtocol::GmailApi => write!(f, "gmail_api"),
         }
     }
 }
@@ -278,6 +283,8 @@ pub const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct SessionMailboxProbe {
     connector: Arc<dyn MailConnector>,
     timeout: Duration,
+    #[allow(dead_code)] // red: not sent through yet
+    gmail: gmail_api::GmailApi,
 }
 
 impl SessionMailboxProbe {
@@ -299,7 +306,15 @@ impl SessionMailboxProbe {
         Self {
             connector,
             timeout: SESSION_TIMEOUT,
+            gmail: gmail_api::GmailApi::new(),
         }
+    }
+
+    /// The probe checking an OAuth mailbox against `gmail` (tests use a
+    /// loopback stand-in of the Gmail API).
+    pub fn with_gmail_api(mut self, gmail: gmail_api::GmailApi) -> Self {
+        self.gmail = gmail;
+        self
     }
 
     /// The production probe: TLS by rustls, verified against the Mozilla
