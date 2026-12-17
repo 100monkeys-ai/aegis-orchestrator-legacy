@@ -632,6 +632,103 @@ mod tests {
         );
     }
 
+    /// `aegis.workflow.create` answers with a run, not a registration: the
+    /// creator agent waits on that run with `aegis.workflow.wait` and reads
+    /// its outcome before it reports the workflow created.
+    #[test]
+    fn workflow_creator_template_waits_on_the_create_run() {
+        assert!(
+            WORKFLOW_CREATOR_AGENT_TEMPLATE
+                .contains("call `aegis.workflow.wait` with the `execution_id` it answers"),
+            "the creator template waits on the create run"
+        );
+        let raw: serde_yaml::Value = serde_yaml::from_str(WORKFLOW_CREATOR_AGENT_TEMPLATE).unwrap();
+        let tools: Vec<String> = raw["spec"]["tools"]
+            .as_sequence()
+            .expect("the creator declares its tools")
+            .iter()
+            .map(|t| {
+                t.as_str()
+                    .map(str::to_string)
+                    .or_else(|| t["name"].as_str().map(str::to_string))
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert!(
+            tools.iter().any(|t| t == "aegis.workflow.wait"),
+            "the creator may call aegis.workflow.wait: {tools:?}"
+        );
+    }
+
+    /// The built-in run `aegis.workflow.create` starts: one `workflow_create`
+    /// step given the tool's request, then the outcome on the blackboard,
+    /// created with the workflow's name and version or not created with the
+    /// reason.
+    #[test]
+    fn the_workflow_create_run_judges_and_registers_in_one_step() {
+        use aegis_orchestrator_core::domain::workflow::StateKind;
+        let (_, template) = BUILTIN_WORKFLOWS
+            .iter()
+            .find(|(name, _)| *name == "builtin-workflow-create")
+            .expect("builtin-workflow-create is a built-in workflow");
+        assert!(
+            BUILTIN_TEMPLATES
+                .iter()
+                .any(|t| t.file_name == "builtin-workflow-create.yaml"),
+            "builtin-workflow-create is synced with the other templates"
+        );
+        let raw: serde_yaml::Value = serde_yaml::from_str(template).unwrap();
+        let states = &raw["spec"]["states"];
+        assert_eq!(raw["spec"]["initial_state"].as_str(), Some("CREATE"));
+        assert_eq!(
+            states["CREATE"]["args"]["request"].as_str(),
+            Some("{{{input.request}}}")
+        );
+        let routes: Vec<(&str, &str)> = states["CREATE"]["transitions"]
+            .as_sequence()
+            .expect("CREATE has transitions")
+            .iter()
+            .map(|t| {
+                (
+                    t["condition"].as_str().unwrap_or_default(),
+                    t["target"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            routes,
+            vec![("on_success", "CREATED"), ("on_failure", "NOT_CREATED")]
+        );
+        assert_eq!(
+            states["CREATED"]["args"]["outcome"].as_str(),
+            Some("created")
+        );
+        assert_eq!(
+            states["NOT_CREATED"]["args"]["outcome"].as_str(),
+            Some("not_created")
+        );
+        assert_eq!(
+            states["NOT_CREATED"]["args"]["reason"].as_str(),
+            Some("{{{CREATE.output.sentence}}}")
+        );
+        let workflow =
+            aegis_orchestrator_core::infrastructure::workflow_parser::WorkflowParser::parse_yaml(
+                template,
+            )
+            .unwrap_or_else(|e| panic!("builtin-workflow-create does not parse: {e}"));
+        let create = workflow
+            .spec
+            .states
+            .iter()
+            .find(|(name, _)| name.as_str() == "CREATE")
+            .map(|(_, state)| state)
+            .expect("a CREATE state");
+        match &create.kind {
+            StateKind::Action { action, .. } => assert_eq!(action.as_str(), "workflow_create"),
+            other => panic!("CREATE is not an Action: {other:?}"),
+        }
+    }
+
     #[test]
     fn workflow_generator_planner_template_includes_judge_dependencies() {
         assert!(

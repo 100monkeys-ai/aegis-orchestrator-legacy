@@ -1377,6 +1377,21 @@ fn workflow_authoring_service_judged_by(
     judge: Agent,
     owner: Option<TenantId>,
 ) -> ToolInvocationService {
+    workflow_creating_service_judged_by(repository, execution_service, judge, owner).0
+}
+
+/// [`workflow_authoring_service_judged_by`] with the use case its workflow
+/// runs start on, so a test reads the run `aegis.workflow.create` started.
+fn workflow_creating_service_judged_by(
+    repository: Arc<InMemoryWorkflowRepository>,
+    execution_service: Arc<dyn ExecutionService>,
+    judge: Agent,
+    owner: Option<TenantId>,
+) -> (
+    ToolInvocationService,
+    Arc<TestStartWorkflowExecutionUseCase>,
+) {
+    let starts = Arc::new(TestStartWorkflowExecutionUseCase::default());
     let lifecycle: Arc<dyn AgentLifecycleService> = Arc::new(FilteringAgentLifecycleService {
         agent: judge,
         owner,
@@ -1390,7 +1405,7 @@ fn workflow_authoring_service_judged_by(
         ),
     );
     let (fsal, volume_registry, _storage_root) = test_fsal_deps();
-    ToolInvocationService::new(
+    let service = ToolInvocationService::new(
         Arc::new(InMemorySealSessionRepository::new()),
         Arc::new(crate::infrastructure::security_context::InMemorySecurityContextRepository::new()),
         Arc::new(SealMiddleware::new()),
@@ -1410,12 +1425,209 @@ fn workflow_authoring_service_judged_by(
         validation_service,
     )
     .with_workflow_repository(repository)
+    .with_workflow_execution(starts.clone());
+    (service, starts)
+}
+
+/// The built-in workflow `aegis.workflow.create` starts to judge and
+/// register a manifest.
+const WORKFLOW_CREATE_RUN: &str = "builtin-workflow-create";
+
+impl ToolInvocationService {
+    /// A workflow's creation as its caller sees it end to end:
+    /// `aegis.workflow.create` answers at once with the run of
+    /// [`WORKFLOW_CREATE_RUN`] it started, and that run's `workflow_create`
+    /// step judges and registers the manifest; the step's result is the
+    /// creation's answer. A create refused before a run starts answers as it
+    /// was refused.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_through_its_run(
+        &self,
+        starts: &TestStartWorkflowExecutionUseCase,
+        args: &mut Value,
+        execution_id: ExecutionId,
+        agent_id: AgentId,
+        iteration_number: u8,
+        tool_audit_history: &[crate::domain::execution::TrajectoryStep],
+        caller_identity: Option<&crate::domain::iam::UserIdentity>,
+        scope: &crate::domain::iam::TenantScope,
+    ) -> Result<ToolInvocationResult, SealSessionError> {
+        let answered = self
+            .invoke_aegis_workflow_create_tool(
+                args,
+                execution_id,
+                agent_id,
+                iteration_number,
+                tool_audit_history,
+                caller_identity,
+                scope,
+            )
+            .await?;
+        let ToolInvocationResult::Direct(answer) = answered else {
+            return Ok(answered);
+        };
+        if answer["status"] != "started" {
+            return Ok(ToolInvocationResult::Direct(answer));
+        }
+        let request = starts
+            .last_request
+            .lock()
+            .await
+            .clone()
+            .expect("aegis.workflow.create answered a run it did not start");
+        assert_eq!(request.workflow_id, WORKFLOW_CREATE_RUN);
+        let run = answer["execution_id"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .unwrap_or_else(|| panic!("the run's id is answered: {answer}"));
+        let tenant = request.tenant_id.clone().expect("the run's tenant");
+        let step = self
+            .run_host_action(
+                &tenant,
+                run,
+                "workflow_create",
+                &serde_json::json!({ "request": request.input["request"] }).to_string(),
+            )
+            .await;
+        Ok(ToolInvocationResult::Direct(step.result))
+    }
+}
+
+/// `aegis.workflow.create` answers at once, before any judge is asked: it
+/// starts the built-in run that judges and registers the manifest, as its
+/// caller, and answers that run's id with the plain instruction to wait on
+/// it. Nothing is registered until the run's step registers it.
+#[tokio::test]
+async fn workflow_create_answers_at_once_with_the_run_that_judges_and_registers() {
+    let repository = Arc::new(InMemoryWorkflowRepository::new());
+    let (service, starts) = workflow_creating_service_judged_by(
+        repository.clone(),
+        Arc::new(PassingJudgeExecutionService),
+        test_agent_with_tools(&[]),
+        None,
+    );
+    let alice = TenantId::for_consumer_user("alice-sub").unwrap();
+    let manifest = test_workflow_manifest_yaml("alices-later-flow");
+    let mut args = serde_json::json!({
+        "manifest_yaml": manifest,
+        "judge_agents": ["test-agent"],
+        "min_score": 0.6,
+    });
+    let caller = calling_person("alice-sub");
+
+    let answer = match service
+        .invoke_aegis_workflow_create_tool(
+            &mut args,
+            ExecutionId::new(),
+            AgentId::new(),
+            1,
+            &[],
+            Some(&caller),
+            &consumer_tenant_scope(alice.clone()),
+        )
+        .await
+    {
+        Ok(ToolInvocationResult::Direct(answer)) => answer,
+        other => panic!("expected a direct answer, got {other:?}"),
+    };
+
+    assert_eq!(answer["status"], "started", "{answer}");
+    let started = starts
+        .last_started
+        .lock()
+        .await
+        .clone()
+        .expect("a run was started");
+    assert_eq!(answer["execution_id"], started.execution_id, "{answer}");
+    assert!(
+        answer.to_string().contains("aegis.workflow.wait"),
+        "the answer tells the caller to wait on the run: {answer}"
+    );
+    let request = starts
+        .last_request
+        .lock()
+        .await
+        .clone()
+        .expect("the run's request");
+    assert_eq!(request.workflow_id, WORKFLOW_CREATE_RUN);
+    assert_eq!(request.tenant_id.as_ref(), Some(&alice));
+    assert_eq!(
+        *starts.last_identity.lock().await,
+        Some(Some("alice-sub".to_string())),
+        "the run is started as its caller"
+    );
+    let carried: Value = serde_json::from_str(
+        request.input["request"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the run's input carries the request: {:?}", request.input)),
+    )
+    .expect("the request is JSON");
+    assert_eq!(carried["manifest_yaml"], manifest);
+    assert_eq!(carried["judge_agents"], serde_json::json!(["test-agent"]));
+    assert_eq!(carried["min_score"], 0.6);
+    assert!(
+        repository
+            .find_by_name_for_tenant(&alice, "alices-later-flow")
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing is registered before the run's step judges it"
+    );
+}
+
+/// A run's `workflow_create` step judges only with judges its own tenant
+/// sees: a request naming another workspace's judge, by its id, registers
+/// nothing.
+#[tokio::test]
+async fn a_workflow_create_step_is_judged_only_by_judges_its_tenant_sees() {
+    let repository = Arc::new(InMemoryWorkflowRepository::new());
+    let bob = TenantId::for_consumer_user("bob-sub").unwrap();
+    let alice = TenantId::for_consumer_user("alice-sub").unwrap();
+    let judge = test_agent_with_tools(&[]);
+    let bobs_judge = judge.id.0.to_string();
+    let service = workflow_authoring_service_judged_by(
+        repository.clone(),
+        Arc::new(PassingJudgeExecutionService),
+        judge,
+        Some(bob),
+    );
+    let request = serde_json::json!({
+        "manifest_yaml": test_workflow_manifest_yaml("judged-by-bobs"),
+        "judge_agents": [bobs_judge],
+    })
+    .to_string();
+
+    let step = service
+        .run_host_action(
+            &alice,
+            uuid::Uuid::new_v4(),
+            "workflow_create",
+            &serde_json::json!({ "request": request }).to_string(),
+        )
+        .await;
+
+    assert!(!step.ok, "{:?}", step.result);
+    let sentence = step.sentence.unwrap_or_default();
+    assert!(sentence.contains("not found"), "{sentence}");
+    assert!(
+        repository
+            .find_by_name_for_tenant(&alice, "judged-by-bobs")
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing is registered"
+    );
 }
 
 #[tokio::test]
 async fn workflow_create_registers_for_the_callers_tenant() {
     let repository = Arc::new(InMemoryWorkflowRepository::new());
-    let service = workflow_authoring_service(repository.clone());
+    let (service, starts) = workflow_creating_service_judged_by(
+        repository.clone(),
+        Arc::new(PassingJudgeExecutionService),
+        test_agent_with_tools(&[]),
+        None,
+    );
     let alice = TenantId::for_consumer_user("alice-sub").unwrap();
     let bob = TenantId::for_consumer_user("bob-sub").unwrap();
 
@@ -1424,7 +1636,8 @@ async fn workflow_create_registers_for_the_callers_tenant() {
         "judge_agents": ["test-agent"],
     });
     let result = service
-        .invoke_aegis_workflow_create_tool(
+        .create_through_its_run(
+            &starts,
             &mut args,
             ExecutionId::new(),
             AgentId::new(),
@@ -1473,7 +1686,7 @@ async fn workflow_create_registers_for_the_callers_tenant() {
 async fn workflow_create_is_judged_by_a_judge_of_the_callers_own_workspace() {
     let repository = Arc::new(InMemoryWorkflowRepository::new());
     let alice = TenantId::for_consumer_user("alice-sub").unwrap();
-    let service = workflow_authoring_service_judged_by(
+    let (service, starts) = workflow_creating_service_judged_by(
         repository.clone(),
         Arc::new(PassingJudgeExecutionService),
         test_agent_with_tools(&[]),
@@ -1484,7 +1697,8 @@ async fn workflow_create_is_judged_by_a_judge_of_the_callers_own_workspace() {
         "judge_agents": ["test-agent"],
     });
     let result = service
-        .invoke_aegis_workflow_create_tool(
+        .create_through_its_run(
+            &starts,
             &mut args,
             ExecutionId::new(),
             AgentId::new(),
@@ -1511,7 +1725,7 @@ async fn workflow_create_takes_a_judge_by_its_agent_id() {
     let alice = TenantId::for_consumer_user("alice-sub").unwrap();
     let judge = test_agent_with_tools(&[]);
     let judge_id = judge.id.0.to_string();
-    let service = workflow_authoring_service_judged_by(
+    let (service, starts) = workflow_creating_service_judged_by(
         repository.clone(),
         Arc::new(PassingJudgeExecutionService),
         judge,
@@ -1522,7 +1736,8 @@ async fn workflow_create_takes_a_judge_by_its_agent_id() {
         "judge_agents": [judge_id],
     });
     let payload = match service
-        .invoke_aegis_workflow_create_tool(
+        .create_through_its_run(
+            &starts,
             &mut args,
             ExecutionId::new(),
             AgentId::new(),
@@ -1747,9 +1962,11 @@ impl ExecutionService for ChatSessionJudgeExecutionService {
 #[tokio::test]
 async fn workflow_create_from_a_chat_session_with_an_unstored_execution_id_deploys() {
     let repository = Arc::new(InMemoryWorkflowRepository::new());
-    let service = workflow_authoring_service_over(
+    let (service, starts) = workflow_creating_service_judged_by(
         repository.clone(),
         Arc::new(ChatSessionJudgeExecutionService { judge_fails: false }),
+        test_agent_with_tools(&[]),
+        None,
     );
     let alice = TenantId::for_consumer_user("alice-sub").unwrap();
 
@@ -1758,7 +1975,8 @@ async fn workflow_create_from_a_chat_session_with_an_unstored_execution_id_deplo
         "judge_agents": ["test-agent"],
     });
     let result = service
-        .invoke_aegis_workflow_create_tool(
+        .create_through_its_run(
+            &starts,
             &mut args,
             ExecutionId::new(),
             AgentId::new(),
@@ -1791,9 +2009,11 @@ async fn workflow_create_from_a_chat_session_with_an_unstored_execution_id_deplo
 #[tokio::test]
 async fn workflow_create_answers_a_failed_judge_as_a_failed_semantic_validation() {
     let repository = Arc::new(InMemoryWorkflowRepository::new());
-    let service = workflow_authoring_service_over(
+    let (service, starts) = workflow_creating_service_judged_by(
         repository.clone(),
         Arc::new(ChatSessionJudgeExecutionService { judge_fails: true }),
+        test_agent_with_tools(&[]),
+        None,
     );
     let alice = TenantId::for_consumer_user("alice-sub").unwrap();
 
@@ -1802,7 +2022,8 @@ async fn workflow_create_answers_a_failed_judge_as_a_failed_semantic_validation(
         "judge_agents": ["test-agent"],
     });
     let result = service
-        .invoke_aegis_workflow_create_tool(
+        .create_through_its_run(
+            &starts,
             &mut args,
             ExecutionId::new(),
             AgentId::new(),
