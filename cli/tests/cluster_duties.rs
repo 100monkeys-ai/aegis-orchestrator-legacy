@@ -243,6 +243,27 @@ async fn a_lease_expires_by_the_database_clock() {
     db.drop().await;
 }
 
+/// Record what one round of two acquires gave, `ra` to a and `rb` to b.
+fn record_round(
+    holders: &mut std::collections::HashMap<DutyEpoch, &'static str>,
+    round: usize,
+    ra: Option<DutyEpoch>,
+    rb: Option<DutyEpoch>,
+) {
+    assert!(
+        ra.is_some() != rb.is_some(),
+        "round {round}: exactly one holder, a got {ra:?} and b got {rb:?}"
+    );
+    let (who, epoch) = match (ra, rb) {
+        (Some(e), None) => ("a", e),
+        (None, Some(e)) => ("b", e),
+        _ => unreachable!(),
+    };
+    if let Some(previous) = holders.insert(epoch, who) {
+        assert_eq!(previous, who, "epoch {epoch} had two holders");
+    }
+}
+
 /// Two nodes race for one duty, many times at once: exactly one holds it
 /// each round, every renewal keeps the epoch, and a change of holder moves
 /// it on.
@@ -262,19 +283,7 @@ async fn two_nodes_racing_for_a_duty_get_exactly_one_holder_per_epoch() {
             duties.try_acquire(duty, a, SHORT),
             duties.try_acquire(duty, b, SHORT)
         );
-        let (ra, rb) = (ra.unwrap(), rb.unwrap());
-        assert!(
-            ra.is_some() != rb.is_some(),
-            "round {round}: exactly one holder, a got {ra:?} and b got {rb:?}"
-        );
-        let (who, epoch) = match (ra, rb) {
-            (Some(e), None) => ("a", e),
-            (None, Some(e)) => ("b", e),
-            _ => unreachable!(),
-        };
-        if let Some(previous) = holders.insert(epoch, who) {
-            assert_eq!(previous, who, "epoch {epoch} had two holders");
-        }
+        record_round(&mut holders, round, ra.unwrap(), rb.unwrap());
         if round % 5 == 4 {
             // Let the lease run out, so the next round is a fresh race.
             tokio::time::sleep(SHORT + Duration::from_millis(200)).await;
@@ -282,6 +291,33 @@ async fn two_nodes_racing_for_a_duty_get_exactly_one_holder_per_epoch() {
     }
     let epochs: Vec<_> = holders.keys().copied().collect();
     assert!(epochs.iter().all(|e| e.0 >= 1));
+    db.drop().await;
+}
+
+/// A round whose second acquire lands after the first's lease has run out,
+/// as on a runner slow enough to spend more than the lease between the two
+/// statements. The stall is put there on purpose, so the round is the same
+/// every time. The second node takes the duty at the next epoch: both
+/// acquires are granted, and no epoch has two holders.
+#[tokio::test]
+async fn a_round_that_outlasts_the_lease_has_one_holder_per_epoch() {
+    let Some(db) = Db::new().await else { return };
+    let leases = PgNodeLeaseRepository::new(db.pool.clone());
+    let duties = PgClusterDutyRepository::new(db.pool.clone());
+    let (a, b) = (process(&leases).await, process(&leases).await);
+    let duty = ClusterDutyName::custom("slow-round-duty");
+    duties.ensure(duty).await.unwrap();
+
+    let ra = duties.try_acquire(duty, a, SHORT).await.unwrap();
+    tokio::time::sleep(SHORT + Duration::from_millis(300)).await;
+    let rb = duties.try_acquire(duty, b, SHORT).await.unwrap();
+    let first = ra.expect("a takes the unheld duty");
+    assert_eq!(
+        rb,
+        Some(DutyEpoch(first.0 + 1)),
+        "b, landing after a's lease ran out, takes the duty at the next epoch"
+    );
+    record_round(&mut std::collections::HashMap::new(), 0, ra, rb);
     db.drop().await;
 }
 
