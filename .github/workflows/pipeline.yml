@@ -216,12 +216,20 @@ jobs:
         working-directory: aegis-orchestrator
         run: cargo test --workspace --locked --no-run
 
-      - name: "Disk: after building the tests"
-        if: always()
+      # The workspace's test binaries each link the whole workspace: with full
+      # debug info they took 80G of target/debug/deps and left 2.5G of the
+      # runner's 146G (run 50155404308), and the linker died for want of
+      # disk (runs 50147303139, 50152062520). At least 20G must stay free
+      # after the build, or the job fails here, naming the sizes.
+      - name: "Disk: after building the tests (at least 20G free)"
         run: |
-          df -h / /mnt 2>/dev/null || df -h /
-          du -sh aegis-orchestrator/target ~/.cargo ~/.rustup 2>/dev/null || true
-          docker system df 2>/dev/null || true
+          df -h /
+          du -sh aegis-orchestrator/target aegis-orchestrator/target/debug/deps ~/.cargo ~/.rustup 2>/dev/null || true
+          free_kb="$(df --output=avail -k / | tail -1 | tr -d ' ')"
+          if [ "$free_kb" -lt $((20 * 1024 * 1024)) ]; then
+            echo "::error::$((free_kb / 1024 / 1024))G free after building the tests; at least 20G must remain"
+            exit 1
+          fi
 
       - name: Run tests
         working-directory: aegis-orchestrator
