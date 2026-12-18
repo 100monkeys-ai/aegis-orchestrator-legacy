@@ -50,7 +50,7 @@ metadata:
         description: "The directory the check runs in, relative to the tree's root. Default . (the root)."
       image:
         type: string
-        description: "The container image the check runs in. Default node:24-bookworm."
+        description: "The container image the check runs in. Default ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-bookworm."
       trees:
         type: array
         description: "The lane to check: one entry of {workspace, path, lane}."
@@ -81,7 +81,7 @@ spec:
     CHECK:
       kind: ContainerRun
       name: "Check the lane"
-      image: '{{{default input.image "node:24-bookworm"}}}'
+      image: '{{{default input.image "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:24-bookworm@sha256:2eff7bfe375e165896a9398f15ec98647a1882909c9fb31fca16dd3e1dfe3624"}}}'
       shell: true
       command:
         - |
