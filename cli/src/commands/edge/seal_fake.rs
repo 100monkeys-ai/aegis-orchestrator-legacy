@@ -21,7 +21,7 @@ pub(super) type Answer = fn(&str, &Value) -> Value;
 
 /// Serve the fake, answering each tool call with `answer(name, arguments)`,
 /// and attest a session over it. A call `answer` leaves pending is approved:
-/// the person's approvals answer it `approved_once`, with the result
+/// the request, read by its id, answers `approved_once`, with the result
 /// `answer("<name>#approved", arguments)`.
 pub(super) async fn session(answer: Answer) -> (Arc<Mutex<Seen>>, SealSession) {
     use axum::extract::{Request, State};
@@ -46,7 +46,7 @@ pub(super) async fn session(answer: Answer) -> (Arc<Mutex<Seen>>, SealSession) {
                 ),
             )
             .route(
-                "/v1/tool-approvals",
+                "/v1/tool-approvals/{id}",
                 get(move |State(seen): State<Arc<Mutex<Seen>>>| async move {
                     let last = seen
                         .lock()
@@ -61,11 +61,11 @@ pub(super) async fn session(answer: Answer) -> (Arc<Mutex<Seen>>, SealSession) {
                         .as_str()
                         .unwrap_or_default()
                         .to_string();
-                    axum::Json(json!({"requests": [{
+                    axum::Json(json!({"request": {
                         "id": id,
                         "status": "approved_once",
                         "result": answer(&format!("{name}#approved"), &last["arguments"]),
-                    }]}))
+                    }}))
                 }),
             )
             .fallback(

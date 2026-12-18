@@ -39,10 +39,14 @@ impl RunNetworkProvider for EngineRunNetworkProvider {
             )])),
             ..Default::default()
         };
-        self.docker
-            .create_network(request)
-            .await
-            .map_err(|e| RunNetworkError::Runtime(e.to_string()))?;
+        match self.docker.create_network(request).await {
+            // Podman's compatible API answers a create with `"Warning": null`,
+            // which the Docker API's response type cannot read. bollard reads
+            // a body only once the engine has answered 2xx, so the network
+            // was made all the same.
+            Ok(_) | Err(bollard::errors::Error::JsonDataError { .. }) => {}
+            Err(e) => return Err(RunNetworkError::Runtime(e.to_string())),
+        }
         Ok(RunNetwork { name, execution_id })
     }
 
