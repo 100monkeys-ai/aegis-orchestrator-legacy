@@ -15,13 +15,16 @@
 //! | None: made from the one GitHub credential, cloned, then prepared | `a_url_with_no_binding_is_bound_with_the_persons_one_github_credential_and_cloned` |
 //! | No active GitHub credential | `a_url_is_refused_when_the_person_has_no_active_github_credential` |
 //! | Two active GitHub credentials | `a_url_is_refused_when_the_person_has_two_active_github_credentials` |
-//! | A URL the credential cannot reach | `a_url_the_clone_cannot_reach_is_refused_with_the_clones_sentence_and_leaves_no_binding` |
+//! | A URL the credential cannot reach: refused, its binding kept Failed with the reason | `a_url_the_clone_cannot_reach_is_refused_with_the_clones_sentence_and_keeps_its_binding_failed_with_it` |
+//! | A run naming a binding whose clone failed: refused with the reason | `a_run_naming_a_binding_whose_clone_failed_is_refused_with_the_failures_reason` |
+//! | The next run naming that URL clones it again, on its binding | `a_url_whose_clone_failed_is_cloned_again_on_its_binding_by_the_next_run` |
+//! | Failed again: still one binding, Failed with the new reason | `a_url_whose_clone_failed_again_keeps_its_binding_failed_with_the_new_reason` |
 //! | `history: "full"`: an unshallow binding, every commit cloned | `a_url_asking_for_full_history_is_bound_unshallow_and_cloned_with_every_commit` |
 //! | No history named: the clone is shallow, as before | `a_url_naming_no_history_is_cloned_shallow` |
 //! | A shallow binding is not reused for full history | `a_shallow_binding_of_that_url_and_ref_is_not_reused_for_full_history` |
 //! | The workflow start resolves before it prepares | `a_workflow_start_resolves_a_url_entry_before_its_repositories_are_prepared` |
 //! | A refused URL starts nothing | `a_workflow_start_whose_url_is_refused_prepares_nothing_and_starts_nothing` |
-//! | A git step that never ends fails its clone at the step timeout | `a_git_step_that_never_ends_fails_its_clone_at_the_step_timeout` |
+//! | A git step that never ends fails its clone at the step timeout, its binding kept Failed | `a_git_step_that_never_ends_fails_its_clone_at_the_step_timeout` |
 //! | A caller giving up leaves its clone to finish | `a_caller_that_gives_up_leaves_its_clone_to_finish` |
 //! | A clone its process died in is retried, once | `a_clone_its_process_died_in_is_retried_and_becomes_ready` |
 //! | Interrupted again after its retry: Failed, with the reason | `a_clone_interrupted_again_after_its_retry_is_failed_with_the_reason` |
@@ -1079,7 +1082,8 @@ async fn a_url_is_refused_when_the_person_has_two_active_github_credentials() {
 }
 
 #[tokio::test]
-async fn a_url_the_clone_cannot_reach_is_refused_with_the_clones_sentence_and_leaves_no_binding() {
+async fn a_url_the_clone_cannot_reach_is_refused_with_the_clones_sentence_and_keeps_its_binding_failed_with_it(
+) {
     let fx = fixture().await;
     let github = fx.credential("github", CredentialStatus::Active).await;
 
@@ -1099,16 +1103,147 @@ async fn a_url_the_clone_cannot_reach_is_refused_with_the_clones_sentence_and_le
         !sentence.contains(TOKEN),
         "the refusal holds the credential: {sentence}"
     );
+    // The clone outlives its caller, so its failure is kept where anyone
+    // can read it: the binding, Failed with the clone's own sentence, its
+    // volume kept (ITEM-758: a failure handed only to a caller that had
+    // gone was lost with its binding).
+    let all = fx.bindings.all();
+    assert_eq!(
+        all.len(),
+        1,
+        "the binding the failed clone was made for was not kept: {all:?}"
+    );
+    assert_eq!(
+        all[0].status,
+        GitRepoStatus::Failed {
+            error: sentence.clone()
+        },
+        "the binding does not hold the clone's failure and its reason"
+    );
     assert!(
-        fx.bindings.all().is_empty(),
-        "the binding the failed clone was made for was left: {:?}",
-        fx.bindings.all()
+        fx.volume_repo
+            .find_by_id(all[0].volume_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "the failed binding's volume was removed"
     );
     assert_eq!(
         fx.runner.steps(),
         1,
         "a step ran beside the one clone (no run's container may start)"
     );
+}
+
+#[tokio::test]
+async fn a_run_naming_a_binding_whose_clone_failed_is_refused_with_the_failures_reason() {
+    let fx = fixture().await;
+    let github = fx.credential("github", CredentialStatus::Active).await;
+    let sentence = refusal(
+        fx.resolve(
+            json!([{ "url": MISSING_URL }]),
+            ServerChoice::Bindings(vec![github]),
+        )
+        .await,
+    );
+    let failed = fx.bindings.all()[0].id;
+
+    let refused = refusal(
+        fx.service
+            .prepare_for_run(
+                &fx.tenant,
+                Some(PERSON),
+                uuid::Uuid::new_v4(),
+                &[RunRepository {
+                    binding_id: failed,
+                    branch: None,
+                    author: None,
+                    label: None,
+                    git_ref: None,
+                    started_from: None,
+                    tree_reset: None,
+                    purge: None,
+                    test_globs: None,
+                    tests: None,
+                }],
+            )
+            .await,
+    );
+
+    assert!(
+        refused.contains("its clone failed") && refused.contains(&sentence),
+        "the refusal does not say the clone failed and why: {refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_url_whose_clone_failed_is_cloned_again_on_its_binding_by_the_next_run() {
+    let fx = fixture().await;
+    let github = fx.credential("github", CredentialStatus::Active).await;
+    refusal(
+        fx.resolve(
+            json!([{ "url": MISSING_URL }]),
+            ServerChoice::Bindings(vec![github]),
+        )
+        .await,
+    );
+    let failed = fx.bindings.all()[0].id;
+    // The repository is there now.
+    let missing = fx.bare.parent().unwrap().join("missing.git");
+    git(
+        fx.bare.parent().unwrap(),
+        &[
+            "clone",
+            "--bare",
+            "--quiet",
+            fx.bare.to_str().unwrap(),
+            missing.to_str().unwrap(),
+        ],
+    );
+
+    let entries = fx
+        .resolve(
+            json!([{ "url": MISSING_URL }]),
+            ServerChoice::Bindings(vec![github]),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the next run's URL was not resolved: {e:?}"));
+
+    assert_eq!(
+        entries[0].binding_id, failed,
+        "the next run was not given the failed clone's own binding"
+    );
+    let all = fx.bindings.all();
+    assert_eq!(all.len(), 1, "a second binding was made: {all:?}");
+    assert_eq!(
+        all[0].status,
+        GitRepoStatus::Ready,
+        "the failed clone was not cloned again"
+    );
+}
+
+#[tokio::test]
+async fn a_url_whose_clone_failed_again_keeps_its_binding_failed_with_the_new_reason() {
+    let fx = fixture().await;
+    let github = fx.credential("github", CredentialStatus::Active).await;
+    for _ in 0..2 {
+        refusal(
+            fx.resolve(
+                json!([{ "url": MISSING_URL }]),
+                ServerChoice::Bindings(vec![github]),
+            )
+            .await,
+        );
+    }
+
+    let all = fx.bindings.all();
+    assert_eq!(all.len(), 1, "the retry made a binding of its own: {all:?}");
+    assert!(
+        matches!(&all[0].status, GitRepoStatus::Failed { error } if error.contains("missing.git")),
+        "the binding does not hold the retry's failure: {:?}",
+        all[0].status
+    );
+    assert_eq!(fx.runner.steps(), 2, "the second run did not clone again");
 }
 
 // ===========================================================================
@@ -1190,10 +1325,11 @@ async fn a_git_step_that_never_ends_fails_its_clone_at_the_step_timeout() {
         sentence.contains("timed out"),
         "the refusal does not say the git step timed out: {sentence}"
     );
+    let all = fx.bindings.all();
     assert!(
-        fx.bindings.all().is_empty(),
-        "the binding of the clone that timed out was left: {:?}",
-        fx.bindings.all()
+        all.len() == 1
+            && matches!(&all[0].status, GitRepoStatus::Failed { error } if error.contains("timed out")),
+        "the binding of the clone that timed out is not Failed with the reason: {all:?}"
     );
 }
 
