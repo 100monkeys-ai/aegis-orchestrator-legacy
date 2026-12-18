@@ -72,6 +72,47 @@ impl SentToolNames {
     }
 }
 
+/// Where Gemma's native tool call opens, followed by the tool's name.
+const GEMMA_CALL_OPEN: &str = "<|tool_call>call:";
+/// Where Gemma's native tool call closes.
+const GEMMA_CALL_CLOSE: &str = "<tool_call|>";
+
+/// The tool calls Gemma wrote in its own syntax in `text`, in order:
+/// `<|tool_call>call:NAME {json}<tool_call|>`, each read as a call of NAME
+/// with the JSON object as its arguments. Workers AI returns them as the
+/// message's text, with no `tool_calls` (judge execution 718df32b,
+/// 2026-12-18). A call is read only when it is whole: its name, one JSON
+/// object, then the close. Anything else in the text is no part of a call,
+/// and a text with no whole call answers none.
+fn gemma_native_tool_calls(text: &str, sent_names: &SentToolNames) -> Vec<ChatToolCall> {
+    let mut calls = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find(GEMMA_CALL_OPEN) {
+        rest = &rest[open + GEMMA_CALL_OPEN.len()..];
+        let Some(brace) = rest.find('{') else { break };
+        let name = rest[..brace].trim();
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            continue;
+        }
+        let mut values =
+            serde_json::Deserializer::from_str(&rest[brace..]).into_iter::<serde_json::Value>();
+        let Some(Ok(arguments @ serde_json::Value::Object(_))) = values.next() else {
+            continue;
+        };
+        let after = &rest[brace + values.byte_offset()..];
+        let Some(after_close) = after.trim_start().strip_prefix(GEMMA_CALL_CLOSE) else {
+            continue;
+        };
+        calls.push(ChatToolCall {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: sent_names.original("openai", name),
+            arguments,
+        });
+        rest = after_close;
+    }
+    calls
+}
+
 /// Workers AI's error code for a generation it ended at its time limit
 /// (`"AiError: AiError: Request timeout"`, HTTP 408).
 const WORKERS_AI_TIME_LIMIT_CODE: i64 = 3046;
@@ -601,6 +642,12 @@ impl LLMProvider for OpenAIAdapter {
                     }
                 }
             }
+        }
+
+        // Gemma's own tool-call syntax, written as the message's text.
+        let calls = gemma_native_tool_calls(&text, &sent_names);
+        if !calls.is_empty() {
+            return Ok(ChatResponse::ToolCalls(calls));
         }
 
         Ok(ChatResponse::FinalText(GenerationResponse {
