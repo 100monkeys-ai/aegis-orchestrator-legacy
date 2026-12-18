@@ -178,6 +178,7 @@ fn start_request(
 ) -> StartWorkflowExecutionRequest {
     StartWorkflowExecutionRequest {
         workload_initiator: None,
+        seal_attestation: None,
         workflow_id: workflow_id.to_string(),
         input: json!({}),
         blackboard: None,

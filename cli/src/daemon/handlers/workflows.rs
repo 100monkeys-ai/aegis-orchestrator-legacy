@@ -273,6 +273,7 @@ pub(crate) async fn run_workflow_legacy_handler(
     scope_guard.require("workflow:run")?;
     let req = StartWorkflowExecutionRequest {
         workload_initiator: None,
+        seal_attestation: None,
         workflow_id: name,
         input: request.input,
         blackboard: request.blackboard,
@@ -757,6 +758,7 @@ mod tests {
     fn run_naming_context(context: Option<&str>) -> StartWorkflowExecutionRequest {
         StartWorkflowExecutionRequest {
             workload_initiator: None,
+            seal_attestation: None,
             workflow_id: "outreach".to_string(),
             input: serde_json::json!({}),
             blackboard: None,
@@ -833,6 +835,7 @@ mod tests {
     fn empty_request_with_body_tenant(t: TenantId) -> StartWorkflowExecutionRequest {
         StartWorkflowExecutionRequest {
             workload_initiator: None,
+            seal_attestation: None,
             workflow_id: "wf-x".into(),
             input: serde_json::json!({}),
             blackboard: None,
@@ -891,6 +894,7 @@ mod tests {
         let identity = tenant_user_identity("acme");
         let mut request = StartWorkflowExecutionRequest {
             workload_initiator: None,
+            seal_attestation: None,
             workflow_id: "wf-x".into(),
             input: serde_json::json!({}),
             blackboard: None,

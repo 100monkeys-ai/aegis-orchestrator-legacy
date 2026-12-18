@@ -158,6 +158,7 @@ async fn workflow_dispatch_rejects_input_missing_required_field() {
     let err = svc
         .start_execution(StartWorkflowExecutionRequest {
             workload_initiator: None,
+            seal_attestation: None,
             workflow_id: workflow.metadata.name.clone(),
             input: json!({}), // missing "branch"
             blackboard: None,
@@ -195,6 +196,7 @@ async fn workflow_dispatch_accepts_valid_input() {
     let result = svc
         .start_execution(StartWorkflowExecutionRequest {
             workload_initiator: None,
+            seal_attestation: None,
             workflow_id: workflow.metadata.name.clone(),
             input: json!({ "branch": "main" }),
             blackboard: None,

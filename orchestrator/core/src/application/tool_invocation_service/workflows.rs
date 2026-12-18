@@ -247,6 +247,7 @@ impl ToolInvocationService {
                 crate::application::start_workflow_execution::StartWorkflowExecutionRequest {
                     // AEGIS ADR-164 W9: a run a workload starts records it.
                     workload_initiator: _scope.workload.clone(),
+                    seal_attestation: None,
                     workflow_id: name.to_string(),
                     input,
                     blackboard,
@@ -734,6 +735,7 @@ impl ToolInvocationService {
                 crate::application::start_workflow_execution::StartWorkflowExecutionRequest {
                     // AEGIS ADR-164 W9: a run a workload starts records it.
                     workload_initiator: _scope.workload.clone(),
+                    seal_attestation: None,
                     workflow_id: "builtin-workflow-generator".to_string(),
                     input: payload,
                     blackboard: None,
@@ -1579,6 +1581,7 @@ impl ToolInvocationService {
                 crate::application::start_workflow_execution::StartWorkflowExecutionRequest {
                     // AEGIS ADR-164 W9: a run a workload starts records it.
                     workload_initiator: scope.workload.clone(),
+                    seal_attestation: None,
                     workflow_id: WORKFLOW_CREATE_WORKFLOW_NAME.to_string(),
                     input: serde_json::json!({ "request": request.to_json().to_string() }),
                     blackboard: None,
