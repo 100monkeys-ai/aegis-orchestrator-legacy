@@ -915,6 +915,9 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
                 Some(crate::domain::iam::IdentityKind::Workload { .. })
             )
         });
+        // The SEAL envelope that started the run, from the verified call
+        // only, never from the input (AEGIS ADR-167 D1; ADR-164 W6).
+        workflow_execution.seal_attestation = request.seal_attestation.clone();
 
         // Step 3: Merge initial blackboard if provided
         if let Some(blackboard_map) = normalized_blackboard.clone() {
