@@ -1,11 +1,18 @@
 //! Run networks on a Docker-API engine, Docker or Podman (AEGIS ADR-169 D8).
 
 use crate::domain::network_layer::{RunNetwork, RunNetworkError, RunNetworkProvider};
-use bollard::models::HostConfig;
+use bollard::models::{HostConfig, NetworkCreateRequest};
 use bollard::Docker;
+use std::collections::HashMap;
+
+/// The label a run network carries: the execution it belongs to.
+pub const RUN_NETWORK_EXECUTION_LABEL: &str = "aegis.ai/execution";
 
 /// [`RunNetworkProvider`] on a Docker-API engine: Docker, or Podman's
 /// compatible API, rootful or rootless.
+///
+/// A run network is `--internal`: the engine gives it no gateway and no
+/// NAT, so a container on it has no route off the host. IPv6 is off.
 pub struct EngineRunNetworkProvider {
     docker: Docker,
 }
@@ -19,20 +26,44 @@ impl EngineRunNetworkProvider {
 #[async_trait::async_trait]
 impl RunNetworkProvider for EngineRunNetworkProvider {
     async fn create(&self, execution_id: uuid::Uuid) -> Result<RunNetwork, RunNetworkError> {
-        let _ = (&self.docker, execution_id);
-        Err(RunNetworkError::NotBuilt)
+        let name = RunNetwork::name_for(execution_id);
+        let request = NetworkCreateRequest {
+            name: name.clone(),
+            driver: Some("bridge".to_string()),
+            internal: Some(true),
+            attachable: Some(false),
+            enable_ipv6: Some(false),
+            labels: Some(HashMap::from([(
+                RUN_NETWORK_EXECUTION_LABEL.to_string(),
+                execution_id.to_string(),
+            )])),
+            ..Default::default()
+        };
+        self.docker
+            .create_network(request)
+            .await
+            .map_err(|e| RunNetworkError::Runtime(e.to_string()))?;
+        Ok(RunNetwork { name, execution_id })
     }
 
     async fn destroy(&self, network: &RunNetwork) -> Result<(), RunNetworkError> {
-        let _ = network;
-        Ok(())
+        self.docker
+            .remove_network(&network.name)
+            .await
+            .map_err(|e| RunNetworkError::Runtime(e.to_string()))
     }
 }
 
 /// The host configuration every tenant container is created with on its
 /// run's network (ADR-169 D8): that network alone, no host network, not
-/// privileged, every capability dropped, no new privileges.
+/// privileged, every capability dropped, no new privileges, no extra
+/// hosts and no published ports.
 pub fn tenant_host_config(network: &RunNetwork) -> HostConfig {
-    let _ = network;
-    HostConfig::default()
+    HostConfig {
+        network_mode: Some(network.name.clone()),
+        privileged: Some(false),
+        cap_drop: Some(vec!["ALL".to_string()]),
+        security_opt: Some(vec!["no-new-privileges".to_string()]),
+        ..Default::default()
+    }
 }
