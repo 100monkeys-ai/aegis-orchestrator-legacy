@@ -471,8 +471,15 @@ pub fn context_within_tier(
     context: &str,
     owner: &crate::domain::iam::ZaruTier,
 ) -> Result<(), String> {
-    let _ = (context, owner);
-    Ok(())
+    match crate::domain::iam::ZaruTier::from_security_context_name(context) {
+        Some(tier) if tier.rank() > owner.rank() => Err(format!(
+            "The binding's security context {context} is above its owner's tier ({}); \
+             a binding may use a context up to {}.",
+            owner.to_security_context_name(),
+            owner.to_security_context_name()
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The `admin_audit_log.action` of each registry change (W2).
