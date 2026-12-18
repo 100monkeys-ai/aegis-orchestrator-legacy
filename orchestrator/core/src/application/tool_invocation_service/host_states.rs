@@ -386,8 +386,12 @@ impl ToolInvocationService {
                 // The run's profile (AEGIS ADR-140 D9; Updates, 2026-12-13,
                 // D-b revised item 1 (f)).
                 let profile_id = self.profile_of_run(tenant, execution).await;
+                // AEGIS ADR-164 W9: a step of a run a workload started waits
+                // for the workspace's people, on no standing allow.
+                let workload = self.workload_of_run(tenant, execution).await;
                 match approvals
                     .gate(GatedCall {
+                        workload: workload.as_ref(),
                         tenant_id: tenant,
                         user_sub: Some(person).filter(|p| !p.is_empty()),
                         execution_id: execution,
