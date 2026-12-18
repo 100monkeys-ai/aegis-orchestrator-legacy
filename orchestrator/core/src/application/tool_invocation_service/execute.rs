@@ -180,6 +180,9 @@ impl ToolInvocationService {
             .start_execution_for_tenant(
                 &tenant_id,
                 crate::application::start_workflow_execution::StartWorkflowExecutionRequest {
+                    // AEGIS ADR-164 W9: a run a workload starts records it.
+                    workload_initiator: _scope.workload.clone(),
+                    seal_attestation: _scope.seal_attestation.clone(),
                     workflow_id: "builtin-intent-to-execution".to_string(),
                     input,
                     blackboard: None,

@@ -484,6 +484,9 @@ fn webhook_start_request(
     tenant_id: &aegis_orchestrator_core::domain::tenant::TenantId,
 ) -> aegis_orchestrator_core::application::start_workflow_execution::StartWorkflowExecutionRequest {
     aegis_orchestrator_core::application::start_workflow_execution::StartWorkflowExecutionRequest {
+        // A webhook's start carries no workload initiator (AEGIS ADR-164 W9).
+        workload_initiator: None,
+        seal_attestation: None,
         workflow_id: workflow,
         input,
         blackboard: None,

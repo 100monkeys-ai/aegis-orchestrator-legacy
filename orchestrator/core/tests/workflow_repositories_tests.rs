@@ -158,6 +158,8 @@ impl Start {
     async fn run(&self, name: &str, input: Value) -> anyhow::Result<()> {
         self.use_case
             .start_execution(StartWorkflowExecutionRequest {
+                workload_initiator: None,
+                seal_attestation: None,
                 workflow_id: name.to_string(),
                 input,
                 blackboard: None,

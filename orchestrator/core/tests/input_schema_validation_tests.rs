@@ -157,6 +157,8 @@ async fn workflow_dispatch_rejects_input_missing_required_field() {
     let svc = make_service(repo);
     let err = svc
         .start_execution(StartWorkflowExecutionRequest {
+            workload_initiator: None,
+            seal_attestation: None,
             workflow_id: workflow.metadata.name.clone(),
             input: json!({}), // missing "branch"
             blackboard: None,
@@ -193,6 +195,8 @@ async fn workflow_dispatch_accepts_valid_input() {
     let svc = make_service(repo);
     let result = svc
         .start_execution(StartWorkflowExecutionRequest {
+            workload_initiator: None,
+            seal_attestation: None,
             workflow_id: workflow.metadata.name.clone(),
             input: json!({ "branch": "main" }),
             blackboard: None,

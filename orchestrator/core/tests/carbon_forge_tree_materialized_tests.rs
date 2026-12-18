@@ -246,6 +246,8 @@ async fn start_naming(
         .start_execution_for_tenant(
             &tenant,
             StartWorkflowExecutionRequest {
+                workload_initiator: None,
+                seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
                 input: json!({
                     "task": "the task",

@@ -670,6 +670,51 @@ pub enum AttestingCredential {
     /// container when it started it (ADR-088 §A8): the container's
     /// `AEGIS_SEAL_TOKEN` and `AEGIS_SEAL_PRIVATE_KEY`.
     Issued,
+    /// A machine token a workload identity's exchange issued (AEGIS ADR-164
+    /// W6), carrying its binding and the binding's profile, which bounds
+    /// every call of the session as an API key's profile does.
+    Workload { profile: Uuid, binding: Uuid },
+}
+
+/// The SEAL envelope that started a run, kept on the run's start record
+/// (AEGIS ADR-167 D1; ADR-164 W6): which attested session's envelope it was,
+/// and which envelope. A run started over `/v1/seal/invoke` (or a sealed
+/// route) records it; a run started any other way records none.
+///
+/// - `session_id`: the attested session's id, which is its security token's
+///   `jti`: the value `/v1/seal/attest` answered as `session_id`, and the one
+///   a workload's `identity.session_attested` audit row names beside the
+///   machine token's own `jti`.
+/// - `envelope_digest`: the lowercase hex SHA-256 of the envelope's Ed25519
+///   signature as sent (base64). The signature covers the security token,
+///   the payload and the timestamp, so the digest names exactly this
+///   envelope, and it is the value the replay guard holds for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealStartAttestation {
+    pub session_id: String,
+    pub envelope_digest: String,
+}
+
+impl SealStartAttestation {
+    /// The attestation of the envelope carrying `security_token` and
+    /// `signature`, read after the envelope was verified. `None` when the
+    /// token carries no `jti`, which no attested session's token lacks.
+    pub fn of_envelope(security_token: &str, signature: &str) -> Option<Self> {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        let claims = security_token.split('.').nth(1)?;
+        let claims: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(claims.trim_end_matches('='))
+                .ok()?,
+        )
+        .ok()?;
+        let session_id = claims.get("jti")?.as_str()?.to_string();
+        Some(Self {
+            session_id,
+            envelope_digest: hex::encode(Sha256::digest(signature.as_bytes())),
+        })
+    }
 }
 
 /// Aggregate root for the SEAL session lifecycle (BC-12, ADR-035).
@@ -710,6 +755,13 @@ pub struct SealSession {
     /// Optional upstream user identifier for consumer-facing sessions.
     pub user_id: Option<String>,
 
+    /// The identity kind of the authenticated caller that attested the
+    /// session (AEGIS security-audits/014 §5, B's caveat): set at attestation
+    /// from the verified identity, never from a request body. `None` for a
+    /// session attested before it was recorded, which rebuilds as it always
+    /// did.
+    pub caller_identity_kind: Option<crate::domain::iam::IdentityKind>,
+
     /// Optional workload identifier associated with this session.
     pub workload_id: Option<String>,
 
@@ -728,6 +780,11 @@ pub struct SealSession {
     /// session no attestation recorded one for is an API key with no
     /// profile, which reaches no connection.
     pub attested_by: AttestingCredential,
+
+    /// The workload behind the session when a machine token attested it
+    /// (AEGIS ADR-164 W6): its binding, re-read at this revision on every
+    /// call, and the source claims its gated calls show their approvers.
+    pub workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
 
     /// Session status
     pub status: SessionStatus,
@@ -759,11 +816,13 @@ impl SealSession {
             security_context,
             principal_subject: None,
             user_id: None,
+            caller_identity_kind: None,
             workload_id: None,
             zaru_tier: None,
             tenant_id,
             operator_escalation: None,
             attested_by: AttestingCredential::ApiKey { profile: None },
+            workload: None,
             status: SessionStatus::Active,
             created_at: now,
             expires_at: now + chrono::Duration::hours(SESSION_TTL_HOURS),
@@ -781,6 +840,33 @@ impl SealSession {
     /// (c)).
     pub fn with_attesting_credential(mut self, credential: AttestingCredential) -> Self {
         self.attested_by = credential;
+        self
+    }
+
+    /// Record the workload a machine token attested the session for (AEGIS
+    /// ADR-164 W6).
+    pub fn with_workload(
+        mut self,
+        workload: crate::domain::workload_identity_exchange::WorkloadInitiator,
+    ) -> Self {
+        self.workload = Some(workload);
+        self
+    }
+
+    /// End the session no later than `not_after` (AEGIS ADR-164 W6: a
+    /// machine token's session ends at the token's `exp`).
+    pub fn ending_by(mut self, not_after: DateTime<Utc>) -> Self {
+        self.expires_at = self.expires_at.min(not_after);
+        self
+    }
+
+    /// Record the identity kind of the authenticated caller that attested the
+    /// session (AEGIS security-audits/014 §5, B's caveat).
+    pub fn with_caller_identity_kind(
+        mut self,
+        kind: Option<crate::domain::iam::IdentityKind>,
+    ) -> Self {
+        self.caller_identity_kind = kind;
         self
     }
 

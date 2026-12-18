@@ -139,6 +139,8 @@ async fn insert_workflow(pool: &PgPool) -> Uuid {
 fn execution(workflow: Uuid, starter: Option<&str>) -> WorkflowExecution {
     let now = Utc::now();
     WorkflowExecution {
+        workload_initiator: None,
+        seal_attestation: None,
         id: ExecutionId::new(),
         workflow_id: WorkflowId(workflow),
         tenant_id: TenantId::new(TENANT).unwrap(),

@@ -67,6 +67,19 @@ pub struct StartWorkflowExecutionRequest {
     /// destructures `GenericWorkflowInput` as `{ intent, ...inputFields }`.
     #[serde(default)]
     pub intent: Option<String>,
+
+    /// The workload starting the run (AEGIS ADR-164 W9), from the attested
+    /// SEAL session the start was called on; never read from a request
+    /// body. Recorded on the run with its kind, and carried to every agent
+    /// state it runs.
+    #[serde(skip)]
+    pub workload_initiator: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+
+    /// The SEAL envelope that called the start (AEGIS ADR-167 D1), from the
+    /// verified envelope only; never read from a request body. Kept on the
+    /// run's start record.
+    #[serde(skip)]
+    pub seal_attestation: Option<crate::domain::seal_session::SealStartAttestation>,
 }
 
 /// Started workflow execution response
@@ -889,11 +902,22 @@ impl StartWorkflowExecutionUseCase for StandardStartWorkflowExecutionUseCase {
         // states run act for this person (AEGIS ADR-132's Update, G2).
         workflow_execution.initiating_user_sub =
             crate::application::execution::person_sub(identity);
-        // And what kind of person (AEGIS security-audits/015), so a state's
-        // manifest naming the tenant users' context is judged by its starter.
-        workflow_execution.initiating_identity_kind = identity
-            .filter(|identity| crate::application::execution::person_sub(Some(identity)).is_some())
-            .map(|identity| identity.identity_kind.clone());
+        // With the person, what kind of person (AEGIS security-audits/015,
+        // so a state's manifest naming the tenant users' context is judged
+        // by its starter), from the authenticated caller only, and the
+        // workload that started the run, from its attested session only,
+        // never from the input (AEGIS ADR-164 W9).
+        workflow_execution.initiating_identity_kind =
+            crate::application::execution::person_kind(identity);
+        workflow_execution.workload_initiator = request.workload_initiator.clone().filter(|_| {
+            matches!(
+                workflow_execution.initiating_identity_kind,
+                Some(crate::domain::iam::IdentityKind::Workload { .. })
+            )
+        });
+        // The SEAL envelope that started the run, from the verified call
+        // only, never from the input (AEGIS ADR-167 D1; ADR-164 W6).
+        workflow_execution.seal_attestation = request.seal_attestation.clone();
 
         // Step 3: Merge initial blackboard if provided
         if let Some(blackboard_map) = normalized_blackboard.clone() {
@@ -1334,10 +1358,25 @@ mod tests {
     }
 
     async fn started_by(identity: Option<&UserIdentity>) -> Option<String> {
-        started_record(identity).await.initiating_user_sub
+        started_record(identity, None).await.initiating_user_sub
     }
 
-    async fn started_record(identity: Option<&UserIdentity>) -> WorkflowExecution {
+    /// The record of a workflow execution `identity` started, its request
+    /// naming `workload`.
+    async fn started_record(
+        identity: Option<&UserIdentity>,
+        workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+    ) -> crate::domain::workflow::WorkflowExecution {
+        started_record_sealed(identity, workload, None).await
+    }
+
+    /// As [`started_record`], the start called with the SEAL envelope
+    /// `seal` names.
+    async fn started_record_sealed(
+        identity: Option<&UserIdentity>,
+        workload: Option<crate::domain::workload_identity_exchange::WorkloadInitiator>,
+        seal: Option<crate::domain::seal_session::SealStartAttestation>,
+    ) -> crate::domain::workflow::WorkflowExecution {
         let workflow = build_test_workflow("outreach");
         let workflow_repo = Arc::new(InMemoryWorkflowRepository::new());
         workflow_repo
@@ -1356,6 +1395,8 @@ mod tests {
             .start_execution_for_tenant(
                 &TenantId::consumer(),
                 StartWorkflowExecutionRequest {
+                    workload_initiator: workload,
+                    seal_attestation: seal,
                     workflow_id: workflow.metadata.name.clone(),
                     input: json!({}),
                     blackboard: None,
@@ -1378,6 +1419,97 @@ mod tests {
             .expect("the workflow execution is stored")
     }
 
+    fn a_workload() -> (
+        crate::domain::workload_identity_exchange::WorkloadInitiator,
+        UserIdentity,
+    ) {
+        let initiator = crate::domain::workload_identity_exchange::WorkloadInitiator {
+            binding: crate::domain::workload_identity_exchange::MachineTokenBinding {
+                id: uuid::Uuid::new_v4(),
+                revision: 4,
+            },
+            issuer: uuid::Uuid::new_v4(),
+            src: json!({ "sha": "0123abcd", "run_url": "https://ci.example/runs/1" }),
+        };
+        let sub = initiator.subject(&TenantId::consumer());
+        let identity = initiator.identity(&sub, &TenantId::consumer());
+        (initiator, identity)
+    }
+
+    /// AEGIS ADR-164 W9: a workflow run a workload's session starts records
+    /// the workload's subject, its kind and the workload itself.
+    #[tokio::test]
+    async fn a_workload_started_run_records_its_kind_and_initiator() {
+        let (initiator, workload) = a_workload();
+        let record = started_record(Some(&workload), Some(initiator.clone())).await;
+        assert_eq!(
+            record.initiating_user_sub.as_deref(),
+            Some(workload.sub.as_str())
+        );
+        assert_eq!(
+            record.initiating_identity_kind,
+            Some(workload.identity_kind)
+        );
+        assert_eq!(record.workload_initiator, Some(initiator));
+    }
+
+    /// AEGIS ADR-167 D1: a run started over a SEAL envelope keeps the
+    /// envelope on its start record (its session's id and its digest),
+    /// beside the workload that started it; a run no envelope started keeps
+    /// none.
+    #[tokio::test]
+    async fn a_run_keeps_the_seal_envelope_that_started_it() {
+        let (initiator, workload) = a_workload();
+        let sealed = crate::domain::seal_session::SealStartAttestation {
+            session_id: "5e55-1011".to_string(),
+            envelope_digest: "ab".repeat(32),
+        };
+        let record = started_record_sealed(
+            Some(&workload),
+            Some(initiator.clone()),
+            Some(sealed.clone()),
+        )
+        .await;
+        assert_eq!(record.seal_attestation, Some(sealed));
+        assert_eq!(record.workload_initiator, Some(initiator.clone()));
+
+        let unsealed = started_record(Some(&workload), Some(initiator)).await;
+        assert_eq!(unsealed.seal_attestation, None);
+    }
+
+    /// An operator's run records the operator's kind, a person's run the
+    /// person's; neither records a workload, even one its request names. A
+    /// service account's records none of the three.
+    #[tokio::test]
+    async fn a_person_or_operator_started_run_records_its_kind_and_no_workload() {
+        let (initiator, _) = a_workload();
+        let operator = identity(
+            "u-operator",
+            crate::domain::iam::IdentityKind::Operator {
+                aegis_role: crate::domain::iam::AegisRole::Operator,
+            },
+        );
+        let person = identity(
+            "u-starter",
+            crate::domain::iam::IdentityKind::ConsumerUser {
+                zaru_tier: crate::domain::iam::ZaruTier::Pro,
+                tenant_id: TenantId::consumer(),
+            },
+        );
+        for caller in [&operator, &person] {
+            let record = started_record(Some(caller), Some(initiator.clone())).await;
+            assert_eq!(
+                record.initiating_user_sub.as_deref(),
+                Some(caller.sub.as_str())
+            );
+            assert_eq!(
+                record.initiating_identity_kind.as_ref(),
+                Some(&caller.identity_kind)
+            );
+            assert_eq!(record.workload_initiator, None);
+        }
+    }
+
     /// AEGIS security-audits/015: a workflow execution records what kind of
     /// person started it, so a state's manifest naming the tenant users'
     /// context is judged by its starter; a service account or no caller
@@ -1389,7 +1521,7 @@ mod tests {
         };
         let tenant_user = identity("u-tenant", tenant_user_kind.clone());
         assert_eq!(
-            started_record(Some(&tenant_user))
+            started_record(Some(&tenant_user), None)
                 .await
                 .initiating_identity_kind,
             Some(tenant_user_kind)
@@ -1401,11 +1533,20 @@ mod tests {
                 client_id: "aegis-temporal-worker".to_string(),
             },
         );
+        let record = started_record(Some(&worker), Some(a_workload().0)).await;
+        assert_eq!(record.initiating_user_sub, None);
+        assert_eq!(record.initiating_identity_kind, None);
+        assert_eq!(record.workload_initiator, None);
         assert_eq!(
-            started_record(Some(&worker)).await.initiating_identity_kind,
+            started_record(Some(&worker), None)
+                .await
+                .initiating_identity_kind,
             None
         );
-        assert_eq!(started_record(None).await.initiating_identity_kind, None);
+        assert_eq!(
+            started_record(None, None).await.initiating_identity_kind,
+            None
+        );
     }
 
     /// AEGIS ADR-132's Update, G2: a workflow execution records the person
@@ -1457,6 +1598,8 @@ mod tests {
 
         let result = service
             .start_execution(StartWorkflowExecutionRequest {
+                workload_initiator: None,
+                seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
                 input: json!("run-ci"),
                 blackboard: Some(json!({
@@ -1535,6 +1678,8 @@ mod tests {
 
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
+                workload_initiator: None,
+                seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
                 input: json!({ "branch": "main" }),
                 blackboard: None,
@@ -1578,6 +1723,8 @@ mod tests {
 
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
+                workload_initiator: None,
+                seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
                 input: json!({ "target": "release" }),
                 blackboard: Some(json!(["not", "an", "object"])),
@@ -1614,6 +1761,8 @@ mod tests {
 
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
+                workload_initiator: None,
+                seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
                 input: json!({ "target": "release" }),
                 blackboard: Some(json!({ "input": "reserved" })),
@@ -1648,6 +1797,8 @@ mod tests {
 
         let response = service
             .start_execution(StartWorkflowExecutionRequest {
+                workload_initiator: None,
+                seal_attestation: None,
                 workflow_id: workflow.id.to_string(),
                 input: json!({ "target": "release" }),
                 blackboard: None,
@@ -1686,6 +1837,8 @@ mod tests {
 
         let response = service
             .start_execution(StartWorkflowExecutionRequest {
+                workload_initiator: None,
+                seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
                 input: json!({ "prompt": "ship it" }),
                 blackboard: None,
@@ -1820,6 +1973,8 @@ mod tests {
 
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
+                workload_initiator: None,
+                seal_attestation: None,
                 workflow_id: "does-not-exist".to_string(),
                 input: json!({}),
                 blackboard: None,
@@ -1925,6 +2080,8 @@ mod tests {
 
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
+                workload_initiator: None,
+                seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
                 input: json!({}), // missing required "branch"
                 blackboard: None,
@@ -1975,6 +2132,8 @@ mod tests {
 
         let result = service
             .start_execution(StartWorkflowExecutionRequest {
+                workload_initiator: None,
+                seal_attestation: None,
                 workflow_id: workflow.metadata.name.clone(),
                 input: json!({ "branch": "main" }),
                 blackboard: None,
@@ -2012,6 +2171,8 @@ mod tests {
 
         let err = service
             .start_execution(StartWorkflowExecutionRequest {
+                workload_initiator: None,
+                seal_attestation: None,
                 workflow_id: "anything".to_string(),
                 input: json!({}),
                 blackboard: None,
