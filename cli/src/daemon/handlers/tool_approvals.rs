@@ -570,6 +570,7 @@ mod tests {
                     approval_summary: Some(vec!["name".into()]),
                 },
                 profile_bounds: &[],
+                workload: None,
             })
             .await
             .expect("gate");
@@ -694,6 +695,7 @@ mod tests {
                     approval_summary: Some(vec!["name".into()]),
                 },
                 profile_bounds: &[],
+                workload: None,
             })
             .await
             .expect("gate");
