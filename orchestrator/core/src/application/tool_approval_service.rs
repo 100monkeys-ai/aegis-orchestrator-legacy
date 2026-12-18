@@ -47,6 +47,15 @@ pub const EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(600);
 /// (ADR-126 D1).
 pub const APPROVAL_REQUIRES_USER: &str = "approval_requires_user";
 
+/// The refusal of a gated call on a node with no approval store: there is
+/// no one to ask, so the call is refused and never run (ADR-126 D1;
+/// security-audits/017).
+pub fn no_approval_store(tool_name: &str) -> String {
+    format!(
+        "{tool_name} waits for its person's approval, and this node has no approval store to ask in; nothing was run"
+    )
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ToolApprovalError {
     /// The call's execution has no initiating user to ask.
