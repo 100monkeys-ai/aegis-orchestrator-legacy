@@ -226,6 +226,15 @@ impl Workflow {
             }
         }
 
+        // Validate: only a terminal state may end the run failed
+        for (state_name, state) in &spec.states {
+            if state.outcome == StateOutcome::Failed && !state.transitions.is_empty() {
+                return Err(WorkflowError::FailedOutcomeOnNonTerminalState(
+                    state_name.clone(),
+                ));
+            }
+        }
+
         // Validate: Container state invariants (ADR-050)
         for (state_name, state) in &spec.states {
             match &state.kind {
@@ -796,14 +805,14 @@ pub enum ExecutionLanguage {
     Bash,
 }
 
-/// Python 3.11 on Debian slim, from public.ecr.aws (never docker.io:
-/// scripts/ci/base-images.sh), the runtime registry's python "3.11" and
+/// Python 3.11 on Debian slim, from our mirror (never an upstream
+/// registry: scripts/ci/base-images.sh), the runtime registry's python "3.11" and
 /// bash "5".
-const PYTHON_IMAGE: &str = "public.ecr.aws/docker/library/python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34";
+const PYTHON_IMAGE: &str = "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34";
 
-/// Node.js 20 on Alpine, from public.ecr.aws, the runtime registry's
+/// Node.js 20 on Alpine, from our mirror, the runtime registry's
 /// javascript "20".
-const JAVASCRIPT_IMAGE: &str = "public.ecr.aws/docker/library/node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293";
+const JAVASCRIPT_IMAGE: &str = "ghcr.io/100monkeys-ai/mirror/public.ecr.aws/docker/library/node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293";
 
 impl ExecutionLanguage {
     /// The image the pipeline's EXECUTE_CODE runs the code in: the image the
@@ -930,6 +939,31 @@ pub struct WorkflowState {
     /// before the workflow terminates. Default: 5. Ceiling: 20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_state_visits: Option<u32>,
+
+    /// How the run ends when it ends in this state. Only a terminal state
+    /// (no transitions) may be `Failed`.
+    #[serde(default, skip_serializing_if = "StateOutcome::is_completed")]
+    pub outcome: StateOutcome,
+}
+
+/// How a run ends in a terminal state: `Completed` (the default) or `Failed`.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum StateOutcome {
+    /// The run ends completed.
+    #[default]
+    Completed,
+    /// The run ends failed.
+    Failed,
+}
+
+impl StateOutcome {
+    /// Whether this is the default outcome, `Completed`.
+    pub fn is_completed(&self) -> bool {
+        matches!(self, StateOutcome::Completed)
+    }
 }
 
 // ============================================================================
@@ -2049,6 +2083,9 @@ pub enum WorkflowError {
     #[error("Invalid workflow name: {0}")]
     InvalidWorkflowName(String),
 
+    #[error("state '{0}' has transitions, so it cannot end the run: only a terminal state (transitions: []) may say outcome: failed")]
+    FailedOutcomeOnNonTerminalState(StateName),
+
     #[error("Invalid state name: {0}")]
     InvalidStateName(String),
 
@@ -2307,6 +2344,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         states.insert(
@@ -2345,6 +2383,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
 
@@ -2441,6 +2480,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
 
@@ -2498,6 +2538,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         let spec = WorkflowSpec {
@@ -2564,6 +2605,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         let spec = WorkflowSpec {
@@ -2624,6 +2666,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         let spec = WorkflowSpec {
@@ -2669,6 +2712,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         let spec = WorkflowSpec {
@@ -2715,6 +2759,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         let spec = WorkflowSpec {
@@ -2761,6 +2806,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         let spec = WorkflowSpec {
@@ -2802,6 +2848,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
         let spec = WorkflowSpec {
@@ -2847,6 +2894,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
 
@@ -2899,6 +2947,7 @@ mod tests {
                 transitions: vec![],
                 timeout: None,
                 max_state_visits: None,
+                outcome: Default::default(),
             },
         );
 
