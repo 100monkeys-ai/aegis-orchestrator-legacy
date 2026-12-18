@@ -186,6 +186,7 @@ pub(crate) async fn serve_with_teams(
         },
         iam,
         None,
+        None,
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -195,6 +196,70 @@ pub(crate) async fn serve_with_teams(
         axum::serve(listener, app)
             .await
             .expect("serve router under test");
+    });
+    format!("http://{addr}")
+}
+
+/// [`serve`] with `store` as the record of CLI sign-ins, so a call on a
+/// revoked one is refused (security-audits/018).
+pub(crate) async fn serve_with_cli_sessions(
+    router: Router,
+    iam: Option<Arc<dyn IdentityProvider>>,
+    store: Arc<crate::daemon::handlers::test_mcp_connections::Connections>,
+) -> String {
+    let app = apply_request_auth_layers(
+        router,
+        TenantMiddlewareState {
+            team_repo: None,
+            membership_repo: None,
+            event_bus: Arc::new(EventBus::new(16)),
+            team_access: Default::default(),
+        },
+        iam,
+        None,
+        Some(store),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener address");
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve router under test");
+    });
+    format!("http://{addr}")
+}
+
+/// [`serve`], with each request's socket peer attached as the daemon's
+/// listener attaches it (`ConnectInfo<SocketAddr>`).
+pub(crate) async fn serve_connected(
+    router: Router,
+    iam: Option<Arc<dyn IdentityProvider>>,
+) -> String {
+    let app = apply_request_auth_layers(
+        router,
+        TenantMiddlewareState {
+            team_repo: None,
+            membership_repo: None,
+            event_bus: Arc::new(EventBus::new(16)),
+            team_access: Default::default(),
+        },
+        iam,
+        None,
+        None,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener address");
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .expect("serve router under test");
     });
     format!("http://{addr}")
 }
