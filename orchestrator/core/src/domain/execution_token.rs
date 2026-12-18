@@ -121,8 +121,26 @@ pub fn declared_reach(workflow: &Workflow, tree_server: Option<&str>) -> BTreeSe
 /// argument `<tree_server>.<tool>`, as `tool_call` routes it to the run's
 /// execution token. None when the node has no tree server.
 pub fn tool_call_tools(workflow: &Workflow, tree_server: Option<&str>) -> BTreeSet<String> {
-    let _ = (workflow, tree_server);
-    BTreeSet::new()
+    let Some(tree_server) = tree_server.filter(|server| !server.is_empty()) else {
+        return BTreeSet::new();
+    };
+    workflow
+        .spec
+        .states
+        .values()
+        .filter_map(|state| match &state.kind {
+            StateKind::Action {
+                action: ActionName::ToolCall,
+                args,
+            } => args.get("tool"),
+            _ => None,
+        })
+        .map(|tool| tool.trim())
+        .filter(|tool| !tool.contains("{{"))
+        .filter_map(|tool| tool.split_once('.'))
+        .filter(|(server, name)| *server == tree_server && !name.is_empty())
+        .map(|(_, name)| name.to_string())
+        .collect()
 }
 
 /// The workflow a run runs, by identity: its id and its version, as the
