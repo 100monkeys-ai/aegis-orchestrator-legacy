@@ -221,13 +221,14 @@ impl StandardStartWorkflowExecutionUseCase {
         Ok(Some(ArchivedTarget::workflow(workflow, active_version)))
     }
 
-    const RESERVED_BLACKBOARD_KEYS: [&'static str; 6] = [
+    const RESERVED_BLACKBOARD_KEYS: [&'static str; 7] = [
         "instruction",
         "input",
         "iteration_number",
         "previous_error",
         "context",
         "workflow",
+        crate::domain::run_tree::TREE_BLACKBOARD_KEY,
     ];
 
     pub fn new(
@@ -334,13 +335,16 @@ impl StandardStartWorkflowExecutionUseCase {
         let Some(tree) = requested.first() else {
             return Ok(unarmed);
         };
-        let reach: Vec<&'static str> = declared_reach(workflow).into_iter().collect();
+        let tokens = self.execution_tokens.get();
+        let tree_server = tokens.and_then(|tokens| tokens.tree_server());
+        let reach = declared_reach(workflow, tree_server.as_deref());
         if reach.is_empty() {
             return Ok(unarmed);
         }
-        let Some(tokens) = self.execution_tokens.get() else {
+        let Some(tokens) = tokens else {
             return Err(ExecutionError::Refused(NO_TREE_SERVICE.to_string()).into());
         };
+        let reach: Vec<&str> = reach.iter().map(String::as_str).collect();
         let person = crate::application::execution::person_sub(identity);
         let contexts = crate::domain::execution::ExecutionContexts::from_value(
             input.get(crate::domain::execution::CONTEXTS_INPUT_KEY),
